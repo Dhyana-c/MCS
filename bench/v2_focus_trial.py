@@ -68,17 +68,19 @@ def run(model, base_url, window, thinking="disabled"):
         tools = [(call.tool_name, call.args_summary) for call in trace.tool_calls]
         reads = {}
         restored_after_all = False
-        for i, (name, args) in enumerate(tools, 1):
-            if name == "read_source":
-                for source in ids:
-                    if source in args:
-                        reads[f"R{i}"] = source
-            elif name == "restore" and set(reads.values()) == set(ids):
-                restored_after_all |= any(
-                    source == ids[0] and f"'{ref}'" in args for ref, source in reads.items()
-                )
+        automatic = False
+        for event in trace.context_events:
+            if event.kind == "source":
+                ref, _, source = event.detail.partition(" ")
+                reads[ref] = source
+            elif set(ids).issubset(reads.values()) and reads.get(event.detail) == ids[0]:
+                automatic |= event.kind == "auto_restore"
+                restored_after_all |= event.kind == "restore"
         return {
             "restored_first_after_all": restored_after_all,
+            "automatic_first_after_all": automatic,
+            "duplicates": sum(e.kind == "duplicate_evidence" for e in trace.context_events),
+            "cache_hits": sum(e.kind == "cache_hit" for e in trace.context_events),
             "window": window,
             "reply": reply,
             "termination": trace.termination,
