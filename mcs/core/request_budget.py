@@ -1,0 +1,111 @@
+"""Final-payload admission control shared by agent and graph calls."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+
+class BudgetError(ValueError):
+    """Do not retry the same payload."""
+
+
+class TooLarge(BudgetError):
+    pass
+
+
+@dataclass(frozen=True)
+class RequestBudget:
+    window: int = 32768
+    output: int = 4096
+    margin: int = 1024
+    total: int = 262144
+    strict: bool = True
+    counter: Callable[[dict], int] | None = None
+
+    def __post_init__(self):
+        if min(self.window, self.output, self.total) <= 0 or self.margin < 0:
+            raise ValueError("Invalid request limits")
+        if self.window <= self.output + self.margin:
+            raise ValueError("No room for input")
+
+    def cost(self, payload: dict) -> int:
+        if self.counter is None:
+            if self.strict:
+                raise BudgetError("严格模式缺少可信的完整请求计数器")
+            # Approximation for local trials. No provider-independent token guarantee.
+            count = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        else:
+            try:
+                count = self.counter(payload)
+            except Exception as exc:
+                raise BudgetError("请求计数失败") from exc
+            if type(count) is not int or count <= 0:
+                raise BudgetError("无效请求计数")
+        window = self.window
+        if "options" in payload:
+            window = min(window, payload["options"].get("num_ctx", window))
+        if count + self.output + self.margin > window:
+            raise TooLarge("请求超出模型窗口")
+        return count + self.output
+
+
+@dataclass
+class Ledger:
+    config: RequestBudget
+    spent: int = 0
+
+    def check(self, payload: dict, *, charge: bool = False) -> int:
+        cost = self.config.cost(payload)
+        if self.spent + cost > self.config.total:
+            raise TooLarge("查询累计预算已用尽")
+        if charge:
+            self.spent += cost
+        return cost
+
+
+_current: ContextVar[Ledger | None] = ContextVar("mcs_budget", default=None)
+
+
+@contextmanager
+def request_scope(config: RequestBudget):
+    existing = _current.get()
+    if existing is not None:
+        if existing.config != config:
+            raise BudgetError("Cannot change request limits inside an active query")
+        yield existing
+        return
+    ledger = Ledger(config)
+    token = _current.set(ledger)
+    try:
+        yield ledger
+    finally:
+        _current.reset(token)
+
+
+def guard(payload: dict) -> int:
+    """Called at the SDK boundary, after model-specific request formatting."""
+    ledger = _current.get()
+    if ledger is None:
+        return 0
+    if "options" in payload:
+        payload["options"]["num_predict"] = ledger.config.output
+    else:
+        payload["max_tokens"] = ledger.config.output
+    # OpenAI SDK merges extra_body into the serialized top-level JSON.
+    if "extra_body" in payload:
+        payload = dict(payload)
+        payload.update(payload.pop("extra_body"))
+    return ledger.check(payload, charge=True)
+
+
+def settle(reserved: int, prompt: int | None, completion: int | None) -> None:
+    """Reconcile the task cap. Only the next payload counts against its own window."""
+    ledger = _current.get()
+    if not reserved or ledger is None:
+        return
+    if type(prompt) is int and prompt > 0 and type(completion) is int and completion >= 0:
+        ledger.spent += prompt + completion - reserved

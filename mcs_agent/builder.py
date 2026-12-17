@@ -19,10 +19,10 @@ import logging
 from dataclasses import dataclass, field
 from typing import Callable
 
+from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
 from mcs.presets import Phase1Builder, create_mcs
-
-from mcs_agent.llms import AGENT_LLM_REGISTRY, AgentLLMInterface, PROVIDER_TO_MCS_LLM
+from mcs_agent.llms import AGENT_LLM_REGISTRY, PROVIDER_TO_MCS_LLM, AgentLLMInterface
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.memory import MemoryStore
 from mcs_agent.tools import ToolsetConfig
@@ -92,6 +92,8 @@ class AgentConfig:
     summary_budget: int = 1000
     system_prompt: str | None = None
     on_trace: Callable[[ChatTrace], None] | None = None
+    request_budget: RequestBudget | None = None
+    context_budget: int | None = None
 
     @classmethod
     def from_file(cls, path: str) -> "AgentConfig":
@@ -137,6 +139,9 @@ class AgentConfig:
             mcs_config=mcs_config,
             db_path=data.get("db_path"),
             tools=tools,
+            request_budget=(RequestBudget(**data["request_budget"])
+                            if data.get("request_budget") is not None else None),
+            context_budget=data.get("context_budget"),
             max_turns=data.get("max_turns", 8),
             summary_budget=data.get("summary_budget", 1000),
             system_prompt=data.get("system_prompt") or None,
@@ -185,6 +190,8 @@ class AgentBuilder:
                 memory,
                 llm_backend,
                 tools=cfg.tools,
+                context_budget=cfg.context_budget,
+                request_budget=cfg.request_budget,
                 system_prompt=cfg.system_prompt,
                 max_turns=cfg.max_turns,
                 summary_budget=cfg.summary_budget,
@@ -259,6 +266,8 @@ def create_agent(
     max_turns: int = 8,
     summary_budget: int = 1000,
     system_prompt: str | None = None,
+    request_budget: RequestBudget | None = None,
+    context_budget: int | None = None,
     on_trace: Callable[[ChatTrace], None] | None = None,
 ) -> MemoryAgent:
     """工厂：编程式构造 ``MemoryAgent``（单一 LLM 配置喂 agent + MCS）。
@@ -282,6 +291,8 @@ def create_agent(
         mcs_config=mcs_config,
         db_path=db_path,
         tools=tools or ToolsetConfig(),
+        request_budget=request_budget,
+        context_budget=context_budget,
         max_turns=max_turns,
         summary_budget=summary_budget,
         system_prompt=system_prompt or None,

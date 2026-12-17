@@ -21,6 +21,14 @@ class TokenUsage:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+    @property
+    def visible_tokens(self) -> int | None:
+        """Includes tool arguments. Unknown reasoning metadata is not zero."""
+        if self.completion_tokens is None or self.reasoning_tokens is None:
+            return None
+        return self.completion_tokens - self.reasoning_tokens
 
 
 @dataclass
@@ -102,6 +110,7 @@ class ChatTrace:
     context_events: list[ContextEvent] = field(default_factory=list)
     termination: str = "implicit"
     used_refs: list[str] = field(default_factory=list)
+    evidence: dict[str, str] = field(default_factory=dict)
     total_tokens: int | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:

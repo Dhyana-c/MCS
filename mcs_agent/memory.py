@@ -30,6 +30,7 @@ import logging
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import TYPE_CHECKING, Any, Callable
 
 from mcs.core.plugin import PluginType
@@ -271,7 +272,7 @@ class MemoryStore:
         # MemoryShuttingDown；worker 内 fn 抛的 RuntimeError 经 result() 自然冒泡、
         # 不被「cannot schedule new futures」子串误判（避免 worker 异常被错当关闭信号）。
         try:
-            fut = self._executor.submit(fn, *args)
+            fut = self._executor.submit(copy_context().run, fn, *args)
         except RuntimeError as exc:
             if "cannot schedule new futures" in str(exc):
                 raise MemoryShuttingDown("MemoryStore executor 已关闭") from exc
