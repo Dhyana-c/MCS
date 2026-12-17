@@ -17,7 +17,7 @@ import json
 import threading
 import time
 
-from mcs.core.request_budget import guard
+from mcs.core.request_budget import guard, settle
 from mcs_agent.llms.base import AgentLLMInterface, AssistantMessage
 from mcs_agent.trace import LLMCallTrace, MessageSummary, TokenUsage
 
@@ -90,6 +90,8 @@ class AnthropicAgentLLM(AgentLLMInterface):
         if guarded and hasattr(client, "with_options"):
             client = client.with_options(max_retries=0)
         resp = client.messages.create(**kwargs)
+        usage = getattr(resp, "usage", None)
+        settle(guarded, getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
         latency_ms = (time.perf_counter() - t0) * 1000
 
         if guarded and getattr(resp, "stop_reason", None) == "max_tokens":
@@ -97,7 +99,6 @@ class AnthropicAgentLLM(AgentLLMInterface):
         content, tool_calls = _anthropic_to_openai(resp)
 
         # === trace ===
-        usage = getattr(resp, "usage", None)
         token_usage: TokenUsage | None = None
         if usage is not None:
             in_tok = getattr(usage, "input_tokens", None)

@@ -81,6 +81,7 @@ def main():
     p.add_argument("--vectors", action="store_true")
     p.add_argument("--model", default=os.getenv("MCS_MODEL"))
     p.add_argument("--provider", default="deepseek")
+    p.add_argument("--thinking", choices=("enabled", "disabled"))
     p.add_argument("--base-url", default=os.getenv("MCS_BASE_URL"))
     p.add_argument("--window", type=int, default=32768)
     p.add_argument("--output", type=int, default=4096)
@@ -130,6 +131,7 @@ def main():
         args.db,
         model=args.model,
         provider=args.provider,
+        thinking=args.thinking,
         base_url=args.base_url,
         api_key=key,
         embedding=encoder,
@@ -152,6 +154,7 @@ def main():
                         {
                             "termination": traces[-1].termination,
                             "tokens": traces[-1].total_tokens,
+                            "rounds": token_breakdown(traces[-1]),
                             "evidence": traces[-1].evidence,
                         },
                         ensure_ascii=False,
@@ -163,9 +166,23 @@ def main():
                 print(json.dumps(graph.maintain(args.limit, apply=True)))
             else:
                 print(json.dumps(graph.supplement(args.value)))
-            print(json.dumps({"reserved": ledger.spent, "write_calls": graph.writer.metrics}))
+            print(json.dumps({"task_tokens": ledger.spent, "write_calls": graph.writer.metrics}))
     finally:
         graph.shutdown()
+
+
+def token_breakdown(trace):
+    return [
+        {
+            "input": c.token_usage.prompt_tokens,
+            "output": c.token_usage.completion_tokens,
+            "reasoning": c.token_usage.reasoning_tokens,
+            "visible": c.token_usage.visible_tokens,
+        }
+        if c.token_usage
+        else None
+        for c in trace.llm_calls
+    ]
 
 
 def evaluate(agent, path, limit, traces):
@@ -204,6 +221,7 @@ def evaluate(agent, path, limit, traces):
                     "seconds": round(time.perf_counter() - start, 3),
                     "calls": len(trace.llm_calls),
                     "tokens": trace.total_tokens,
+                    "rounds": token_breakdown(trace),
                     "termination": trace.termination,
                 },
                 ensure_ascii=False,

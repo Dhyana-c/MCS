@@ -31,8 +31,8 @@
 ## 请求保护与焦点
 
 - Python 默认严格模式。每次发送前检查适配器转换后的完整请求，包括 system、工具定义及参数、材料、生成上限。只有提供与端点匹配的可信计数器才允许发送。计数器签名为 `counter(payload: dict) -> int`，须包含服务端模板开销，返回输入 Token 上界。模型识别失败应抛异常。自定义裸 callable 在严格模式下拒绝发送。
-- CLI 的 `--allow-estimate` 显式启用兼容模式，以请求 JSON 的 UTF-8 字节数估算。它通常偏保守，不提供供应商层面的绝对保证。默认窗口 32768、输出预留 4096、余量 1024、总额度 262144。必须与目标模型实际窗口及最大输出匹配。总额度按每次请求的估算输入加最大输出预留累计，不等于真实账单。一次 evaluate 共享总额度。模型升级后重测。
-- 每次 chat 新建查询档案。模型可随工具调用附带 focus_id、note、keep、done，使用 restore 分页浏览档案或恢复 R 编号。旧分支全文离窗，证据仍在本次查询进程内。ChatTrace.evidence 保存实际引用的工具结果，调用方可自行设定保留期限。引用存在不代表结论语义正确。
+- CLI 的 `--allow-estimate` 显式启用兼容模式，以请求 JSON 的 UTF-8 字节数估算。它通常偏保守，不提供供应商层面的绝对保证。默认窗口 32768、输出预留 4096、余量 1024、总额度 262144。必须与目标模型实际窗口及最大输出匹配。每轮计算最终请求的输入，单独预留该轮的输出上限。整个任务按输入加最大输出预扣，服务返回完整 usage 后按实际输入和输出结算，缺失时保留预扣。累计开销不占下一轮的模型窗口。一次 evaluate 共享总额度。模型升级后重测。
+- 每次 chat 新建查询档案。模型可随工具调用附带 focus_id、note、keep、done，使用 restore 分页浏览档案或恢复 R 编号。并行查询保留最近一批的短引用，最多保留四个焦点的原文引用，空间允许时附短原文。文档视图可折叠连续相同的句子，restore 的字符偏移始终对应未折叠的工具结果。连续两轮无进展时优先尝试 restore。旧分支长文离窗，证据仍在本次查询进程内。ChatTrace.evidence 保存实际引用的工具结果，调用方可自行设定保留期限。引用存在不代表结论语义正确。
 - 旧版 Agent 可通过 `mcs_agent.builder.create_agent(..., request_budget=...)` 选择同一个焦点循环；不传仍是旧循环。旧版 `context_budget` 也可透传。焦点模式优先，建议二选一。严格模式只能保证已接入检查的适配器，第三方插件须自行接入，不要假定自定义网络调用受控。
 
 ```python
@@ -47,6 +47,12 @@ def run(db, model, key, count_request):
     finally:
         agent.memory.shutdown()
 ```
+
+## 推理与下轮输入
+
+兼容 OpenAI 协议且支持 thinking 参数的端点，可用 CLI 的 `--thinking disabled` 或 Python 的 `create_agent(..., thinking="disabled")` 关闭推理。未设置时保持端点默认行为。使用前核对服务返回的 reasoning_tokens，字段缺失时保留未知状态。CLI 的 rounds 分别报告 input、output、reasoning、visible。output 含 reasoning，visible 为差值并包含工具参数。
+
+查询只带入原始问题、工具定义和重新选择的工作材料。历史 reasoning_content 不进入后续请求，也不作为图中证据。当前轮若开启推理，其推理仍会占用本轮输出额度，不能从本轮安全预留中扣掉。详见[真实端点小样本](../bench/v2_moyu_trial.md)。
 
 ## 图和维护
 

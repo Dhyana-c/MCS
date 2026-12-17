@@ -86,14 +86,26 @@ def request_scope(config: RequestBudget):
         _current.reset(token)
 
 
-def guard(payload: dict) -> bool:
+def guard(payload: dict) -> int:
     """Called at the SDK boundary, after model-specific request formatting."""
     ledger = _current.get()
     if ledger is None:
-        return False
+        return 0
     if "options" in payload:
         payload["options"]["num_predict"] = ledger.config.output
     else:
         payload["max_tokens"] = ledger.config.output
-    ledger.check(payload, charge=True)
-    return True
+    # OpenAI SDK merges extra_body into the serialized top-level JSON.
+    if "extra_body" in payload:
+        payload = dict(payload)
+        payload.update(payload.pop("extra_body"))
+    return ledger.check(payload, charge=True)
+
+
+def settle(reserved: int, prompt: int | None, completion: int | None) -> None:
+    """Reconcile the task cap. Only the next payload counts against its own window."""
+    ledger = _current.get()
+    if not reserved or ledger is None:
+        return
+    if type(prompt) is int and prompt > 0 and type(completion) is int and completion >= 0:
+        ledger.spent += prompt + completion - reserved

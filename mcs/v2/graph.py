@@ -100,6 +100,26 @@ class Graph:
                 supplement=True,
             )
 
+    def _identity(self, key):
+        """Bind ambiguous names to the actual original participants, even after cuts."""
+        matches = self.store.rows(
+            """
+            SELECT n.name,n.id FROM nodes n WHERE n.id IN (
+                SELECT entity FROM fact_entities WHERE fact=?
+                UNION SELECT obj FROM event_refs WHERE event=?
+                UNION SELECT ?
+            ) AND n.kind='entity' AND EXISTS (
+                SELECT 1 FROM aliases a JOIN aliases b ON a.name=b.name AND a.universe=b.universe
+                WHERE a.entity=n.id AND a.universe=n.universe AND b.entity<>a.entity
+            ) ORDER BY n.id LIMIT 5""",
+            key,
+            key,
+            key,
+        )
+        if not matches:
+            return ""
+        return " [同名待区分：" + "、".join(f"{n}={k}" for n, k in matches) + "]"
+
     def search(self, query, mode="hybrid", universe=REALITY, kind="all", limit=12, offset=0):
         limit, offset = bounds(limit, offset)
         k = offset + limit + 1
@@ -145,6 +165,21 @@ class Graph:
                     query,
                     k,
                 )
+            terms = list(dict.fromkeys(query.split()))[:8]
+            if not rows and len(terms) > 1:
+                if category in {"entity", "fact"}:
+                    table, col = "nodes", "name || ' ' || content"
+                    where, params = "universe=? AND kind=?", [universe, category]
+                else:
+                    where, params = "universe=?", [universe]
+                score = " + ".join(f"(instr(lower({col}),lower(?))>0)" for _ in terms)
+                rows = self.store.rows(
+                    f"SELECT id FROM (SELECT id, {score} AS hits FROM {table} WHERE {where}) "
+                    "WHERE hits>0 ORDER BY hits DESC,id LIMIT ?",
+                    *terms,
+                    *params,
+                    k,
+                )
             for pos, r in enumerate(rows):
                 matches[r[0]] += 1 / (60 + pos)
         keys = sorted(matches, key=lambda key: (-matches[key], key))[offset:k]
@@ -152,12 +187,14 @@ class Graph:
         for key in keys:
             if key.startswith("S"):
                 row = self.store.rows("SELECT body FROM documents WHERE id=?", key)[0]
-                lines.append(f"[id:{key}] 原文 {row[0][:400]}")
+                lines.append(f"[id:{key}] 原文预览（用 read_source 读取） {row[0][:100]}")
             elif key.startswith("T"):
                 row = self.store.rows("SELECT content,raw FROM events WHERE id=?", key)[0]
                 lines.append(f"[id:{key}] 事件 {row[1]} {row[0]}")
             else:
                 lines.append(display(self.store.node(key)))
+            if not key.startswith("S"):
+                lines[-1] += self._identity(key)
         return ("[部分索引不可用，已用关键词补充]\n" if degraded else "") + page(
             lines, offset, limit
         )
@@ -168,7 +205,7 @@ class Graph:
         lines = []
         remaining = self.view_bytes - 64
         for row in rows:
-            raw = display(row).encode()
+            raw = (display(row) + self._identity(row["id"])).encode()
             if len(raw) > remaining:
                 if not lines:
                     lines.append(raw[: remaining - 40].decode(errors="ignore") + "…[read_source]")
@@ -209,7 +246,11 @@ class Graph:
     ):
         limit, offset = bounds(limit, offset)
         rows = self.store.timeline(universe, refs, start, end, clock, limit + 1, offset, reverse)
-        return page([f"[id:{r['id']}] {r['raw']} {r['content']}" for r in rows], offset, limit)
+        return page(
+            [f"[id:{r['id']}] {r['raw']} {r['content']}" + self._identity(r["id"]) for r in rows],
+            offset,
+            limit,
+        )
 
     def recall(self, limit=5, universe=REALITY):
         rows = self.store.rows(
@@ -225,7 +266,7 @@ class Graph:
             rows = self.store.rows("SELECT id,doc,chunk,body FROM documents WHERE id=?", node_id)
         else:
             rows = self.store.rows(
-                """SELECT d.id,doc,chunk,substr(body,e.start+1,e.end-e.start)
+                """SELECT d.id,doc,chunk,substr(body,max(0,e.start-100)+1,e.end+100-max(0,e.start-100))
                 FROM evidence e JOIN documents d ON d.id=e.source WHERE e.obj=?
                 ORDER BY d.id,e.start LIMIT ? OFFSET ?""",
                 node_id,

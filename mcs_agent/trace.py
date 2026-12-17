@@ -21,6 +21,14 @@ class TokenUsage:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+    @property
+    def visible_tokens(self) -> int | None:
+        """Includes tool arguments. Unknown reasoning metadata is not zero."""
+        if self.completion_tokens is None or self.reasoning_tokens is None:
+            return None
+        return self.completion_tokens - self.reasoning_tokens
 
 
 @dataclass

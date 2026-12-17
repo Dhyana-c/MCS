@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 import time
 
-from mcs.core.request_budget import guard
+from mcs.core.request_budget import guard, settle
 from mcs_agent.llms.base import AgentLLMInterface, AssistantMessage
 from mcs_agent.trace import LLMCallTrace, MessageSummary, TokenUsage
 
@@ -32,8 +32,12 @@ class OpenAIAgentLLM(AgentLLMInterface):
         api_key: str,
         base_url: str | None = None,
         auth_token: str | None = None,  # noqa: ARG002  # openai-compat 忽略；仅 claude 用
+        thinking: str | None = None,
     ) -> None:
         self.model = model
+        if thinking not in (None, "disabled", "enabled"):
+            raise ValueError("Unsupported thinking mode")
+        self.thinking = thinking
         self.api_key = api_key
         self.base_url = base_url
         self._client = None  # 惰性构造后缓存（避免每次 chat 重建 httpx 连接池）
@@ -58,11 +62,15 @@ class OpenAIAgentLLM(AgentLLMInterface):
         kwargs: dict = {"model": self.model, "messages": messages}
         if tools:
             kwargs["tools"] = tools
+        if self.thinking:
+            kwargs["extra_body"] = {"thinking": {"type": self.thinking}}
         guarded = guard(kwargs)
         client = self._get_client()
         if guarded and hasattr(client, "with_options"):
             client = client.with_options(max_retries=0)
         resp = client.chat.completions.create(**kwargs)
+        if resp.usage is not None:
+            settle(guarded, resp.usage.prompt_tokens, resp.usage.completion_tokens)
         latency_ms = (time.perf_counter() - t0) * 1000
 
         # model_dump 保完整 tool_calls 结构（id / type / function），供多轮回放
@@ -80,6 +88,9 @@ class OpenAIAgentLLM(AgentLLMInterface):
                 prompt_tokens=usage.prompt_tokens,
                 completion_tokens=usage.completion_tokens,
                 total_tokens=usage.total_tokens,
+                reasoning_tokens=getattr(
+                    getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None
+                ),
             )
 
         # NOTE: content 假设为 str | None；OpenAI 多模态 content 是 list，将来引入需适配

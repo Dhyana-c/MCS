@@ -93,6 +93,7 @@ class Store:
                 )
             elif app != APP_ID or self.db.execute("PRAGMA user_version").fetchone()[0] != 1:
                 raise ValueError("Expected a new or MCS v2 database; refusing migration in place")
+            self.db.execute("CREATE INDEX IF NOT EXISTS aliases_by_entity ON aliases(entity)")
         except Exception:
             self.db.close()
             raise
