@@ -2,7 +2,7 @@
 
 1. node_class 枚举英化（prompt 暴露 concept/fact）+ parse 双接受（英文/中文/大小写/未知/缺省）
 2. 存储层常量 CLASS_* 取值不变（仍中文常量，非 BREAKING）
-3. 13 个 must/optional prompt 均含「语言跟随」指令；4 个 no prompt（纯 id/编号）不含
+3. 12 个 must/optional prompt 均含「语言跟随」指令；4 个 no prompt（纯 id/编号）不含
 4. gen_aliases 示例去中文化（不再以中文译名作示范）
 5. LANGUAGE_FOLLOW_PROMPT 保留 `# 回答语言` 首行 + 新增主动对齐
 
@@ -20,7 +20,6 @@ from mcs.entities.graph import (
     CLASS_SOURCE,
 )
 from mcs.prompts import (
-    adjudicate,
     decide_directions,
     decide_hub,
     extract_concepts,
@@ -150,7 +149,6 @@ MUST_LANG_PROMPTS = [
 
 OPTIONAL_LANG_PROMPTS = [
     ("generalize", generalize.SYSTEM_PROMPT),
-    ("adjudicate", adjudicate.SYSTEM_PROMPT),
 ]
 
 

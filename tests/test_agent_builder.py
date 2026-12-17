@@ -14,6 +14,7 @@ import yaml
 from mcs.entities.config import MCSConfig
 from mcs_agent.builder import AgentBuilder, AgentConfig, LLMConfig, create_agent
 from mcs_agent.llms import OpenAIAgentLLM
+from mcs_agent.tools import BUILTIN_TOOLS, ToolsetConfig
 
 
 @pytest.fixture
@@ -68,7 +69,22 @@ def test_factory_unified_llm_reaches_mcs_plugin(tmp_db):
         assert plugin.api_key == "sk-real"
         assert plugin.model == "deepseek-chat"
         assert plugin.base_url == "https://api.deepseek.com"  # provider 默认 base_url 填充
-        assert len(agent.schemas) == 13  # 默认 13 内置工具（5 导航 + timeline + 2 语义 + split/merge + 2 跨univ + read_source）
+        assert set(agent.dispatch) == set(BUILTIN_TOOLS)
+        assert len(agent.schemas) == len(BUILTIN_TOOLS)
+    finally:
+        agent.memory.shutdown()
+
+
+def test_factory_filters_default_instructions(tmp_db):
+    agent = create_agent(
+        db_path=tmp_db, llm_provider="deepseek", llm_model="m", llm_api_key="k",
+        tools=ToolsetConfig(enabled=["timeline", "arbitrate"]),
+    )
+    try:
+        assert set(agent.dispatch) == {"timeline"}
+        assert "- timeline：" in agent.system_prompt
+        assert "recall" not in agent.system_prompt
+        assert "learn" not in agent.system_prompt
     finally:
         agent.memory.shutdown()
 
@@ -165,7 +181,8 @@ def test_from_file_unified_llm_reaches_mcs(tmp_path, tmp_db):
         plugin = agent.memory._mcs.write_manager._plugins["deepseek_llm"]
         assert plugin.api_key == "sk-yaml"
         assert plugin.model == "deepseek-chat"
-        assert len(agent.schemas) == 13  # 默认 13 内置工具（5 导航 + timeline + 2 语义 + split/merge + 2 跨univ + read_source）
+        assert set(agent.dispatch) == set(BUILTIN_TOOLS)
+        assert len(agent.schemas) == len(BUILTIN_TOOLS)
     finally:
         agent.memory.shutdown()
 

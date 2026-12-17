@@ -73,7 +73,7 @@ The default configuration SHALL set `token_budget.T` based on the LLM model's co
 
 ### Requirement: 9 个 purpose 的默认 prompt 与 parser 就位
 
-Phase 1 SHALL provide default `SYSTEM_PROMPT` / `USER_TEMPLATE` / `parse(raw) -> ParsedType` for each of these 9 purposes: `extract_concepts`, `judge_relations`, `decide_directions`, `decide_hub`, `navigate_hub`, `adjudicate`, `synthesize`, `gen_aliases`, `gen_summary`.
+Phase 1 SHALL provide default `SYSTEM_PROMPT` / `USER_TEMPLATE` / `parse(raw) -> ParsedType` for each of these 9 purposes: `extract_concepts`, `judge_relations`, `decide_directions`, `decide_hub`, `navigate_hub`, `select_facts_write`, `synthesize`, `gen_aliases`, `gen_summary`.
 
 #### Scenario: 默认 prompt 注册中心
 

@@ -6,7 +6,7 @@
 
 ## 为什么是 LoCoMo
 
-MCS 的**双轨事件模型**（当下事件 vs 谈话中的事件）、universe 时间轴、互斥裁决、agent 工具
+MCS 的**双轨事件模型**（当下事件 vs 谈话中的事件）、universe 时间轴、互斥关系、agent 工具
 （timeline/search）恰恰是为长期对话记忆设计的——LoCoMo 几乎为 MCS 的能力面定制：
 
 | 能力 | LoCoMo 题型（V2 数量） | MCS 对应 |

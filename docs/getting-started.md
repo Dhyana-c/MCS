@@ -72,7 +72,7 @@ mcs.ingest(IngestInput(
 
 ## 4. 查询（query）
 
-**读查询由记忆 agent 驱动**（`mcs_agent`：`search` / `associate` / `reason` / `generalize` / `arbitrate` / `timeline` 分步游走图底座）。固定查询管线（`mcs.query()`）已退役（retire-framework-query-pipeline）——agent 的分步探索本身就是 BFS，不再需要框架侧的 5 段固定管线。上手见 [memory-agent.md](memory-agent.md)。
+**读查询由记忆 agent 驱动**（`mcs_agent`：`search` / `associate` / `reason` / `generalize` / `timeline` 分步游走图底座）。固定查询管线（`mcs.query()`）已退役（retire-framework-query-pipeline）——agent 的分步探索本身就是 BFS，不再需要框架侧的 5 段固定管线。上手见 [memory-agent.md](memory-agent.md)。
 
 框架仅保留**图底座原语**供 agent 与写管线复用。最低层的种子定位可直接调：
 
@@ -108,7 +108,7 @@ mcs-mcp                                   # 或 python -m mcs_mcp
 
 ## 7. 启动记忆 Agent
 
-`mcs_agent` 是一个带对话界面的 ReAct 记忆助手（自有 LLM + 7 个工具 = 5 导航 + generalize/arbitrate 两只读语义判断 + FastAPI + 前端可视化）：
+`mcs_agent` 是一个带对话界面的 ReAct 记忆助手（自有 LLM + 12 个内置工具 + FastAPI + 前端可视化）：
 
 ```bash
 export MCS_CONFIG=/path/to/mcs.yaml       # MCS 图配置

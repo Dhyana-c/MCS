@@ -1,9 +1,9 @@
 """记忆 agent 的工具注册表（可配置工具集）。
 
-13 个内置工具落成 ``ToolSpec`` 注册表 ``BUILTIN_TOOLS``，替代旧 ``loop.py`` 硬编码的
+12 个内置工具落成 ``ToolSpec`` 注册表 ``BUILTIN_TOOLS``，替代旧 ``loop.py`` 硬编码的
 ``MEMORY_TOOLS`` 列表 + ``_dispatch`` if/elif。其中 5 个导航 / 写入工具（learn / search /
 associate / reason / recall）+ 1 个时间线视图工具（``timeline``，某 universe 事件层按
-时间升序、只读不落图）+ 2 个只读语义判断工具（``generalize`` / ``arbitrate``）+
+时间升序、只读不落图）+ 1 个只读语义判断工具（``generalize``）+
 2 个写图语义重组工具（``split`` / ``merge``，调 MCS LLM 插件产方案 + 执行改图、过守门）+
 2 个跨 universe 工具（``get_cross_universe_edges`` 只读取桥 / ``link_cross_universe`` 建概念桥）+
 1 个原文回溯工具（``read_source``，节点 → 来源 chunk 原文、只读不改图）。
@@ -12,7 +12,7 @@ associate / reason / recall）+ 1 个时间线视图工具（``timeline``，某 
 子集、按**工具名**覆盖参数。
 
 **导航 / 判断决策权交给 LLM**（不变）：LLM 决定选哪个工具、哪个种子、哪种模式、哪两个
-节点、对哪几个节点归纳 / 仲裁。``handler`` 为纯函数（调 ``MemoryStore`` 原语、返回文本，
+节点、对哪几个节点归纳。``handler`` 为纯函数（调 ``MemoryStore`` 原语、返回文本，
 不做 trace / 异常隔离）；timing + try/except + ``ToolCallTrace`` 保留在
 ``MemoryAgent._dispatch`` 包装层（见 design D5 / 🟡#3）。
 """
@@ -78,16 +78,6 @@ def _timeline(memory: Any, args: dict) -> str:
 
 def _generalize(memory: Any, args: dict) -> str:
     return memory.generalize(args.get("node_ids", []), args.get("focus"))
-
-
-def _arbitrate(memory: Any, args: dict) -> str:
-    # events_per_fact 从合并 args 取（支持 ToolsetConfig.params 覆盖）；缺省 3（同 MemoryStore.arbitrate）
-    # 注意：本工具内部 purpose=adjudicate，与查询管线的 arbitrate purpose 无关（design D9）
-    return memory.arbitrate(
-        args.get("node_ids", []),
-        args.get("question", ""),
-        events_per_fact=args.get("events_per_fact", 3),
-    )
 
 
 def _split(memory: Any, args: dict) -> str:
@@ -346,39 +336,6 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
         },
         handler=_generalize,
     ),
-    "arbitrate": ToolSpec(
-        name="arbitrate",
-        schema={
-            "type": "function",
-            "function": {
-                "name": "arbitrate",
-                # 命名消歧（design D9）：本工具内部 purpose=adjudicate，
-                # 与查询管线 LLMArbitrationPlugin 的 arbitrate purpose 同名不同域、无关。
-                "description": (
-                    "对若干互斥事实做仲裁裁决：反查每个事实的背书事件、由 LLM 裁决采信"
-                    "哪个事实并给出理由（只读、不改图、不写裁决回图）。"
-                    "node_ids 应为事实节点 id，由前序工具返回的 [id:...] 提供。"
-                    "（本工具内部 purpose=adjudicate，与查询管线的 arbitrate purpose 无关。）"
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "node_ids": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "互斥事实节点 id 列表（应为事实节点）",
-                        },
-                        "question": {
-                            "type": "string",
-                            "description": "裁决的问题 / 语境",
-                        },
-                    },
-                    "required": ["node_ids", "question"],
-                },
-            },
-        },
-        handler=_arbitrate,
-    ),
     "split": ToolSpec(
         name="split",
         schema={
@@ -536,11 +493,10 @@ class ToolsetConfig:
     """工具集配置：启用子集 + 按工具名覆盖参数。
 
     Attributes:
-        enabled: 启用的工具名列表；None = 全部 13 个内置。含未知名时该名被忽略
+        enabled: 启用的工具名列表；None = 全部 12 个内置。含未知名时该名被忽略
             （不暴露 schema，LLM 调它 → ``[error] 未知工具``）。
         params: 按工具名（非原语名）覆盖参数；合并口径 ``handler(memory, {**llm_args, **params})``
-            ——``params`` 覆盖 LLM 同名入参。如 ``{"reason": {"max_hops": 8}}``
-            或 ``{"arbitrate": {"events_per_fact": 3}}``。
+            ——``params`` 覆盖 LLM 同名入参。如 ``{"reason": {"max_hops": 8}}``。
     """
 
     enabled: list[str] | None = None
@@ -571,6 +527,6 @@ def build_toolset(
     return schemas, dispatch
 
 
-# 已废弃别名：= 全 13 内置 schemas（保外部 ``from ... import MEMORY_TOOLS`` 不断裂）。
+# 已废弃别名：= 全 12 内置 schemas（保外部 ``from ... import MEMORY_TOOLS`` 不断裂）。
 # 逻辑已由 BUILTIN_TOOLS + build_toolset 取代；后续 change 移除。
 MEMORY_TOOLS: list[dict] = [spec.schema for spec in BUILTIN_TOOLS.values()]

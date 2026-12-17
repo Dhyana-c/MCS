@@ -23,7 +23,7 @@ from mcs.entities.config import MCSConfig
 from mcs.presets import Phase1Builder, create_mcs
 
 from mcs_agent.llms import AGENT_LLM_REGISTRY, AgentLLMInterface, PROVIDER_TO_MCS_LLM
-from mcs_agent.loop import DEFAULT_SYSTEM_PROMPT, MemoryAgent
+from mcs_agent.loop import MemoryAgent
 from mcs_agent.memory import MemoryStore
 from mcs_agent.tools import ToolsetConfig
 from mcs_agent.trace import ChatTrace
@@ -77,7 +77,7 @@ class AgentConfig:
         mcs_config: 完整 MCSConfig（逃逸口，优先；自带 MCS LLM）。与 db_path 同给则覆盖其
             sqlite path。
         db_path: 存储路径（统一 llm 走 create_mcs 时用；加载已有 db 数据由 SQLiteStore 自动完成）。
-        tools: 工具集配置（启用子集 / 覆盖参数）；默认全部 7 个内置。
+        tools: 工具集配置（启用子集 / 覆盖参数）；默认启用全部内置工具。
         max_turns: 单次 chat 最大 LLM 轮次。
         summary_budget: 注入 system prompt 的图摘要字符预算。
         system_prompt: 系统提示词。
@@ -90,7 +90,7 @@ class AgentConfig:
     tools: ToolsetConfig = field(default_factory=ToolsetConfig)
     max_turns: int = 8
     summary_budget: int = 1000
-    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    system_prompt: str | None = None
     on_trace: Callable[[ChatTrace], None] | None = None
 
     @classmethod
@@ -139,7 +139,7 @@ class AgentConfig:
             tools=tools,
             max_turns=data.get("max_turns", 8),
             summary_budget=data.get("summary_budget", 1000),
-            system_prompt=data.get("system_prompt") or DEFAULT_SYSTEM_PROMPT,
+            system_prompt=data.get("system_prompt") or None,
         )
 
 
@@ -284,7 +284,7 @@ def create_agent(
         tools=tools or ToolsetConfig(),
         max_turns=max_turns,
         summary_budget=summary_budget,
-        system_prompt=system_prompt or DEFAULT_SYSTEM_PROMPT,
+        system_prompt=system_prompt or None,
         on_trace=on_trace,
     )
     return AgentBuilder(config).build()

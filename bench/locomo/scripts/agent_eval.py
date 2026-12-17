@@ -64,7 +64,7 @@ from mcs_agent.trace import ChatTrace
 logger = logging.getLogger(__name__)
 
 # QA 轨工具集：golden_cage QUERY_TOOLS + timeline（temporal 题查叙事时间轴）。
-QUERY_TOOLS = ["search", "associate", "reason", "generalize", "arbitrate", "timeline", "read_source"]
+QUERY_TOOLS = ["search", "associate", "reason", "generalize", "timeline", "read_source"]
 NULL_ANSWER = "Insufficient information."
 DEFAULT_OUT_DIR = _BENCH / "outputs" / "agent_run"
 
@@ -131,7 +131,7 @@ def build_query_system_prompt(doc: LoCoMoDoc) -> str:
         "- **时间 / 先后类问题（when / 日期 / 多久以前）**：优先用 timeline"
         f"（universe={doc.sample_id}）查叙事时间轴——对话里谈及的「发生」（如某人某日做了"
         "什么）落在叙事事件层、按时间排序。\n"
-        "- 撞见互斥事实用 arbitrate 裁决；一组节点共性用 generalize。\n\n"
+        "- 一组节点共性用 generalize。\n\n"
         "# 作答\n"
         "- 找到依据：给简洁、直接的英文答案（一两句，先给结论）。\n"
         "- 时间题：以叙事时间轴上的事实时间为准。\n"

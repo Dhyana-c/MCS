@@ -13,14 +13,12 @@ import pytest
 from mcs.core.errors import LLMParseError
 from mcs.core.plugin import PluginType
 from mcs.core.token_budget import TokenBudget
-from mcs.entities.graph import CLASS_EVENT, CLASS_FACT, REALITY_UNIVERSE, Edge, Node
+from mcs.entities.graph import CLASS_EVENT, REALITY_UNIVERSE, Edge, Node
 from mcs.interfaces.llm import LLMInterface
 from mcs_agent.memory import (
     MemoryShuttingDown,
     MemoryStore,
-    _RECALL_HEADER,
     _event_timestamp,
-    _render_event_line,
     _render_events,
     _render_nodes,
 )
@@ -264,7 +262,7 @@ def _make(store: FakeStore, qe: FakeQueryEngine) -> tuple[MemoryStore, FakeMCS]:
 def _make_with_llm(
     store: FakeStore, qe: FakeQueryEngine, llm: FakeLLMPlugin
 ) -> tuple[MemoryStore, FakeMCS]:
-    """构造带 FakeLLMPlugin 的 MemoryStore（generalize / arbitrate 用）。"""
+    """构造带 FakeLLMPlugin 的 MemoryStore（generalize 用）。"""
     mcs = FakeMCS(store, qe, llm)
     return MemoryStore(lambda: mcs), mcs
 
@@ -877,224 +875,6 @@ def test_generalize_read_only():
     assert store.nodes == before
 
 
-# === arbitrate（互斥裁决·只读） ===
-
-
-def test_arbitrate_basic():
-    """互斥事实 + 事件 → 调 adjudicate purpose、返「采信 [id:X]+理由」、反查了事件。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "事实A"))
-    store.add_node(_n("f2", "事实B"))
-    store.related_events["f1"] = [_ev("e1", "支持A", ts="2026-06-26T00:00:00+00:00")]
-    store.related_events["f2"] = [_ev("e2", "支持B", ts="2026-06-25T00:00:00+00:00")]
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f1"], "reason": "f1 有更近背书"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        out = ms.arbitrate(["f1", "f2"], "哪个对")
-        assert "采信" in out and "[id:f1]" in out and "f1 有更近背书" in out
-        # 反查了 get_related_events（默认 events_per_fact=3）
-        assert ("f1", 3) in store.related_events_calls
-        assert ("f2", 3) in store.related_events_calls
-        assert llm.calls[0][0] == "adjudicate"
-        # material 含两事实全文 + 事件行（行级 _render_event_line，含 timestamp）
-        assert "[id:f1]" in llm.calls[0][2]["material"]
-        assert "2026-06-26" in llm.calls[0][2]["material"]
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_no_events_still_adjudicates():
-    """某事实无背书事件 → 仅据事实本身裁决（不抛、不伪造事件）。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "A"))
-    store.add_node(_n("f2", "B"))
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f2"], "reason": "r"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        out = ms.arbitrate(["f1", "f2"], "q")
-        assert "[id:f2]" in out
-        # material 标「无背书事件」
-        assert "无背书事件" in llm.calls[0][2]["material"]
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_fair_truncation():
-    """事件过多 T 截断的轮转公平：不把某事实事件全削光（max>1 时各事实≥1）。
-
-    构造：fa 事件全比 fb 新。单纯全局最旧截断会把 fb 削到 0；轮转保底使各事实 ≥1
-    （直至全部到 1）。跨多 T 采样验证不变量：max(ca,cb)<=1 或 min(ca,cb)>=1。
-    """
-    for T in (40, 60, 80, 100, 140, 200, 400):
-        store = FakeStore()
-        store.add_node(_n("fa", "事实A"))
-        store.add_node(_n("fb", "事实B"))
-        # fa 的 3 条全比 fb 的 3 条新
-        store.related_events["fa"] = [
-            _ev(f"a{i}", f"较新背书A{i}", ts=f"2026-06-2{6 - i}T00:00:00+00:00") for i in range(3)
-        ]
-        store.related_events["fb"] = [
-            _ev(f"b{i}", f"较旧背书B{i}", ts=f"2026-06-{10 - i}T00:00:00+00:00") for i in range(3)
-        ]
-        qe = FakeQueryEngine(token_budget_T=T)
-        llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["fa"], "reason": "r"}'})
-        ms, _ = _make_with_llm(store, qe, llm)
-        try:
-            ms.arbitrate(["fa", "fb"], "q")
-            mat = llm.calls[0][2]["material"]
-            ca = sum(f"[id:a{i}]" in mat for i in range(3))
-            cb = sum(f"[id:b{i}]" in mat for i in range(3))
-            # 公平不变量：任一事实 ≥2 时，另一事实 MUST ≥1（不被削光）
-            assert (max(ca, cb) <= 1) or (min(ca, cb) >= 1), (
-                f"T={T}: ca={ca} cb={cb}（一方≥2时另一方被削光，违反轮转保底）"
-            )
-            # 估算 == 投喂：喂的 material 有界（≤ T）
-            assert qe.token_budget.estimate(mat) <= qe.token_budget.T
-        finally:
-            ms.shutdown()
-
-
-def test_arbitrate_hallucination_filtered():
-    """LLM 返回的采纳 id 含幻觉 → 过滤掉（不把不相关节点当采纳方）。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "A"))
-    store.add_node(_n("f2", "B"))
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f1", "ghost"], "reason": "r"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        out = ms.arbitrate(["f1", "f2"], "q")
-        assert "[id:f1]" in out and "[id:ghost]" not in out
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_all_filtered_no_adopt():
-    """采纳 id 全被过滤（全幻觉）→ 仍返理由 + 明示「无有效采纳方」（不抛、不伪造）。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "A"))
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["ghost1", "ghost2"], "reason": "都不靠谱"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        out = ms.arbitrate(["f1"], "q")
-        assert "无有效采纳方" in out and "都不靠谱" in out
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_missing_facts_skipped():
-    """不存在的事实 id 跳过；存在的仍裁决。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "A"))
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f1"], "reason": "r"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        out = ms.arbitrate(["f1", "ghost"], "q")
-        assert "[id:f1]" in out
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_empty_returns_hint_no_llm():
-    """空入参 → 提示，MUST NOT 调 LLM。"""
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": [], "reason": ""}'})
-    ms, _ = _make_with_llm(FakeStore(), FakeQueryEngine(), llm)
-    try:
-        out = ms.arbitrate([], "q")
-        assert "无可用事实" in out
-        assert llm.calls == []
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_parse_failure_raises():
-    """LLM 返回非法 JSON → 真 parse 抛 LLMParseError（由 _dispatch 隔离为 [error]）。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "A"))
-    llm = FakeLLMPlugin({"adjudicate": "not json"})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        with pytest.raises(LLMParseError):
-            ms.arbitrate(["f1"], "q")
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_no_llm_raises():
-    """未配 LLM → _get_llm_plugin 抛清晰错误。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "A"))
-    ms, _ = _make(store, FakeQueryEngine())
-    try:
-        with pytest.raises(RuntimeError):
-            ms.arbitrate(["f1"], "q")
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_read_only_and_no_writeback():
-    """只读：不改图、不写裁决回图（节点集不变）。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "A"))
-    store.add_node(_n("f2", "B"))
-    store.related_events["f1"] = [_ev("e1", "x", ts="2026-06-26T00:00:00+00:00")]
-    before = dict(store.nodes)
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f1"], "reason": "r"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        ms.arbitrate(["f1", "f2"], "q")
-    finally:
-        ms.shutdown()
-    assert store.nodes == before
-
-
-def test_arbitrate_estimate_equals_feed():
-    """估算==投喂：喂 LLM 的 material（free_args["material"]）与渲染口径逐字相同。"""
-    store = FakeStore()
-    store.add_node(_n("f1", "事实A"))
-    store.add_node(_n("f2", "事实B"))
-    store.related_events["f1"] = [_ev("e1", "支持A", ts="2026-06-26T00:00:00+00:00")]
-    # f2 无 related_events → get_related_events 返回 [] → 标「无背书事件」
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f1"], "reason": "r"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        ms.arbitrate(["f1", "f2"], "q")
-        mat = llm.calls[0][2]["material"]
-        # 用同一 _render_event_line 口径独立重建，断言逐字相同（估算==渲染口径）
-        expected = "\n".join([
-            "[id:f1] 事实A",
-            "  背书事件（时间倒排）：",
-            "  " + _render_event_line(store.related_events["f1"][0], 1),
-            "[id:f2] 事实B",
-            "  （无背书事件）",
-        ])
-        assert mat == expected
-        assert "material" in llm.calls[0][2]
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_facts_exceed_T_all_rendered():
-    """事实全文本身超 T → 事件全丢光也 MUST 至少渲染所有事实全文（spec 边界）。"""
-    store = FakeStore()
-    big = "超长事实内容" * 100  # 单事实全文远超极小 T
-    store.add_node(_n("f1", big))
-    store.add_node(_n("f2", big))
-    store.related_events["f1"] = [_ev("e1", "x", ts="2026-06-26T00:00:00+00:00")]
-    qe = FakeQueryEngine(token_budget_T=10)  # 极小 T
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f1"], "reason": "r"}'})
-    ms, _ = _make_with_llm(store, qe, llm)
-    try:
-        out = ms.arbitrate(["f1", "f2"], "q")
-        mat = llm.calls[0][2]["material"]
-        # 两事实全文都在；事件被丢光
-        assert "[id:f1]" in mat and "[id:f2]" in mat
-        assert big in mat
-        assert "[id:e1]" not in mat
-        assert "无背书事件" in mat  # 事件全丢 → 标无背书事件
-    finally:
-        ms.shutdown()
-
-
 def test_generalize_single_oversized_node_fed():
     """单节点本身超 T → ≥1 兜底，仍喂该节点（不可拆），返回结论。"""
     store = FakeStore()
@@ -1301,57 +1081,6 @@ def test_ingest_structured_default_work_id_none():
         ms.ingest_structured("c", "2026-06-27T14:30:00")
         assert isinstance(mcs.last_ingest_input, IngestInput)
         assert mcs.last_ingest_input.work_id is None
-    finally:
-        ms.shutdown()
-
-
-# === migration-audit-fixes · A2：arbitrate 按 universe 派生 + 载重过滤 ===
-
-
-def _fact(nid: str, name: str, universe: str = REALITY_UNIVERSE) -> Node:
-    """构造事实节点（node_class=事实，universe 归属）。"""
-    return Node(id=nid, name=name, content=name, node_class=CLASS_FACT, universe=universe)
-
-
-def test_arbitrate_filters_cross_universe_events():
-    """arbitrate 反查事件限同 universe：跨 universe 事件不漏入 material（载重命根）。"""
-    store = FakeStore()
-    store.add_node(_fact("f1", "曹操是丞相", universe="三国演义"))
-    e_same = _ev("e1", "曹操任丞相", ts="200 年", universe="三国演义")
-    e_cross = _ev("e2", "悟空护送唐僧", ts="629 年", universe="西游记")
-    store.add_node(e_same)
-    store.add_node(e_cross)
-    store.related_events["f1"] = [e_same, e_cross]
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f1"], "reason": "三国志载"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        ms.arbitrate(["f1"], "谁说的", events_per_fact=3)
-        material = llm.calls[0][2]["material"]
-        assert "曹操任丞相" in material  # 同 universe 事件入 material
-        assert "悟空护送唐僧" not in material  # 跨 universe 事件被过滤
-    finally:
-        ms.shutdown()
-
-
-def test_arbitrate_cross_universe_facts_warns_uses_first(caplog):
-    """跨 universe 事实（手搓 node_ids）→ warning + 按首事实 universe 反查（不拒裁决）。"""
-    store = FakeStore()
-    store.add_node(_fact("f1", "曹操是丞相", universe="三国演义"))
-    store.add_node(_fact("f2", "悟空是猴", universe="西游记"))
-    e1 = _ev("e1", "三国志载", ts="200 年", universe="三国演义")
-    store.add_node(e1)
-    store.related_events["f1"] = [e1]
-    store.related_events["f2"] = []
-    llm = FakeLLMPlugin({"adjudicate": '{"adopt": ["f1"], "reason": "x"}'})
-    ms, _ = _make_with_llm(store, FakeQueryEngine(), llm)
-    try:
-        with caplog.at_level("WARNING", logger="mcs_agent.memory"):
-            ms.arbitrate(["f1", "f2"], "q", events_per_fact=3)
-        assert any(
-            "三国演义" in r.message and "西游记" in r.message for r in caplog.records
-        )
-        material = llm.calls[0][2]["material"]
-        assert "三国志载" in material  # 按首事实 universe 反查到 e1
     finally:
         ms.shutdown()
 

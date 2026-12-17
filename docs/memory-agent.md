@@ -1,7 +1,7 @@
 # 记忆 Agent
 
 > `mcs_agent` 是建在 MCS 之上的对话式记忆助手：一个 **ReAct loop**，让 LLM 经 tool calling 自主决定
-> 如何在记忆图里导航。本文讲架构、13 个工具（5 导航 + 1 时间线视图 + 2 只读语义判断 + 2 写图语义重组 + 2 跨 universe + 1 只读原文回溯）、单线程封装、FastAPI 后端、启动方式，
+> 如何在记忆图里导航。本文讲架构、12 个工具（5 导航 + 1 时间线视图 + 1 只读语义判断 + 2 写图语义重组 + 2 跨 universe + 1 只读原文回溯）、单线程封装、FastAPI 后端、启动方式，
 > 以及它与 MCP server 的区别。
 >
 > 个人记忆应用（碎片 / 整合 / 日记 / 召回 / 管理看板）已拆为独立 repo / PyPI 包 **`mcs-mem`**，
@@ -24,7 +24,7 @@
 
 ![ReAct loop 单轮状态流转：组装→思考→有工具调用? 是则执行+回灌进下一轮(最多 max_turns) / 否则终止；context_budget 开启时组装前过会话上下文自治拦截；终止类型 implicit / finish / finalized / forced](diagrams/agent-react-state.png)
 
-## 13 个工具（5 导航 + 1 时间线视图 + 2 只读语义判断 + 2 写图语义重组 + 2 跨 universe + 1 只读原文回溯）
+## 12 个工具（5 导航 + 1 时间线视图 + 1 只读语义判断 + 2 写图语义重组 + 2 跨 universe + 1 只读原文回溯）
 
 `BUILTIN_TOOLS`（`tools.py`，`ToolSpec` 注册表）定义的工具，经 tool calling 暴露给 agent 的 LLM
 （`MEMORY_TOOLS` 保留为废弃别名）。工具集可经 `ToolsetConfig` 配置（启用子集 / 按工具名覆盖参数）：
@@ -38,40 +38,36 @@
 | `recall` | `limit`, `universe?` | 回忆最近发生的事件（时间倒排、纯近期口径，受 `limit` 与 T 双约束；限 `universe` 内，默认 `__reality__`，每 universe 独立时间轴不混排） | ✅ |
 | `timeline` | `universe`, `limit?` | 叙事时间线：某 universe 事件层按时间**升序**组装（查询期虚拟视图、只读不落图）。作品世界传作品名、现实传 `__reality__`；作品纪年数字年可排（混合纪年 Phase 2）。与 `recall`（近期倒排）互补 | ✅ |
 | `generalize` | `node_ids`, `focus?` | 概括若干节点的公共上位概念 / 共性（只读 LLM 判断，不改图） | ✅ |
-| `arbitrate` | `node_ids`, `question` | 对若干互斥事实反查背书事件、裁决采信方 + 理由（只读 LLM 判断，不改图） | ✅ |
 | `split` | `node_id`, `focus?` | 拆分粒度耦合的概念节点（类别-特化 / 多实体误并）为多个独立节点（写图，过守门） | ✅ |
 | `merge` | `node_ids`, `focus?` | 合并若干本就同一个的节点（异名/同义/重复建）为一个（写图，互斥禁合，过守门） | ✅ |
 | `get_cross_universe_edges` | `node_id`, `limit?` | 定向查某节点的跨 universe 桥（只读，绕载重）——单 universe 查询默认不跨，需确认跨世界关系（如演义曹操↔正史曹操）时用 | ✅ |
 | `link_cross_universe` | `source_id`, `target_id` | 给两个不同 universe 的节点建概念桥（写图，唯一创建路径）——仅"同一实体的不同世界叙述"时调；同 universe 勿用 | ✅ |
 | `read_source` | `node_id` | 回溯某节点的来源 chunk 原文（只读，绕开 lean 归纳丢精度）。归纳事实 content 精简可能丢原文措辞；核对精确细节（原话、具体数字、确切措辞）时调取该节点抽取自的原文 chunk。普通作答不必 | ✅ |
 
-![13 工具分类与典型链式协作：5 导航 + 1 时间线 + 2 只读语义判断 + 2 写图重组 + 2 跨 universe + 1 只读原文回溯；典型链式 search→associate→reason / →generalize·arbitrate / →split·merge / →get_cross_universe_edges→link_cross_universe / →read_source 核对原文](diagrams/agent-tools.png)
+```mermaid
+flowchart LR
+    search --> associate --> reason
+    search --> read_source
+    search --> generalize
+    search --> get_cross_universe_edges
+```
+
+[查看工具协作图源文件](diagrams/agent-tools.mmd)
+
+默认提示词只列出实际启用的工具。遇到互斥事实时，提示 Agent 展示证据，避免仅凭记录时间判断真伪。调用方提供的自定义提示词保持原样。
 
 未实现的模式以**空壳诚实返回**提示（不伪造）；工具返回的节点都带 `[id:...]`，供后续工具引用
 （`search → associate → reason` 链式导航）。
 
-### generalize / arbitrate：只读 LLM 语义判断
+### generalize：只读 LLM 语义判断
 
-这两个工具与 5 个纯导航工具不同——它们**调 MCS 的 LLM 插件**（经 `read_manager.get_all(PluginType.LLM)`
+该工具**调 MCS 的 LLM 插件**（经 `read_manager.get_all(PluginType.LLM)`
 取实例、`plugin.call(purpose, nodes_in, free_args)`，与 `learn`/`associate` 在 worker 线程触发 LLM 同一
 既定模式），对已捞到的若干节点做**语义判断**，但**不改图、不触发写 / 守门 / 裂变**：
 
 - **`generalize`（归纳）**：给若干节点 id → 渲染为喂 LLM 的 material → 经 `generalize` purpose 让 LLM
   概括它们的公共上位概念 / 共性 → 返回文本。帮 agent 理解一组相关概念的关系，而非靠自身猜测脱钩于图里真实
   存的节点。material 超 `token_budget.T` 时按序丢尾节点截断（≥1 兜底）。
-- **`arbitrate`（仲裁）**：给若干互斥事实 id + 问题 → 经 `store.get_related_events(fact_id, universe=U, limit=K)`
-  （U=首事实 universe）**定向反查**每个事实的背书事件（限同 universe——载重命根、防他世界事件污染裁决；
-  时间倒排、绕载重规则、取最近 K 条，K 默认 3、可经
-  `ToolsetConfig.params["arbitrate"]["events_per_fact"]` 覆盖）→ 自建装配「事实全文 + 其事件行」material
-  （事件复用行级渲染、含 timestamp）→ 经 `adjudicate` purpose 让 LLM 裁决**采信哪个事实 + 理由** → 过滤
-  幻觉 id（只留传入事实 id）→ 渲染「采信 [id:X]（...），理由：...」。事件过多时按**轮转保底**截断 material
-  至 ≤ T（每事实至少留 1 条、不削光某事实致证据失衡）。
-
-> **命名消歧**：`arbitrate` 工具内部走 purpose `adjudicate`，与原查询管线 `LLMArbitrationPlugin`
-> 的 `arbitrate` purpose 同名但**不同域、无关**（后者只返 `list[str]`、不吃事件，且已随读查询编排退役删除）。
-
-两工具的 `node_ids` 由前序工具（`search`/`associate`）返回的 `[id:...]` 提供，返回文本也带 `[id:...]`
-供链式引用。裁决是**建议性只读结论**（非永久解决互斥），最终答复由 agent 综合判断。
 
 ### split / merge：写图语义重组
 
@@ -157,9 +153,9 @@ MCS 非线程安全、SQLite 连接绑创建线程，所以 `MemoryStore`（`mem
 同一个单 worker 线程**（`ThreadPoolExecutor(max_workers=1)`）：每个原语经 `_submit` 丢给 worker、阻塞取结果，
 调用方线程绝不直接触碰 MCS / store。
 
-它在 13 个 LLM 工具之外还暴露 `graph_summary`（读图级主题摘要）、`graph_view`（只读可视化视图）
+它在 12 个 LLM 工具之外还暴露 `graph_summary`（读图级主题摘要）、`graph_view`（只读可视化视图）
 等原语。其中 `find_path` 是 `reason` 工具背后的无向 BFS（下钻成员 + 关系边端点都算邻居）；
-`generalize` / `arbitrate` 是调 MCS LLM 插件的只读语义判断原语（见上节）。
+`generalize` 是调 MCS LLM 插件的只读语义判断原语（见上节）。
 
 ## FastAPI 后端
 
@@ -231,7 +227,7 @@ python -m mcs_agent                        # 基础 agent app（/chat /health /g
 |---|---|---|
 | 谁来决策 | **外部客户端**（Claude Desktop 等）的 LLM | **自带** LLM（ReAct loop） |
 | 接口 | MCP stdio 工具（`query` / `ingest`） | HTTP（`/chat`）+ 前端 |
-| 工具粒度 | 粗（一次 query 走完整管线） | 细（13 个原语，LLM 分步组合） |
+| 工具粒度 | 粗（一次 query 走完整管线） | 细（12 个原语，LLM 分步组合） |
 | 用途 | 把图当工具接入已有 Agent | 独立的对话式记忆助手 |
 
 两者都用单 worker 线程封装 MCS（线程安全铁律），都复用 `mcs.rendering` 的渲染纯函数。

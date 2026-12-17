@@ -88,7 +88,7 @@
 **§4 背景：为什么这么设计（~1000）** —— 详见 §五
 
 **§5 思考主体：agent 游走（~800）**
-- 12 个工具 = 12 个认知动作：记(learn)/找(search)/联想(associate)/推理(reason)/回忆(recall)/时间线(timeline)/归纳(generalize)/仲裁(arbitrate)/拆分(split)/合并(merge)/跨世界(get/link_cross_universe)。
+- 12 个工具 = 12 个认知动作：记(learn)/找(search)/联想(associate)/推理(reason)/回忆(recall)/时间线(timeline)/归纳(generalize)/回溯原文(read_source)/拆分(split)/合并(merge)/跨世界(get/link_cross_universe)。
 - `search → associate → reason` 链 = 人回忆时联想开去。
 - **agent vs 框架 = 0.825 vs 0.695**（同图同题）：证明"让 agent 像人一样有方向地读图"碾压"机器式固定遍历"。
 - [图3：agent 12 工具链]

@@ -324,7 +324,6 @@ def test_default_prompts_registry_complete() -> None:
         "select_nodes_batch",
         "select_facts_write",
         "generalize",
-        "adjudicate",
         "split",
         "merge",
         "merge_content",

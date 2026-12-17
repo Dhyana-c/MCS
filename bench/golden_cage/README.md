@@ -8,7 +8,7 @@ agent 路线**（区别于 multihop_rag 的固定流程管线）：
   两条硬约束由评测侧 `BuildMemory` 保证——写入文本以场景原文钉死（LLM 转述不进图）、
   ingest 注入 `doc_id=场景 title`（文档级溯源）。agent 可在写入后用 `search` 复查、
   `merge`/`split` 收口修图。未调 `learn` 的场景强制补写（记 `forced`），不允许静默丢场景。
-- **查询**：`MemoryAgent` 用 `search`/`associate`/`reason`/`generalize`/`arbitrate`
+- **查询**：`MemoryAgent` 用 `search`/`associate`/`reason`/`generalize`
   导航探索（封闭语料 prompt：答案只来自图、找不到答 `Insufficient information.`），
   `CapturingMemory` 捕获触达节点 → lexical `doc_rerank` → 文档级
   hit@k / recall@k / mrr@k（与 multihop_rag 完全同口径）。

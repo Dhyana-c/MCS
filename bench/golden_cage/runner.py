@@ -1,6 +1,6 @@
 """《黄金笼》agent 查询评测：ReAct agent 导航检索 + 文档级指标。
 
-每题一轮 ``MemoryAgent.chat``（search / associate / reason / generalize / arbitrate
+每题一轮 ``MemoryAgent.chat``（search / associate / reason / generalize
 导航），``CapturingMemory`` 捕获探索期实际触达的节点 → lexical ``doc_rerank`` 映射回
 场景文档 → 与 gold 求交，hit@k / recall@k / mrr@k 与 multihop_rag 完全同口径。
 
@@ -20,7 +20,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable
 
-from bench.golden_cage.data import filter_queries, load
+from bench.golden_cage.data import load
 from bench.golden_cage.metrics import aggregate_metrics, retrieved_docs
 from bench.multihop_rag.builder import _make_mcs
 from bench.plugins.doc_rerank import doc_rerank
@@ -33,7 +33,7 @@ from mcs_agent.trace import ChatTrace
 
 logger = logging.getLogger(__name__)
 
-QUERY_TOOLS = ["search", "associate", "reason", "generalize", "arbitrate"]
+QUERY_TOOLS = ["search", "associate", "reason", "generalize"]
 
 NULL_ANSWER = "Insufficient information."
 
@@ -51,7 +51,6 @@ QUERY_SYSTEM_PROMPT = (
     "  分别 search（多种子比单种子召回好）。\n"
     "- 用 associate 从种子扩展相关事实；比较/多跳问题对每个对象各自展开。\n"
     "- 两个已知节点之间的关系可用 reason 找路径；一组节点的共性可用 generalize；\n"
-    "  撞见互斥事实可用 arbitrate 裁决。\n"
     "- search 无结果时换 1-2 种关键词切入；仍无果按封闭语料规则收尾。\n\n"
     "# 作答\n"
     "- 找到依据：给出简洁、直接的中文答案（一两句话，先给结论）。\n"

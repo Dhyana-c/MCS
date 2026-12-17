@@ -12,10 +12,10 @@ from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolSpec, ToolsetConfig
 # === ToolSpec / BUILTIN_TOOLS / MEMORY_TOOLS 别名 ===
 
 
-def test_builtin_tools_has_13():
+def test_builtin_tools_has_12():
     assert set(BUILTIN_TOOLS) == {
         "learn", "search", "associate", "reason", "recall", "timeline",
-        "generalize", "arbitrate", "split", "merge",
+        "generalize", "split", "merge",
         "get_cross_universe_edges", "link_cross_universe",
         "read_source",
     }
@@ -24,9 +24,9 @@ def test_builtin_tools_has_13():
         assert spec.schema["type"] == "function"
 
 
-def test_memory_tools_alias_is_13_schemas():
-    """MEMORY_TOOLS 废弃别名 = 全 13 内置 schemas（保 import 不断裂）。"""
-    assert len(MEMORY_TOOLS) == 13
+def test_memory_tools_alias_is_12_schemas():
+    """MEMORY_TOOLS 废弃别名 = 全 12 内置 schemas（保 import 不断裂）。"""
+    assert len(MEMORY_TOOLS) == 12
     assert [s["function"]["name"] for s in MEMORY_TOOLS] == [
         "learn",
         "search",
@@ -35,7 +35,6 @@ def test_memory_tools_alias_is_13_schemas():
         "recall",
         "timeline",
         "generalize",
-        "arbitrate",
         "split",
         "merge",
         "get_cross_universe_edges",
@@ -53,7 +52,7 @@ def test_docstring_tool_count_matches_reality():
     from mcs_agent import memory as _memory
     from mcs_agent import tools as _tools
 
-    expected = len(BUILTIN_TOOLS)  # 当前 13
+    expected = len(BUILTIN_TOOLS)  # 当前 12
 
     # tools.py 顶部模块 docstring：含「N 个内置工具」、且明细列了 read_source
     tools_doc = _tools.__doc__ or ""
@@ -70,11 +69,10 @@ def test_docstring_tool_count_matches_reality():
     assert "read_source" in store_doc, "MemoryStore docstring 明细漏 read_source"
 
     # MemoryAgent / loop.py：tools=None 注释与 enabled docstring 应含正确计数
-    # （DEFAULT_SYSTEM_PROMPT 已含 read_source，这里只校计数不再写「12」）
     loop_blob = _loop.__doc__ or ""
     agent_doc = _loop.MemoryAgent.__doc__ or ""
     for label, text in (("loop 模块", loop_blob), ("MemoryAgent", agent_doc)):
-        for stale in ("12 个工具", "12 个内置", "全 12 内置", "全部 12"):
+        for stale in ("13 个工具", "13 个内置", "全 13 内置", "全部 13"):
             assert stale not in text, f"{label} docstring 仍含过期「{stale}」"
 
 
@@ -82,12 +80,12 @@ def test_docstring_tool_count_matches_reality():
 # === build_toolset ===
 
 
-def test_build_toolset_default_all_13():
+def test_build_toolset_default_all_12():
     schemas, dispatch = build_toolset(BUILTIN_TOOLS, None)
     names = {s["function"]["name"] for s in schemas}
     assert names == {
         "learn", "search", "associate", "reason", "recall", "timeline",
-        "generalize", "arbitrate", "split", "merge",
+        "generalize", "split", "merge",
         "get_cross_universe_edges", "link_cross_universe",
         "read_source",
     }
@@ -146,7 +144,6 @@ class _Memory:
     def __init__(self) -> None:
         self.find_path_calls: list[tuple[str, str, int]] = []
         self.generalize_calls: list[tuple[list, str | None]] = []
-        self.arbitrate_calls: list[tuple[list, str, int]] = []
         self.learn_calls: list[tuple[str, str | None]] = []  # A1：(text, work_id)
 
     def find_path(self, s: str, t: str, max_hops: int = 6) -> str:
@@ -169,10 +166,6 @@ class _Memory:
     def generalize(self, node_ids: list, focus: str | None = None) -> str:
         self.generalize_calls.append((list(node_ids), focus))
         return "generalized"
-
-    def arbitrate(self, node_ids: list, question: str, events_per_fact: int = 3) -> str:
-        self.arbitrate_calls.append((list(node_ids), question, events_per_fact))
-        return "adjudicated"
 
 
 def _tc(call_id: str, name: str, args: str) -> dict:
@@ -252,33 +245,6 @@ def test_dispatch_generalize_routes_to_memory():
     assert mem.generalize_calls == [(["c1", "c2"], "宠物")]
 
 
-def test_dispatch_arbitrate_routes_to_memory():
-    """arbitrate 工具 → memory.arbitrate（mock）。"""
-    mem = _Memory()
-    replies = iter(
-        [_assistant(tool_calls=[_tc("1", "arbitrate", '{"node_ids":["f1","f2"],"question":"q"}')]),
-         _assistant(content="done")]
-    )
-    agent = MemoryAgent(mem, lambda m, t: next(replies))
-    agent.chat("x")
-    assert mem.arbitrate_calls == [(["f1", "f2"], "q", 3)]  # 默认 events_per_fact=3
-
-
-def test_dispatch_arbitrate_events_per_fact_override():
-    """ToolsetConfig.params.arbitrate.events_per_fact 覆盖默认 3。"""
-    mem = _Memory()
-    replies = iter(
-        [_assistant(tool_calls=[_tc("1", "arbitrate", '{"node_ids":["f1"],"question":"q"}')]),
-         _assistant(content="done")]
-    )
-    agent = MemoryAgent(
-        mem, lambda m, t: next(replies),
-        tools=ToolsetConfig(params={"arbitrate": {"events_per_fact": 1}}),
-    )
-    agent.chat("x")
-    assert mem.arbitrate_calls == [(["f1"], "q", 1)]  # params 覆盖为 1
-
-
 def test_dispatch_generalize_failure_isolated():
     """memory.generalize 抛异常 → _dispatch 隔离为 [error]，loop 不崩。"""
     mem = _Memory()
@@ -310,3 +276,21 @@ def test_learn_handler_passes_work_id():
     # 无 work_id → None（走现实摄入）
     _learn(mem, {"text": "现实文本"})
     assert mem.learn_calls[-1] == ("现实文本", None)
+
+
+def test_retired_arbitration_is_unavailable_even_with_legacy_config():
+    from mcs.prompts import DEFAULT_PROMPTS
+    from mcs_agent.loop import DEFAULT_SYSTEM_PROMPT
+    from mcs_agent.memory import MemoryStore
+
+    assert "adjudicate" not in DEFAULT_PROMPTS
+    assert not hasattr(MemoryStore, "arbitrate")
+    assert "arbitrate" not in DEFAULT_SYSTEM_PROMPT
+    cfg = ToolsetConfig(enabled=["arbitrate", "timeline", "recall"])
+    agent = MemoryAgent(object(), lambda *_: {}, tools=cfg)
+    assert set(agent.dispatch) == {"timeline", "recall"}
+    assert "arbitrate" not in agent.system_prompt
+    assert "learn" not in agent.system_prompt
+    for name in BUILTIN_TOOLS:
+        assert (f"- {name}：" in agent.system_prompt) == (name in agent.dispatch)
+        assert f"- {name}：" in DEFAULT_SYSTEM_PROMPT

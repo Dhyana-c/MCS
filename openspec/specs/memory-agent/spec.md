@@ -5,11 +5,11 @@ TBD - created by archiving change memory-agent-skeleton, updated by memory-agent
 ## Requirements
 ### Requirement: MemoryStore 单线程包装 MCS
 
-`MemoryStore` SHALL 在单一 worker 线程内构造 MCS 并执行其全部调用（含 `generalize` / `arbitrate` / `split_concept` / `merge_concepts` 的 LLM 调用与改图），规避 MCS 非线程安全与 SQLite 线程亲和。
+`MemoryStore` SHALL 在单一 worker 线程内构造 MCS 并执行其全部调用（含 `generalize` / `split_concept` / `merge_concepts` 的 LLM 调用与改图），规避 MCS 非线程安全与 SQLite 线程亲和。
 
 #### Scenario: 所有 MCS 调用经同一 worker 线程
 
-- **WHEN** 多次并发调用 MemoryStore 的任一原语（learn / search / associate / find_path / recall / generalize / arbitrate / split_concept / merge_concepts）
+- **WHEN** 多次并发调用 MemoryStore 的任一原语（learn / search / associate / find_path / recall / generalize / split_concept / merge_concepts）
 - **THEN** 每次 MUST 经 `ThreadPoolExecutor(max_workers=1)` 串行执行
 - **AND** 调用方线程 MUST NOT 直接触碰 MCS 实例（含 store 与 LLM 插件）
 
@@ -169,7 +169,7 @@ id 台账（visited 节点）SHALL 留在窗口外由框架维护，窗口内仅
 
 ### Requirement: 记忆工具集（导航 / 时间线视图 / 语义判断 / 概念重组 / 跨 universe）
 
-`MemoryAgent` SHALL 经 `ToolSpec` 注册表（`BUILTIN_TOOLS`）向 LLM 暴露**可配置的**导航 / 时间线视图 / 语义判断 / 概念重组 / 跨 universe / **原文回溯**工具集，**默认 13 个**（learn / search / associate / reason / recall / timeline / generalize / arbitrate / **split** / **merge** / get_cross_universe_edges / **link_cross_universe** / **read_source**），分发到 `MemoryStore` 对应原语；工具集经 `ToolsetConfig` 可启用 / 禁用子集、覆盖参数：
+`MemoryAgent` SHALL 经 `ToolSpec` 注册表（`BUILTIN_TOOLS`）向 LLM 暴露**可配置的**导航 / 时间线视图 / 语义判断 / 概念重组 / 跨 universe / **原文回溯**工具集，**默认 12 个**（learn / search / associate / reason / recall / timeline / generalize / **split** / **merge** / get_cross_universe_edges / **link_cross_universe** / **read_source**），分发到 `MemoryStore` 对应原语；工具集经 `ToolsetConfig` 可启用 / 禁用子集、覆盖参数：
 
 - `learn(text, work_id?)` → `memory.learn`（`work_id` 非空时本次写入归该作品 universe、触发阶段 ③b 作品叙事事件抽取；省略 / None = 现实 universe，默认行为不变）
 - `search(query, mode)` → `memory.search`
@@ -178,26 +178,27 @@ id 台账（visited 节点）SHALL 留在窗口外由框架维护，窗口内仅
 - `recall(limit, universe?)` → `memory.recall`（`universe` 默认 `__reality__`，限该 universe 事件近期倒排；查作品世界时传作品名，与 timeline 同口径——跨 universe 时间不可比）
 - `timeline(universe, limit?)` → `memory.timeline`（叙事时间线：某 universe 事件层按时间**升序**组装的只读虚拟视图、不落图）
 - `generalize(node_ids, focus?)` → `memory.generalize`（归纳概括：LLM 概括若干节点的公共上位概念）
-- `arbitrate(node_ids, question)` → `memory.arbitrate`（互斥裁决：反查背书事件、LLM 裁决采信方 + 理由）
 - `split(node_id, focus?)` → `memory.split_concept`（概念拆分：LLM 判耦合 + 产方案 + 执行改图）
 - `merge(node_ids, focus?)` → `memory.merge_concepts`（概念合并：LLM 判同义 + 产方案 + 执行改图）
 - `get_cross_universe_edges(node_id, limit?)` → `memory.get_cross_universe_edges`（跨 universe 桥定向查：只读、绕载重，列出对端 universe 不同的关联 / 互斥边）
 - `link_cross_universe(source_id, target_id)` → `memory.link_cross_universe`（建跨 universe 概念桥：写图、唯一创建路径，两端 universe 必须不同）
 - `read_source(node_id)` → `memory.read_source`（**原文回溯**：读节点 `source_tracking.sources` → 查 `document_chunks.content` 取回来源 chunk 原文。只读、不改图、零 LLM；绕开 lean 归纳丢精度、不冲击核心不变量——原文不入活跃视图常驻、按需调取，详见「read_source 原语（原文回溯）」requirement）
 
-导航 / 判断 / 重组决策权交给 LLM：由 LLM 决定选哪个工具、哪个种子、哪种模式、哪两个节点找路径、**对哪几个节点归纳 / 仲裁 / 拆分 / 合并**、**何时回溯原文核对精确措辞**。`generalize` / `arbitrate` / `read_source` 是**只读**工具（`read_source` 调存储层取原文、不调 MCS LLM 插件、不改图、不触发写 / 守门 / 裂变）；`learn` / `split` / `merge` / `link_cross_universe` 是**写图**工具——`ToolSpec.readonly=False`，自动排除出只读召回（`/recall` 白名单），保"召回 MUST NOT 写图"铁律。**新增写图工具 MUST 标 `readonly=False`**，否则被静默放进只读召回、破坏铁律。
+导航 / 判断 / 重组决策权交给 LLM：由 LLM 决定选哪个工具、哪个种子、哪种模式、哪两个节点找路径、**对哪几个节点归纳 / 拆分 / 合并**、**何时回溯原文核对精确措辞**。`generalize` / `read_source` 是**只读**工具（`read_source` 调存储层取原文、不调 MCS LLM 插件、不改图、不触发写 / 守门 / 裂变）；`learn` / `split` / `merge` / `link_cross_universe` 是**写图**工具——`ToolSpec.readonly=False`，自动排除出只读召回（`/recall` 白名单），保"召回 MUST NOT 写图"铁律。**新增写图工具 MUST 标 `readonly=False`**，否则被静默放进只读召回、破坏铁律。
 
-`split` / `merge` 主 LLM 只给 `node_id(s) + focus`，拆分 / 合并方案由专用 purpose（`split` / `merge`）产出、`MemoryStore` 执行（同 `generalize` / `arbitrate` 模式，唯一区别是改图）。
+`split` / `merge` 主 LLM 只给 `node_id(s) + focus`，拆分 / 合并方案由专用 purpose（`split` / `merge`）产出、`MemoryStore` 执行（同 `generalize` 模式，唯一区别是改图）。
 
-#### Scenario: 默认暴露全部 13 工具
+默认系统提示 MUST 只介绍已启用的工具。遇到互斥事实时，默认提示 MUST 要求列出证据，避免仅凭记录时间判断真伪。自定义系统提示保持原样。
+
+#### Scenario: 默认暴露全部 12 工具
 
 - **WHEN** 构造 agent 时未指定 `ToolsetConfig`（或缺省）
-- **THEN** 暴露给 LLM 的工具 schemas MUST 为全部 13 个内置工具（learn / search / associate / reason / recall / timeline / generalize / arbitrate / split / merge / get_cross_universe_edges / link_cross_universe / read_source）
+- **THEN** 暴露给 LLM 的工具 schemas MUST 为全部 12 个内置工具（learn / search / associate / reason / recall / timeline / generalize / split / merge / get_cross_universe_edges / link_cross_universe / read_source）
 
 #### Scenario: 分发到 MemoryStore 原语
 
 - **WHEN** LLM 调用任一已启用工具
-- **THEN** MUST 经 dispatch 转发到对应 `MemoryStore` 原语（learn / search / associate / find_path / recall / timeline / generalize / arbitrate / split_concept / merge_concepts / get_cross_universe_edges / link_cross_universe / read_source）
+- **THEN** MUST 经 dispatch 转发到对应 `MemoryStore` 原语（learn / search / associate / find_path / recall / timeline / generalize / split_concept / merge_concepts / get_cross_universe_edges / link_cross_universe / read_source）
 
 #### Scenario: 写图工具标 readonly=False
 
@@ -214,7 +215,7 @@ id 台账（visited 节点）SHALL 留在窗口外由框架维护，窗口内仅
 
 #### Scenario: 参数覆盖
 
-- **WHEN** `ToolsetConfig.params` 为某工具指定参数（如 `{"reason": {"max_hops": 8}}` 或 `{"arbitrate": {"events_per_fact": 3}}`，key = 工具名）
+- **WHEN** `ToolsetConfig.params` 为某工具指定参数（如 `{"reason": {"max_hops": 8}}`，key = 工具名）
 - **THEN** dispatch 执行该工具时 MUST 应用覆盖后的参数（而非内置默认值）
 - **AND** `params` 与 LLM 入参同名时 MUST 以 `params` 为准（合并口径 `handler(memory, {**llm_args, **params})`）
 
@@ -678,64 +679,6 @@ id 台账（visited 节点）SHALL 留在窗口外由框架维护，窗口内仅
 - **WHEN** 调用 `generalize`
 - **THEN** MUST 经 `ThreadPoolExecutor(max_workers=1)` 单 worker 线程执行
 - **AND** MUST 只读 `store.get_node` + LLM 插件，MUST NOT 触发写 / 守门 / 裂变
-
----
-
-### Requirement: arbitrate 原语（互斥裁决）
-
-`MemoryStore.arbitrate(node_ids, question)` SHALL 经单 worker 线程对给定**互斥事实**做只读裁决：①取 `node_ids` 对应事实节点 → ②对每个事实经 `store.get_related_events(fact_id, universe=U, limit=K)` **定向反查**其背书事件（`U` 取互斥事实同 universe——invariant，派生自首事实 `facts[0].universe`；任一事实跨 universe 发 warning 仍按首事实 universe 反查；时间倒排、绕载重规则、取最近 K 条、K 可经 `ToolsetConfig.params["arbitrate"]["events_per_fact"]` 覆盖）→ ③**自建装配**「各事实全文 + 其背书事件行」material（事件复用**行级** `_render_event_line` 口径、带 timestamp；MUST NOT 套整函数 `_render_events`——其 recall 专属 header 对每事实重复将语义错位）→ ④**素材 T 有界截断**（守门）→ ⑤经 `adjudicate` purpose 调 MCS 的 LLM 插件裁决**采信方 + 理由**（material 经 `free_args["material"]` 显式传）→ ⑥过滤幻觉 id（只保留传入事实 id）→ 返回「采信 [id:...] + 理由」文本。`arbitrate` 为**只读**原语：不改图、不写裁决结果、不触发写 / 守门 / 裂变。
-
-#### Scenario: 裁决互斥事实返回采纳方与理由
-
-- **WHEN** 传入多个互斥事实 id + 问题
-- **THEN** MUST 反查各事实背书事件、经 `adjudicate` purpose 调 LLM，返回「采信哪个事实 + 理由」文本
-- **AND** 返回文本 MUST 含被采信事实的节点 id（如 `[id:...]`）
-
-#### Scenario: 反查背书事件限同 universe
-
-- **WHEN** 裁决某互斥事实
-- **THEN** MUST 经 `store.get_related_events(fact_id, universe=U, limit=K)` 取该事实的背书事件（`U = facts[0].universe`、时间倒排、最近 K 条）
-- **AND** 反查事件 MUST 限同 universe（MUST NOT 含跨 universe 事件进裁决 material——保载重命根 / 单 universe 时间轴封闭）
-- **AND** 事件素材 MUST 含 timestamp、复用行级 `_render_event_line` 渲染口径（MUST NOT 套整函数 `_render_events`，见 requirement 正文 ③）
-
-#### Scenario: 跨 universe 事实 warning 仍按首事实反查
-
-- **WHEN** 传入的事实 `node_ids` 中存在 `universe != facts[0].universe` 的成员（互斥前提已破）
-- **THEN** MUST 发 warning、仍按首事实 universe 反查事件（MUST NOT 抛异常、MUST NOT 拒整个裁决）
-
-#### Scenario: 无背书事件仍可裁决
-
-- **WHEN** 某事实无背书事件（`get_related_events` 返回空）
-- **THEN** MUST 仅据事实本身裁决（不抛、不伪造事件）
-
-#### Scenario: 事件过多 T 截断（守门，多事实公平）
-
-- **WHEN** 「事实 + 事件」完整 material token 超过 `token_budget.T`
-- **THEN** MUST 按**轮转保底**逐条丢事件至 material ≤ T：每轮在「当前剩余事件数最多的事实」里丢其**最旧一条**（并列取 id 序最大者），且**每事实至少保留 1 条事件**，直至各事实均剩 1 条后方继续轮转丢至 0 条
-- **AND** MUST NOT 单纯按全局时间戳丢更旧事件（会把某事实事件全削光、致证据失衡与裁决偏置）
-- **AND** 截断 MUST 对完整 material 文本整体估算（估算口径 == 渲染口径，禁止分段累加单行 estimate）
-- **AND** 事实本身（零事件）超 T 时仍 MUST 至少渲染所有事实全文（裁决核心是判事实）
-
-#### Scenario: 幻觉 id 过滤
-
-- **WHEN** LLM 返回的采纳 id 不在传入事实 id 集合内
-- **THEN** 该 id MUST 被过滤掉（MUST NOT 把图中不相关 / 不存在的节点当成采纳方）
-
-#### Scenario: 采纳 id 全被过滤（无有效采纳方）
-
-- **WHEN** LLM 返回的采纳 id 经过滤后为空（全是幻觉 / 不存在 id）
-- **THEN** MUST 仍返回 LLM 的理由文本 + 明示「无有效采纳方」（MUST NOT 抛异常、MUST NOT 把图中不相关节点伪造为采纳方）
-
-#### Scenario: 事实节点不存在
-
-- **WHEN** `node_ids` 含不存在的事实 id
-- **THEN** 不存在的 id MUST 被跳过（不抛）；全部不存在时 MUST 返回提示文本（MUST NOT 伪造裁决）
-
-#### Scenario: 经 worker 线程只读
-
-- **WHEN** 调用 `arbitrate`
-- **THEN** MUST 经 `ThreadPoolExecutor(max_workers=1)` 单 worker 线程执行
-- **AND** MUST 只读 `store.get_node` / `get_related_events` + LLM 插件，MUST NOT 触发写 / 守门 / 裂变、MUST NOT 把裁决结果写回图
 
 ---
 

@@ -35,8 +35,7 @@ def language_follow_clause(subject: str, *, extra: str = "") -> str:
     区分：本函数是 prompt 包层、跟随**输入文本 / 被处理节点**的原文语言。
 
     适用：跟随输入原文语言的生成型 prompt（extract_concepts / decide_hub / gen_summary 等）。
-    **不适用**于 source 不同的 prompt（gen_graph_summary 跟随图内多数节点语言、synthesize /
-    adjudicate 跟随查询语言）——那些保留各自手写段，避免骨架套用致 semantic drift。
+    **不适用**于 source 不同的 prompt（gen_graph_summary 跟随图内多数节点语言、synthesize 跟随查询语言）——那些保留各自手写段，避免骨架套用致 semantic drift。
     """
     clause = (
         f"\n\n**语言跟随**（关键）：{subject} MUST 跟随输入原文语言"

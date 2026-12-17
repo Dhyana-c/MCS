@@ -1,15 +1,13 @@
-"""记忆 agent 的记忆底座 —— MCS 的单线程包装，暴露 11 个细粒度原语。
+"""记忆 agent 的记忆底座 —— MCS 的单线程包装，暴露 12 个细粒度原语。
 
 MCS 非线程安全、SQLite 连接绑创建线程，故 MCS 的构造与全部调用都经同一个
 单 worker 线程（同 ``mcs_mcp.server``）。工具（learn / search / associate /
 reason / recall）是对 MCS 能力的薄封装，**导航决策权交给 agent 的 LLM**：
 LLM 决定用哪个工具、哪个种子、哪种模式、哪两个节点找路径。
 
-另有两类**只读语义判断**原语（调 MCS 的 LLM 插件、不改图、不触发写 / 守门 / 裂变）：
+另有一类**只读语义判断**原语（调 MCS 的 LLM 插件、不改图、不触发写 / 守门 / 裂变）：
 
 - ``generalize(node_ids, focus?)``：N 节点 → LLM 概括公共上位概念 / 共性 → 文本。
-- ``arbitrate(node_ids, question)``：互斥事实 → 反查背书事件（``get_related_events``）
-  → 组装「事实 + 事件」素材、T 有界截断 → LLM 裁决采信方 + 理由 → 文本。
 
 另有两类**写图语义重组**原语（调 MCS LLM 插件产方案 + 执行改图 + 过守门）：
 
@@ -230,11 +228,11 @@ def _bfs_path(
 
 
 class MemoryStore:
-    """MCS 的单 worker 线程包装，提供 13 个原语供 agent 调用。
+    """MCS 的单 worker 线程包装，提供 12 个原语供 agent 调用。
 
     5 个导航 / 写入原语（learn / search / associate / find_path / recall）+ 1 个
-    时间线视图原语（``timeline``，某 universe 事件层按时间升序、只读不落图）+ 2 个
-    只读语义判断原语（``generalize`` / ``arbitrate``，调 MCS LLM 插件、不改图）
+    时间线视图原语（``timeline``，某 universe 事件层按时间升序、只读不落图）+ 1 个
+    只读语义判断原语（``generalize``，调 MCS LLM 插件、不改图）
     + 2 个写图语义重组原语（``split_concept`` / ``merge_concepts``，调 MCS LLM 插件
     产方案 + 执行改图、过守门）+ 2 个跨 universe 原语（``get_cross_universe_edges`` /
     ``link_cross_universe``）+ 1 个原文回溯原语（``read_source``，节点 → 来源 chunk
@@ -547,7 +545,7 @@ class MemoryStore:
         """
         return self._submit(self._do_read_source, node_id)
 
-    # === generalize / arbitrate（只读语义判断，调 MCS LLM 插件、不改图） ===
+    # === generalize（只读语义判断，调 MCS LLM 插件、不改图） ===
 
     def _get_llm_plugin(self) -> Any:
         """经 ``read_manager.get_all(PluginType.LLM)`` 取（单实例）LLM 插件。
@@ -607,129 +605,6 @@ class MemoryStore:
     def generalize(self, node_ids: list[str], focus: str | None = None) -> str:
         """归纳概括若干节点的公共上位概念 / 共性（只读、T 有界、不改图）。"""
         return self._submit(self._do_generalize, node_ids, focus)
-
-    def _do_arbitrate(
-        self, node_ids: list[str], question: str, events_per_fact: int
-    ) -> str:
-        """互斥裁决：取事实 → 反查背书事件 → 自建 material → T 轮转截断 → LLM 裁决。
-
-        ``arbitrate`` 为**只读**：只 ``store.get_node`` / ``get_related_events`` + LLM
-        插件，不改图、不写裁决回图。步骤见 ``arbitrate 原语（互斥裁决）`` requirement：
-
-        ① 取事实节点（不存在跳过、全空提示）→ ② 每事实 ``get_related_events`` 定向反查
-        最近 K 条背书事件（时间倒排、绕载重规则）→ ③ **自建装配**「各事实全文 + 其事件行」
-        material（事件复用行级 ``_render_event_line``，**不**套整函数 ``_render_events``——
-        其 recall 专属 header 对每事实重复将语义错位）→ ④ 素材 T 有界截断 → ⑤ 经
-        ``adjudicate`` purpose 调 LLM（material 显式传）→ ⑥ 过滤幻觉 id → 渲染返回。
-
-        **截断（轮转保底，多事实公平）**：完整 material 超 T 时逐条丢事件——每轮丢「剩余
-        事件最多的事实」里**最旧一条**（事实并列取 id 最大者，保确定性），**每事实至少留
-        1 条**；全到 1 条后方继续轮转丢至 0 条；全 0 仍超 T 则停（事实全文不可拆，至少全渲染）。
-        **禁止**单纯按全局时间戳丢——会把某事实事件全削光、致证据失衡与裁决偏置。
-        估算口径 == 渲染口径：对装配出的同一完整 material 文本整体估算（``_build`` 既估又喂）。
-        """
-        store = self._mcs.store
-        k = max(0, int(events_per_fact))
-        facts: list[Node] = []
-        for nid in node_ids or []:
-            n = store.get_node(nid)
-            if n is not None:
-                facts.append(n)
-        if not facts:
-            return "（无可用事实：传入的 node_ids 全部不存在或为空，无法裁决）"
-
-        # 仲裁 universe 派生（A2）：互斥事实构造上恒同 universe（write_pipeline 拒跨
-        # universe 互斥 + store invariant 双护）。universe 是派生值非入参——arbitrate
-        # 公共签名不动。跨 universe 出现 = 互斥前提已破（如手搓 node_ids），按首事实
-        # universe 反查、warning 不拒整个裁决。
-        arb_universe = facts[0].universe
-        universes_seen = {f.universe for f in facts}
-        if len(universes_seen) > 1:
-            logger.warning(
-                "arbitrate 收到跨 universe 事实 %s，按首事实 universe=%s 反查事件",
-                sorted(universes_seen), arb_universe,
-            )
-
-        # 每事实反查背书事件（get_related_events 已时间倒排 + limit）；限 arb_universe：
-        # 载重命根——核心不反查同 universe 的他世界事件（防污染裁决，A2）。
-        blocks: list[tuple[Node, list[Node]]] = []
-        for f in facts:
-            evs = (
-                store.get_related_events(f.id, universe=arb_universe, limit=k)
-                if k > 0 else []
-            )
-            blocks.append((f, list(evs or [])))
-
-        tb = self._mcs.query_engine.token_budget
-
-        def _fact_label(n: Node) -> str:
-            name = (n.name or "").strip()
-            content = (n.content or "").strip()
-            return f"{name} — {content}" if (content and content != name) else name
-
-        def _build(retain: list[int]) -> str:
-            """按各事实保留事件数装配 material（估算与投喂共用，铁律一）。"""
-            parts: list[str] = []
-            for (f, evs), r in zip(blocks, retain):
-                parts.append(f"[id:{f.id}] {_fact_label(f)}")
-                if r > 0:
-                    parts.append("  背书事件（时间倒排）：")
-                    for i, e in enumerate(evs[:r], 1):
-                        parts.append("  " + _render_event_line(e, i))
-                else:
-                    parts.append("  （无背书事件）")
-            return "\n".join(parts)
-
-        # 各事实初始保留 = min(其事件数, K)
-        retain = [min(len(evs), k) for (_, evs) in blocks]
-        material = _build(retain)
-        while tb.estimate(material) > tb.T:
-            # Phase A：还有事实 >1 条 → 丢「剩余最多事件的事实」里最旧一条，每事实≥1
-            over_one = [i for i in range(len(blocks)) if retain[i] > 1]
-            if over_one:
-                m = max(retain[i] for i in over_one)
-                cands = [i for i in over_one if retain[i] == m]
-                drop = max(cands, key=lambda i: facts[i].id)  # 并列取 id 最大
-            else:
-                # Phase B：全 ≤1 → 继续轮转丢至 0（事实全文本身超 T，至少全渲染）
-                ones = [i for i in range(len(blocks)) if retain[i] == 1]
-                if not ones:
-                    break  # 全 0，无法再丢
-                drop = max(ones, key=lambda i: facts[i].id)
-            retain[drop] -= 1  # 丢该事实保留前缀的末位（最旧一条）
-            material = _build(retain)
-
-        llm = self._get_llm_plugin()
-        result: dict = llm.call(
-            purpose="adjudicate",
-            nodes_in=facts,
-            free_args={"query": question or "", "material": material},
-        )
-
-        # 幻觉 id 过滤：只留传入事实 id（parse 不知传入集合，只解析结构）
-        valid_ids = {f.id for f in facts}
-        adopt = [aid for aid in result.get("adopt", []) if aid in valid_ids]
-        reason = result.get("reason", "")
-        by_id = {f.id: f for f in facts}
-        if adopt:
-            chosen = "；".join(
-                f"采信 [id:{aid}]（{_fact_label(by_id[aid])}）" for aid in adopt
-            )
-            return f"{chosen}\n理由：{reason}"
-        return f"无有效采纳方\n理由：{reason}"
-
-    def arbitrate(
-        self,
-        node_ids: list[str],
-        question: str,
-        events_per_fact: int = 3,
-    ) -> str:
-        """对若干互斥事实做只读裁决（反查背书事件、T 有界素材、LLM 裁决采信方 + 理由）。
-
-        ``events_per_fact`` 每事实反查的背书事件上限（默认保守 3，可经
-        ``ToolsetConfig.params["arbitrate"]["events_per_fact"]`` 覆盖）。
-        """
-        return self._submit(self._do_arbitrate, node_ids, question, events_per_fact)
 
     # === split / merge（概念重组·写图，调 MCS LLM 插件产方案 + 执行改图） ===
 

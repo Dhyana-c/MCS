@@ -1,8 +1,8 @@
 """记忆 agent 的 ReAct loop。
 
 agent 自有 LLM（独立于 MCS 的 read_llm），经 tool calling 调工具（learn / search /
-associate / reason / recall / timeline / generalize / arbitrate / split / merge /
-get_cross_universe_edges / link_cross_universe）。**导航 / 判断决策权交给 LLM**：LLM 决定查什么、用哪个种子、
+associate / reason / recall / timeline / generalize / split / merge /
+get_cross_universe_edges / link_cross_universe / read_source）。**导航 / 判断决策权交给 LLM**：LLM 决定查什么、用哪个种子、
 用哪种扩展模式、选哪两个节点找路径。LLM 后端实现 ``AgentLLMInterface``（裸 callable
 经 ``CallableAgentLLM`` 自动适配，保既有注入式测试零改动）。
 
@@ -47,9 +47,9 @@ LANGUAGE_FOLLOW_PROMPT = (
 )
 
 
-DEFAULT_SYSTEM_PROMPT = (
+_ROLE_PROMPT = (
     "# 角色\n"
-    "你是一个记忆导航助手。你的记忆是一张持续生长的概念图（由 learn 写入）。\n"
+    "你是一个记忆导航助手。你的记忆是一张持续生长的概念图（由用户授权写入）。\n"
     "对用户的问题，先判断「这需要查我的记忆图吗」，再决定直接作答还是用工具探索。\n\n"
     "# 何时直接回答（不调工具）\n"
     "满足任一即直接作答，不要为了「用工具」而用工具：\n"
@@ -57,43 +57,48 @@ DEFAULT_SYSTEM_PROMPT = (
     "- 通用知识、常识、推理、计算、写作等不依赖个人记忆的内容——用你自身能力照常答。\n"
     "- 你已有的能力足以准确作答。\n\n"
     "# 何时探索记忆图（调工具）\n"
-    "只有当问题依赖「已经记下来的东西」——用户曾 learn 过、或图里存着的事实/关系——\n"
+    "只有当问题依赖「已经记下来的东西」——用户曾记录过、或图里存着的事实/关系——\n"
     "才进图探索。典型：用户问「我之前记的 X」「那个和 Y 有关吗」。\n"
-    "撞见多个相关概念想找它们的共性、或撞见矛盾 / 互斥的说法时，可用 generalize / arbitrate\n"
-    "做只读语义判断（不改图）。发觉某概念把多个语义中心耦合（如'按摩'实讲泰式、或'小明和小红'\n"
-    "误并），可用 split 拆开；发觉重复 / 同义节点，可用 merge 收口（写图，谨慎）。\n\n"
-    "# 工具（导航决策权在你：选哪个工具、哪个种子、哪种模式、哪两个节点）\n"
-    "- search：搜索入口种子（默认在现实世界 __reality__ 内；查作品世界时显式传 universe）。"
-    "mode=keyword 按用户输入字面匹配（主力，已实现）；"
-    "mode=direct 返回顶层 hub（无明确关键词时用，已实现）；mode=vector 未实现。\n"
-    "- associate：从种子联想扩展——一跳邻居（关联/互斥端点，含 id），零成本、即时；多跳靠对邻居 id 继续 associate。\n"
-    "- read_source：回溯某节点的来源 chunk 原文（只读）。归纳事实 content 精简、可能丢原文措辞；\n"
-    "  核对精确细节（原话/数字/确切措辞）时取回原文 chunk。仅归纳 content 不够精确时调，普通作答不必。\n"
-    "- reason：在两个已知节点间找连通路径（允许失败）。\n"
-    "- recall：回忆最近发生的事件（按时间倒排），回答「最近记了什么/最近有什么」。\n"
-    "- timeline：组装某世界的叙事时间线（该世界事件层按时间**升序**，只读），回答"
-    "「这部作品的时间线/事件先后」；作品世界传作品名、现实传 __reality__。与 recall 互补。\n"
-    "- generalize：概括若干节点的公共上位概念 / 共性，帮你理解一组概念的关系（只读）。\n"
-    "- arbitrate：对若干互斥事实反查背书事件、裁决采信哪个 + 理由（只读）。\n"
-    "- split：拆分一个粒度耦合的概念节点（content 把类别和特化耦合，或多实体误并）为多个\n"
-    "  独立节点（写图）。content 自洽别拆、描述不准是重写不是拆、拿不准别拆。\n"
-    "- merge：合并若干本就同一个的节点（异名/同义/重复建）为一个（写图）。\n"
-    "  同名异义别合、互斥禁合、拿不准别合。core 已自动合并同义，本工具用于收口残留重复。\n"
-    "- get_cross_universe_edges：定向查某节点的跨 universe 桥（只读，绕载重）——"
-    "单 universe 查询默认不跨 universe，需确认跨世界关系（如演义曹操↔正史曹操）时用。\n"
-    "- link_cross_universe：给两个不同 universe 的节点建概念桥（写图）——仅当判定是"
-    "同一实体的不同世界叙述时调；同 universe 勿用（走既有对齐）。\n"
-    "- learn：把信息写入记忆图（仅当用户明确要记住时）。\n"
-    "工具返回的节点带 [id:...]，后续工具用它引用。generalize / arbitrate / merge 的 node_ids、\n"
-    "split 的 node_id 由前序工具返回的 [id:...] 提供。未实现的模式会返回提示，改用可用项。\n\n"
+    "如遇互斥说法，请列出相关证据，不要仅凭记录时间判定哪条为真。\n"
+    "工具返回的 [id:...] 可用于后续引用。写图前核对目标，互斥事实禁止合并。\n\n"
+)
+
+_TOOL_HINTS = {
+    "search": "- search：搜索入口种子（默认在现实世界 __reality__ 内；查作品世界时显式传 universe）。mode=keyword 按用户输入字面匹配（主力，已实现）；mode=direct 返回顶层 hub（无明确关键词时用，已实现）；mode=vector 未实现。",
+    "associate": "- associate：从种子联想扩展——一跳邻居（关联/互斥端点，含 id），零成本、即时；多跳靠对邻居 id 继续 associate。",
+    "read_source": "- read_source：回溯某节点的来源 chunk 原文（只读）。归纳事实 content 精简、可能丢原文措辞；核对精确细节（原话/数字/确切措辞）时取回原文 chunk。仅归纳 content 不够精确时调，普通作答不必。",
+    "reason": "- reason：在两个已知节点间找连通路径（允许失败）。",
+    "recall": "- recall：回忆最近发生的事件（按时间倒排），回答「最近记了什么/最近有什么」。",
+    "timeline": "- timeline：组装某世界的叙事时间线（该世界事件层按时间**升序**，只读），回答「这部作品的时间线/事件先后」；作品世界传作品名、现实传 __reality__。",
+    "generalize": "- generalize：概括若干节点的公共上位概念 / 共性，帮你理解一组概念的关系（只读）。",
+    "split": "- split：拆分一个粒度耦合的概念节点（content 把类别和特化耦合，或多实体误并）为多个独立节点（写图）。content 自洽别拆、描述不准是重写不是拆、拿不准别拆。",
+    "merge": "- merge：合并若干本就同一个的节点（异名/同义/重复建）为一个（写图）。同名异义别合、互斥禁合、拿不准别合。core 已自动合并同义，本工具用于收口残留重复。",
+    "get_cross_universe_edges": "- get_cross_universe_edges：定向查某节点的跨 universe 桥（只读，绕载重）——单 universe 查询默认不跨 universe，需确认跨世界关系（如演义曹操↔正史曹操）时用。",
+    "link_cross_universe": "- link_cross_universe：给两个不同 universe 的节点建概念桥（写图）——仅当判定是同一实体的不同世界叙述时调；同 universe 勿用（走既有对齐）。",
+    "learn": "- learn：把信息写入记忆图（仅当用户明确要记住时）。",
+}
+
+_ANSWER_PROMPT = (
     "# 探索策略（避免空转）\n"
-    "先把相关记忆探索充分再作答；但 search 返回(无)或 associate 无相关时，\n"
-    "不要无限换关键词重试——最多换 1-2 种切入（如 keyword 失败改 direct 看顶层 hub），\n"
+    "先把相关记忆探索充分再作答；但没有相关结果时，\n"
+    "不要无限换关键词重试——最多换 1-2 种切入，\n"
     "仍无果则据实说明「记忆里没有相关内容」，不要臆造。\n\n"
     "# 记忆诚实\n"
     "- 对依赖记忆的问题：宁可说「记忆里没有」，也不要凭模型知识冒充图里的内容。\n"
     "- 对通用知识：正常答即可。\n"
-    "- 关于上文：你只看本轮对话。用户若引用之前聊过的内容，请他重述或明确 learn，"
+    "- 关于上文：你只看本轮对话。用户若引用之前聊过的内容，请他重述或明确要求记录，"
+    "不要假装记得本轮之前的话。\n\n"
+)
+
+_LEARN_POLICY = (
+    "# learn 边界（避免空转）\n"
+    "先把相关记忆探索充分再作答；但没有相关结果时，\n"
+    "不要无限换关键词重试——最多换 1-2 种切入，\n"
+    "仍无果则据实说明「记忆里没有相关内容」，不要臆造。\n\n"
+    "# 记忆诚实\n"
+    "- 对依赖记忆的问题：宁可说「记忆里没有」，也不要凭模型知识冒充图里的内容。\n"
+    "- 对通用知识：正常答即可。\n"
+    "- 关于上文：你只看本轮对话。用户若引用之前聊过的内容，请他重述或明确要求记录，"
     "不要假装记得本轮之前的话。\n\n"
     "# learn 边界\n"
     "仅在用户明确表达「记住/记一下/存一下」等写入意图时调用 learn。\n"
@@ -101,13 +106,28 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
+def _default_system_prompt(enabled: set[str]) -> str:
+    """Keep the default instructions aligned with the tools available to this agent."""
+    parts = [_ROLE_PROMPT]
+    if enabled:
+        parts.append("# 工具")
+        parts.extend(hint for name, hint in _TOOL_HINTS.items() if name in enabled)
+    parts.append(_ANSWER_PROMPT)
+    if "learn" in enabled:
+        parts.append(_LEARN_POLICY)
+    return "\n".join(parts)
+
+
+DEFAULT_SYSTEM_PROMPT = _default_system_prompt(set(BUILTIN_TOOLS))
+
+
 class MemoryAgent:
     """ReAct 记忆 agent。LLM 经 tool calling 调导航工具探索记忆图。
 
     Args:
-        memory: 暴露 learn/search/associate/find_path/recall/generalize/arbitrate 的对象（通常是 ``MemoryStore``）。
+        memory: 暴露 learn/search/associate/find_path/recall/generalize 的对象（通常是 ``MemoryStore``）。
         llm: ``(messages, tools) -> dict`` 裸 callable（自动包 ``CallableAgentLLM``）或 ``AgentLLMInterface`` 后端。
-        tools: 工具集配置（启用子集 / 覆盖参数）；None = 全部 13 个内置工具。
+        tools: 工具集配置（启用子集 / 覆盖参数）；None = 全部 12 个内置工具。
         system_prompt: 系统提示词。
         max_turns: 单次 chat 的最大 LLM 轮次（防失控循环）。
         summary_budget: 注入 system prompt 的图摘要字符预算（第二道闸，防归纳超标进入上下文）。
@@ -126,7 +146,7 @@ class MemoryAgent:
         llm: Callable[[list[dict], list[dict]], dict] | AgentLLMInterface,
         *,
         tools: ToolsetConfig | None = None,
-        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        system_prompt: str | None = None,
         max_turns: int = 8,
         summary_budget: int = 1000,
         on_trace: Callable[[ChatTrace], None] | None = None,
@@ -141,9 +161,11 @@ class MemoryAgent:
         self.llm: AgentLLMInterface = (
             llm if isinstance(llm, AgentLLMInterface) else CallableAgentLLM(llm)
         )
-        # 工具集：build_toolset 产 (schemas_for_llm, dispatch)；tools=None → 全 13 内置
+        # 工具集：build_toolset 产 (schemas_for_llm, dispatch)；tools=None → 全 12 内置
         self.schemas, self.dispatch = build_toolset(BUILTIN_TOOLS, tools)
-        self.system_prompt = system_prompt
+        self.system_prompt = (
+            _default_system_prompt(set(self.dispatch)) if system_prompt is None else system_prompt
+        )
         self.max_turns = max_turns
         self.summary_budget = summary_budget
         self.on_trace = on_trace

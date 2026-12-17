@@ -174,6 +174,8 @@ mcs-mcp                          # 或 python -m mcs_mcp
 
 ## 作为 Agent 服务
 
+主线保留事件时间、时间线、互斥关系和原文回溯。遇到冲突时，默认提示要求列出证据，避免仅按记录时间选择事实。旧配置中的 `arbitrate` 会按未知工具跳过，自定义提示词应移除对它的调用。
+
 MCS 也内置 **对话式记忆 agent**（`mcs_agent`）：建在 MCS 之上的 ReAct loop，让 LLM 经 tool calling 自主在记忆图里导航，配 FastAPI 后端 + 前端对话 UI。
 
 ```bash

@@ -2,6 +2,10 @@
 
 > 所有归档 change 的按时间倒序索引。每个条目链接到对应的 `openspec/changes/archive/` 目录。
 
+## 未发布
+
+- 移除 Agent 的 `arbitrate` 工具、MemoryStore 同名方法与 `adjudicate` 提示词。默认提示按启用的工具生成。保留事件查询和互斥关系，无需为此变更迁移数据。
+
 ## 2026-07-26
 
 - **[agent-source-recall](openspec/changes/archive/2026-07-26-agent-source-recall/)** — LoCoMo single-hop 精度解法=原文回溯（非改抽取）：`document_chunks` 表加 `content` 列存原文 chunk；ingest 时 `IdempotencyCheckPlugin` 把 chunk text 连同 hash 写入；agent 新增 `read_source(node_id)` 工具，从事实/概念节点的 source_tracking 回溯来源 chunk 原文拿精确措辞（事实仍 lean 不破坏不变量，原文按需调取有界）；locomo `QUERY_TOOLS` 加 `read_source`。

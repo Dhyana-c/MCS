@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from mcs.interfaces.llm import PromptBundle
 from mcs.prompts import (
-    adjudicate,
     decide_directions,
     decide_hub,
     extract_concepts,
@@ -103,11 +102,6 @@ DEFAULT_PROMPTS: dict[str, PromptBundle] = {
         system=generalize.SYSTEM_PROMPT,
         template=generalize.USER_TEMPLATE,
         parse=generalize.parse,
-    ),
-    "adjudicate": PromptBundle(
-        system=adjudicate.SYSTEM_PROMPT,
-        template=adjudicate.USER_TEMPLATE,
-        parse=adjudicate.parse,
     ),
     "split": PromptBundle(
         system=split.SYSTEM_PROMPT,

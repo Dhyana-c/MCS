@@ -37,7 +37,7 @@ def _default_for_purpose(purpose: str) -> Any:
     if purpose in {"synthesize", "gen_summary"}:
         return ""
     # extract_concepts, judge_relations, decide_directions, navigate_hub,
-    # arbitrate, gen_aliases, select_nodes 均默认为空列表。
+    # gen_aliases, select_nodes 均默认为空列表。
     # 注意：select_nodes 默认返回空列表意味着 _traverse 中种子不会被选中。
     # 测试需要显式设置 select_nodes 的响应来控制筛选行为。
     return []

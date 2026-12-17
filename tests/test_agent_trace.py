@@ -278,9 +278,6 @@ class _FakeMemory:
     def generalize(self, node_ids: list, focus: str | None = None) -> str:
         return "[memory] 概括结论"
 
-    def arbitrate(self, node_ids: list, question: str, events_per_fact: int = 3) -> str:
-        return "[memory] 裁决结论"
-
 
 def _assistant(content: str | None = None, tool_calls: list[dict] | None = None) -> dict:
     msg: dict = {"role": "assistant", "content": content}
