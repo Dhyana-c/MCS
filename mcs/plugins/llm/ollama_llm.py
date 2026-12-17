@@ -27,6 +27,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from mcs.core.errors import LLMCallError
+from mcs.core.request_budget import guard
 from mcs.interfaces.llm import LLMInterface
 
 if TYPE_CHECKING:
@@ -124,6 +125,7 @@ class OllamaLLMPlugin(LLMInterface):
             },
         }
 
+        guard(payload)
         try:
             resp = self.client.post(self.chat_url, json=payload)
         except Exception as e:

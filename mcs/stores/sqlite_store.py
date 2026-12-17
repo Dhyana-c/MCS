@@ -23,9 +23,9 @@ from mcs.entities.graph import (
     CLASS_EVENT,
     CLASS_FACT,
     CORE_NODE_CLASSES,
-    REALITY_UNIVERSE,
     EDGE_ASSOC,
     EDGE_MUTEX,
+    REALITY_UNIVERSE,
     Edge,
     Node,
     Subgraph,
@@ -112,6 +112,10 @@ class SQLiteStore(StoreInterface):
             self.conn = conn
         else:
             self.conn = sqlite3.connect(self.path)
+        if self.conn.execute("PRAGMA application_id").fetchone()[0] == 0x4D435332:
+            if conn is None:
+                self.conn.close()
+            raise ValueError("MCS v2 database requires the v2 store")
         self._schema_extensions = schema_extensions or []
         self._node_extensions = node_extensions or {}
         self._edge_extensions = edge_extensions or {}

@@ -1,0 +1,220 @@
+"""Offline integration tests. The fake provider replaces only the SDK transport."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from mcs.core.request_budget import BudgetError, RequestBudget, TooLarge, guard, request_scope
+from mcs.v2 import Cut, Graph, create_agent
+from mcs.v2.ingest import interval
+from mcs.v2.store import REALITY
+from tests.v2_helpers import action, company, counter, provider
+
+
+@pytest.fixture
+def graph(tmp_path):
+    g = Graph(tmp_path / "test.db")
+    yield g
+    g.shutdown()
+
+
+def test_directional_compression_and_replay(graph):
+    doc, data = company()
+    result = graph.ingest(doc, data=data)
+    src = result["entities"]["C"]
+    employee = result["entities"]["0"]
+    job = result["facts"][1]
+    plans = graph.propose(src)
+    assert len(plans) == 5
+    graph.store.apply_cuts(plans)
+    assert len(graph.store.outgoing(src)) == 1
+    assert len(graph.store.outgoing(src, complete=True)) == 6
+    assert len(graph.store.path(src, employee)) == 5
+    assert graph.store.path(employee, src) == (employee, job, src)
+    assert len(graph.store.path(src, job)) == 6
+    assert graph.ingest(doc, data=data)["duplicate"]
+    graph.ingest(doc, doc="copy", data=data, bindings=result["entities"])
+    assert len(graph.store.outgoing(src)) == 1
+    assert "员工0属于公司甲" in graph.read_source(job)
+    assert graph.store.undo(src) == 5
+    assert len(graph.store.outgoing(src)) == 6
+
+
+def test_random_event_sampling_keeps_original_and_survives_compaction(graph):
+    doc, data = company()
+    for i in range(1, 9):
+        text = f"员工0于2024年{i}月参加会议，备注：并未离职。"
+        doc += "\n" + text
+        data["events"].append(
+            {
+                "text": "遗漏了否定的模型摘要",
+                "quote": text,
+                "refs": ["0"],
+                "time": f"2024年{i}月",
+                "date": f"2024-{i:02d}",
+            }
+        )
+    result = graph.ingest(doc, data=data)
+    person = result["entities"]["0"]
+    rows = graph.store.sample_events(person, 100)
+    assert len(rows) == 9
+    assert len({r["id"] for r in rows}) == 9
+    assert all(r["content"] in doc for r in rows)
+    assert len(graph.store.sample_events(person)) == 5
+    assert "并未离职" in graph.events_for(person, 100)
+    assert graph.events_for(result["entities"]["1"]) == "(无)"
+    with pytest.raises(ValueError):
+        graph.events_for(result["facts"][0])
+    with pytest.raises(sqlite3.IntegrityError), graph.store.write() as db:
+        db.execute("UPDATE events SET content='summary'")
+    graph.store.apply_cuts(graph.propose(result["entities"]["C"]))
+    assert {tuple(r) for r in rows} == {tuple(r) for r in graph.store.sample_events(person, 100)}
+    # Use deterministic sort keys to ensure selection happens before LIMIT.
+    graph.store.db.create_function("random", 0, iter(range(9)).__next__)
+    first = graph.store.sample_events(person, 1)[0]["id"]
+    graph.store.db.create_function("random", 0, iter(range(9, 0, -1)).__next__)
+    assert graph.store.sample_events(person, 1)[0]["id"] != first
+
+
+def test_large_department_not_limited_to_first_page(graph):
+    doc, data = company(1000)
+    result = graph.ingest(doc, data=data)
+    src = result["entities"]["C"]
+    plans = graph.propose(src, 1000)
+    assert len(plans) == 1000
+    graph.store.apply_cuts(plans)
+    assert len(graph.store.outgoing(src)) == 1
+    assert len(graph.store.outgoing(src, 2000, complete=True)) == 1001
+
+
+def test_atomic_plan_dependency_and_no_invented_paths(graph):
+    doc, data = company()
+    r = graph.ingest(doc, data=data)
+    src = r["entities"]["C"]
+    plans = graph.propose(src)
+    p = plans[1]
+    with pytest.raises(ValueError):
+        graph.store.apply_cuts([plans[0], Cut(src, p.dst, (src, "fake", "other", p.dst))])
+    assert len(graph.store.outgoing(src)) == 6
+    graph.store.apply_cuts(plans)
+    with pytest.raises(ValueError, match="depends"):
+        graph.store.apply_cuts([Cut(src, p.path[1], ())])
+    assert len(graph.store.outgoing(src)) == 1
+
+
+def test_event_source_and_universe(graph):
+    doc, data = company()
+    result = graph.ingest(doc, data=data)
+    eid = result["events"][0]
+    assert "2024" in graph.timeline(start="2024-01-29", end="2024-02-01")
+    assert "2024" not in graph.timeline(start="2024-02-01")
+    assert "2024" not in graph.timeline(universe="fiction")
+    assert "2024" not in graph.timeline(refs=[result["entities"]["1"]])
+    assert "2024" in graph.read_source(eid)
+    assert not graph.store.rows("SELECT 1 FROM nodes WHERE id=?", eid)
+    assert not graph.store.rows("SELECT 1 FROM adjacency WHERE dst=? OR src=?", eid, eid)
+    assert interval("2024-02-29")[1] == "2024-03-01"
+    assert interval(None)[0] is None
+    with pytest.raises(ValueError):
+        graph.ingest(doc, data=data, universe="fiction", bindings=result["entities"])
+    assert not graph.store.rows("SELECT 1 FROM documents WHERE universe='fiction'")
+
+
+def test_atomic_rejection_and_legacy_protection(graph, tmp_path):
+    doc, data = company()
+    data["facts"][0]["quote"] = "invented"
+    with pytest.raises(ValueError):
+        graph.ingest(doc, data=data)
+    assert not graph.store.rows("SELECT 1 FROM documents")
+    data["facts"][0]["quote"] = "研发部"
+    r = graph.ingest(doc, data=data)
+    with pytest.raises(sqlite3.IntegrityError), graph.store.write() as db:
+        db.execute("INSERT INTO adjacency VALUES(?,?)", (r["entities"]["C"], r["entities"]["D"]))
+    legacy = tmp_path / "legacy.db"
+    db = sqlite3.connect(legacy)
+    db.execute("CREATE TABLE nodes(id)")
+    db.close()
+    with pytest.raises(ValueError):
+        Graph(legacy)
+    from mcs.stores.sqlite_store import SQLiteStore
+
+    store = SQLiteStore({"path": str(tmp_path / "test.db")})
+    with pytest.raises(ValueError, match="v2"):
+        store.initialize()
+
+
+def test_output_limit_and_final_payload():
+    budget = RequestBudget(window=1100, output=90, margin=10, total=1090, counter=lambda p: p["n"])
+    with request_scope(budget):
+        with pytest.raises(TooLarge):
+            guard({"n": 1001})
+        data = {"n": 1000}
+        guard(data)
+        assert data["max_tokens"] == 90
+        with pytest.raises(TooLarge, match="累计"):
+            guard({"n": 1})
+    with request_scope(RequestBudget()), pytest.raises(BudgetError):
+        guard({})
+    with request_scope(RequestBudget(counter=lambda p: 1 / 0)), pytest.raises(BudgetError):
+        guard({})
+
+
+def test_focus_100_turns_with_restore():
+    calls = []
+    traces = []
+
+    def complete(p):
+        calls.append(p)
+        i = len(calls)
+        if i == 1:
+            return action("search", query="例外", focus_id="A")
+        if i == 100:
+            return action("restore", ref="R1", focus_id="A")
+        if i == 101:
+            assert "只是借调" in p["messages"][-1]["content"]
+            return {"content": "只是借调 [R1]"}
+        if i % 2 == 0:
+            assert "只是借调" not in p["messages"][-1]["content"] or i == 2
+        return action("search", query=str(i), focus_id=f"focus{i}")
+
+    budget = RequestBudget(window=8000, output=256, margin=100, total=900000, counter=counter)
+    agent = create_agent(
+        ":memory:", llm=provider(complete), budget=budget, max_turns=100, on_trace=traces.append
+    )
+    agent.memory.search = lambda query, **kw: (
+        ("只是借调" if query == "例外" else query) + "长内容" * 2000
+    )
+    assert "只是借调" in agent.chat("比较甲乙")
+    assert len(calls) == 101
+    assert all(counter(c) + 356 <= 8000 and c["max_tokens"] == 256 for c in calls)
+    assert "tools" not in calls[-1]
+    assert traces[0].used_refs == ["R1"]
+    agent.memory.shutdown()
+
+
+def test_strict_refusal_before_transport():
+    calls = []
+    agent = create_agent(":memory:", llm=provider(calls.append))
+    assert "预算保护" in agent.chat("test")
+    assert not calls
+    agent.memory.shutdown()
+
+
+def test_extract_and_search_and_compress():
+    doc, data = company()
+
+    def complete(p):
+        if "approved" in p["messages"][0]["content"]:
+            return {"content": '{"approved":[0,1]}'}
+        return {"content": json.dumps(data)}
+
+    g = Graph(":memory:", llm=provider(complete), budget=RequestBudget(counter=counter))
+    r = g.ingest(doc)
+    assert len(g.compact(r["entities"]["C"])) == 2
+    assert "研发部" in g.search("研发部", mode="vector", universe=REALITY)
+    assert "研发部" not in g.search("研发部", universe="elsewhere")
+    assert not g.propose(r["entities"]["0"])
+    g.shutdown()

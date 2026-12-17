@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 import time
 
+from mcs.core.request_budget import guard
 from mcs_agent.llms.base import AgentLLMInterface, AssistantMessage
 from mcs_agent.trace import LLMCallTrace, MessageSummary, TokenUsage
 
@@ -51,17 +52,22 @@ class OpenAIAgentLLM(AgentLLMInterface):
             return self._client
 
     def chat(self, messages: list[dict], tools: list[dict]) -> AssistantMessage:
-        client = self._get_client()
         wall_time = time.time()
         t0 = time.perf_counter()
         # 空 tools 列表 MUST 省略（不传 tools=[]）——deepseek 等兼容端点对空 tools 报 400
         kwargs: dict = {"model": self.model, "messages": messages}
         if tools:
             kwargs["tools"] = tools
+        guarded = guard(kwargs)
+        client = self._get_client()
+        if guarded and hasattr(client, "with_options"):
+            client = client.with_options(max_retries=0)
         resp = client.chat.completions.create(**kwargs)
         latency_ms = (time.perf_counter() - t0) * 1000
 
         # model_dump 保完整 tool_calls 结构（id / type / function），供多轮回放
+        if guarded and getattr(resp.choices[0], "finish_reason", None) == "length":
+            raise ValueError("Model output truncated")
         assistant = resp.choices[0].message.model_dump()
         content = assistant.get("content")
         tool_calls = assistant.get("tool_calls") or []

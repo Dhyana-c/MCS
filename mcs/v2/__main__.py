@@ -1,0 +1,215 @@
+"""Run an isolated v2 smoke test, ingestion, evaluation or query."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from mcs.core.request_budget import RequestBudget, request_scope
+
+from . import Embedding, Graph, create_agent
+
+
+def demo(encoder):
+    graph = Graph(":memory:", embedding=encoder)
+    try:
+        names = {"c": "公司甲", "d": "研发部", "a": "张三", "b": "李四", "x": "王五"}
+        facts = [("d", "c", "研发部隶属于公司甲")]
+        for role in ("a", "b", "x"):
+            facts.extend(
+                [
+                    (role, "c", names[role] + "是公司甲员工"),
+                    (role, "d", names[role] + "在研发部工作"),
+                ]
+            )
+        event = "张三于2024年1月加入公司甲"
+        body = "。".join([f[2] for f in facts] + [event])
+        result = graph.ingest(
+            body,
+            data={
+                "entities": [
+                    {"name": name, "quote": name, "id": key} for key, name in names.items()
+                ],
+                "facts": [{"text": text, "quote": text, "refs": [a, b]} for a, b, text in facts],
+                "events": [
+                    {
+                        "text": event,
+                        "quote": event,
+                        "refs": ["a", "c"],
+                        "time": "2024年1月",
+                        "date": "2024-01",
+                    }
+                ],
+            },
+        )
+        c, a = result["entities"]["c"], result["entities"]["a"]
+        plans = graph.propose(c)
+        print("公司直接邻居（压缩前）", len(graph.store.outgoing(c)))
+        graph.store.apply_cuts(plans)
+        print("公司直接邻居（压缩后）", len(graph.store.outgoing(c)))
+        print(graph.find_path(c, a))
+        print(graph.find_path(a, c))
+        print(graph.timeline(refs=[a]))
+        if encoder:
+            graph.index.refresh(100)
+            if graph.store.rows("SELECT 1 FROM vector_jobs"):
+                raise RuntimeError("Embedding smoke test failed")
+            print(graph.search("research department", mode="vector", kind="entity", limit=1))
+    finally:
+        graph.shutdown()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "action",
+        choices=[
+            "demo",
+            "ingest",
+            "query",
+            "evaluate",
+            "plan",
+            "maintain",
+            "reindex",
+            "supplement",
+        ],
+    )
+    p.add_argument("value", nargs="?")
+    p.add_argument("--db", default="mcs-v2.db")
+    p.add_argument("--vectors", action="store_true")
+    p.add_argument("--model", default=os.getenv("MCS_MODEL"))
+    p.add_argument("--provider", default="deepseek")
+    p.add_argument("--base-url", default=os.getenv("MCS_BASE_URL"))
+    p.add_argument("--window", type=int, default=32768)
+    p.add_argument("--output", type=int, default=4096)
+    p.add_argument("--total", type=int, default=262144)
+    p.add_argument("--turns", type=int, default=12)
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument(
+        "--allow-estimate",
+        action="store_true",
+        help="Allow local UTF-8 byte estimation instead of a verified provider counter",
+    )
+    args = p.parse_args()
+    encoder = Embedding() if args.vectors or args.action == "reindex" else None
+    if args.action == "demo":
+        demo(encoder)
+        return
+    if args.limit < 1 or args.turns < 1:
+        p.error("Positive limit and turns required")
+    if args.action in ("ingest", "query", "evaluate", "supplement") and not args.value:
+        p.error("Missing file, query or source ID")
+    if args.action not in ("ingest", "evaluate") and not Path(args.db).is_file():
+        p.error("Database not found")
+    if args.action in ("plan", "reindex"):
+        graph = Graph(args.db, embedding=encoder)
+        try:
+            if args.action == "plan":
+                print(json.dumps(graph.maintain(args.limit), ensure_ascii=False))
+            else:
+                graph.index.rebuild()
+                count = graph.index.refresh(10**9)
+                if graph.store.rows("SELECT 1 FROM vector_jobs"):
+                    raise RuntimeError("Index incomplete. Check embedding service.")
+                print("Indexed", count)
+        finally:
+            graph.shutdown()
+        return
+    if not args.allow_estimate:
+        p.error(
+            "Use Python RequestBudget(counter=...) for strict mode, or opt in with --allow-estimate"
+        )
+    key = os.getenv("MCS_API_KEY", "")
+    if not args.model or (not key and args.provider != "ollama"):
+        p.error("Configure MCS_MODEL and MCS_API_KEY")
+    budget = RequestBudget(window=args.window, output=args.output, total=args.total, strict=False)
+    traces = []
+    agent = create_agent(
+        args.db,
+        model=args.model,
+        provider=args.provider,
+        base_url=args.base_url,
+        api_key=key,
+        embedding=encoder,
+        budget=budget,
+        on_trace=traces.append,
+        max_turns=args.turns,
+    )
+    graph = agent.memory
+    try:
+        with request_scope(budget) as ledger:
+            if args.action == "ingest":
+                file = Path(args.value)
+                print(
+                    json.dumps(graph.ingest_document(file.read_text(encoding="utf-8"), file.name))
+                )
+            elif args.action == "query":
+                print(agent.chat(args.value))
+                print(
+                    json.dumps(
+                        {
+                            "termination": traces[-1].termination,
+                            "tokens": traces[-1].total_tokens,
+                            "evidence": traces[-1].evidence,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            elif args.action == "evaluate":
+                evaluate(agent, Path(args.value), args.limit, traces)
+            elif args.action == "maintain":
+                print(json.dumps(graph.maintain(args.limit, apply=True)))
+            else:
+                print(json.dumps(graph.supplement(args.value)))
+            print(json.dumps({"reserved": ledger.spent, "write_calls": graph.writer.metrics}))
+    finally:
+        graph.shutdown()
+
+
+def evaluate(agent, path, limit, traces):
+    """Build a small JSONL corpus first, then score answers and cited evidence."""
+    import time
+
+    rows = []
+    with path.open(encoding="utf-8-sig") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            rows.append(json.loads(line))
+            if len(rows) == limit:
+                break
+    for r in rows:
+        agent.memory.ingest_document(r["text"], r["id"])
+    for row in rows:
+        if not row.get("question"):
+            continue
+        start = time.perf_counter()
+        reply = agent.chat(row["question"])
+        trace = traces[-1]
+        print(
+            json.dumps(
+                {
+                    "id": row["id"],
+                    "reply": reply,
+                    "answer_contains_all": all(t in reply for t in row["expect"])
+                    if row.get("expect")
+                    else None,
+                    "evidence_contains_all": all(
+                        t in "\n".join(trace.evidence.values()) for t in row["evidence"]
+                    )
+                    if row.get("evidence")
+                    else None,
+                    "seconds": round(time.perf_counter() - start, 3),
+                    "calls": len(trace.llm_calls),
+                    "tokens": trace.total_tokens,
+                    "termination": trace.termination,
+                },
+                ensure_ascii=False,
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()

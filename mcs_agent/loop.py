@@ -22,12 +22,14 @@ import logging
 import time
 from typing import Any, Callable
 
+from mcs.core.request_budget import RequestBudget
 from mcs_agent.context import (
     CONTEXT_MANAGEMENT_PROMPT,
     SessionContext,
     has_substantive_answer,
     strip_toolcall_xml,
 )
+from mcs_agent.focus import run_focus
 from mcs_agent.llms import AgentLLMInterface, CallableAgentLLM
 from mcs_agent.memory import MemoryShuttingDown
 from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, build_toolset
@@ -150,6 +152,7 @@ class MemoryAgent:
         max_turns: int = 8,
         summary_budget: int = 1000,
         on_trace: Callable[[ChatTrace], None] | None = None,
+        request_budget: RequestBudget | None = None,
         context_budget: int | None = None,
         fold_after_turns: int = 2,
         pin_cap_ratio: float = 0.7,
@@ -169,6 +172,7 @@ class MemoryAgent:
         self.max_turns = max_turns
         self.summary_budget = summary_budget
         self.on_trace = on_trace
+        self.request_budget = request_budget
         self.context_budget = context_budget
         self.fold_after_turns = fold_after_turns
         self.pin_cap_ratio = pin_cap_ratio
@@ -184,6 +188,8 @@ class MemoryAgent:
         [预算耗尽] tool 消息告知模型换出或收尾。
         """
         self._shutting_down = False  # B1：每次 chat 重置（表「本次 chat」状态，防实例级粘性泄漏）
+        if self.request_budget is not None:
+            return run_focus(self, user_message, self.request_budget)
         t_start = time.perf_counter()
         llm_traces: list[LLMCallTrace] = []
         tool_traces: list[ToolCallTrace] = []

@@ -24,6 +24,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from mcs.core.errors import LLMCallError
+from mcs.core.request_budget import BudgetError, guard
 from mcs.interfaces.llm import LLMInterface
 
 logger = logging.getLogger(__name__)
@@ -115,8 +116,11 @@ class DeepSeekLLMPlugin(LLMInterface):
             # extra_body 合并不识别的字段，如智谱 GLM 的 thinking 开关）。
             if self.thinking:
                 kwargs["extra_body"] = {"thinking": self.thinking}
+            guard(kwargs)
             resp = self.client.chat.completions.create(**kwargs)
             return resp.choices[0].message.content or ""
+        except BudgetError:
+            raise
         except Exception as e:
             retryable = _is_retryable_openai_error(e)
             raise LLMCallError(

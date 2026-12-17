@@ -1,0 +1,73 @@
+# MCS v2 试用指南
+
+这是可独立试用的版本，包入口为 `mcs.v2`，命令行入口为 `python -m mcs.v2`。现有 v1 数据、Web 服务和 MCP 仍走原路径。v2 使用专用 SQLite 文件，两个加载器会拒绝打开对方的库。不要改名覆盖旧数据库。更多设计见[评审稿](design/mcs-v2.md)。
+
+## 不用密钥运行
+
+在仓库根目录运行。demo 使用内存数据库和有明确证据的手工抽取结果，直接采用合成例子中经过确认的路径。真实维护时由模型审核候选。
+
+```powershell
+.venv\Scripts\python.exe -m mcs.v2 demo
+.venv\Scripts\python.exe -m mcs.v2 demo --vectors
+.venv\Scripts\python.exe -m pytest -q tests/test_v2.py tests/test_v2_integration.py
+```
+
+第二条需要可选依赖 `pip install -e ".[vector]"` 和本机 BGE-M3 服务。默认只在显式启用向量时访问 http://127.0.0.1:11345/v1/embeddings。会向该端点发送检索词、节点、事件和原文片段。查询遇到服务故障会退回关键词检索，写入任务保留，可在服务恢复后重建。demo 的向量检查失败会报错，避免把降级当成功。
+
+## 真实模型小样本
+
+将 `MCS_API_KEY` 和 `MCS_MODEL` 配置到当前进程环境。CLI 不自动读取 .env。默认 provider 为 deepseek；也支持 openai、claude、ollama 和显式的 `--base-url`。检查 `MCS_BASE_URL` 是否指向预期服务，再使用真实凭据。仅将允许发送给模型的语料用于评测。
+
+以下命令会发起模型调用。先评测三段合成语料；同一 db 再跑会复用建图结果。比较不同抽取版本时使用不同的空库。删除或替换原文前先保留旧库，当前不支持原地更改同一文档的片段。
+
+```powershell
+.venv\Scripts\python.exe -m mcs.v2 evaluate bench/v2_smoke.jsonl --db trial-v2.db --vectors --allow-estimate --limit 3 --turns 8 --total 262144
+.venv\Scripts\python.exe -m mcs.v2 query "李四的正式编制在哪里？" --db trial-v2.db --vectors --allow-estimate
+.venv\Scripts\python.exe -m mcs.v2 ingest example.txt --db trial-v2.db --vectors --allow-estimate
+```
+
+评测逐行报告回答、关键词命中、被引用证据中的关键词命中、调用数、模型报告的用量、时延和退出原因。最后一行汇总建图用量及保守预留。关键词匹配只能筛查明显退化，否定和归属是否正确需核对原文。CLI 会输出证据内容，请按原文的访问权限保管结果。工具未返回证据时不得把关键词命中视为有依据。
+
+## 请求保护与焦点
+
+- Python 默认严格模式。每次发送前检查适配器转换后的完整请求，包括 system、工具定义及参数、材料、生成上限。只有提供与端点匹配的可信计数器才允许发送。计数器签名为 `counter(payload: dict) -> int`，须包含服务端模板开销，返回输入 Token 上界。模型识别失败应抛异常。自定义裸 callable 在严格模式下拒绝发送。
+- CLI 的 `--allow-estimate` 显式启用兼容模式，以请求 JSON 的 UTF-8 字节数估算。它通常偏保守，不提供供应商层面的绝对保证。默认窗口 32768、输出预留 4096、余量 1024、总额度 262144。必须与目标模型实际窗口及最大输出匹配。总额度按每次请求的估算输入加最大输出预留累计，不等于真实账单。一次 evaluate 共享总额度。模型升级后重测。
+- 每次 chat 新建查询档案。模型可随工具调用附带 focus_id、note、keep、done，使用 restore 分页浏览档案或恢复 R 编号。旧分支全文离窗，证据仍在本次查询进程内。ChatTrace.evidence 保存实际引用的工具结果，调用方可自行设定保留期限。引用存在不代表结论语义正确。
+- 旧版 Agent 可通过 `mcs_agent.builder.create_agent(..., request_budget=...)` 选择同一个焦点循环；不传仍是旧循环。旧版 `context_budget` 也可透传。焦点模式优先，建议二选一。严格模式只能保证已接入检查的适配器，第三方插件须自行接入，不要假定自定义网络调用受控。
+
+```python
+from mcs.v2 import Embedding, RequestBudget, create_agent
+
+def run(db, model, key, count_request):
+    traces = []
+    agent = create_agent(db, model=model, api_key=key, embedding=Embedding(),
+                         budget=RequestBudget(counter=count_request), on_trace=traces.append)
+    try:
+        return agent.chat("张三和李四是否在同一部门？请核对例外。"), traces[-1].evidence
+    finally:
+        agent.memory.shutdown()
+```
+
+## 图和维护
+
+实体查事件调用 `graph.events_for(entity_id, limit=5)`，按实体在所属世界内随机抽取事件 ID，单次不重复，随后取回完整原文。多次抽样允许重合。查看第一次样本可在同一查询中用 restore，避免重新抽样。事件直接保存与来源匹配的 quote，不采用模型改写的 text，不合并多次发生，不参与图压缩。只有明确要求时间范围、先后或遍历全部时使用 timeline。长内容在窗口中可分段阅读，数据库中的事件保持原样。
+
+- 默认查询 Agent 只读。显式批量写入使用 `agent.memory.ingest_document(text, doc, universe)`，默认按 2400 字符分块。每片独立提交，失败后同一文件可断点重跑。已核对的抽取可直接传 `Graph.ingest(text, data=..., bindings=...)`，格式见 [demo](../mcs/v2/__main__.py)。bindings 只用于可信的本地 ID 对照。少于两个实体的事实保存在 pending 表，不制造占位节点。事件时间可用 date 和 through 指定首末年、月或日，存储为半开区间。未解析时间不参与区间筛选。
+- 名称和近邻只产生候选，模型决定消歧。事实合并要求参与者集合相同。同一份原文或完全相同事实重复摄入不重开单侧断边。默认先核对片段引文是否存在；这不能替代语义核对。
+- `graph.associate(id)` 返回可见出边；`complete=True` 查完整事实端点。默认有界分页。查询工具 reason 使用有向路径。事件走 timeline，写入记录走 recall。归属冲突不按新旧自动裁决。
+- `graph.propose(id)` 返回共享路径候选，拓扑相通不自动证明语义正确。只有明确审核通过的候选才可交给 `graph.store.apply_cuts(plans)`。批量验证替代路径和旧依赖，失败回滚。用 `graph.store.undo(id)` 恢复该中心的方向。模型审核版使用 `graph.compact(id)`。显式维护任务为独立预算，不随每次查询运行。
+- 复用现有公共知识优先。若原文有遗漏，可按 S 开头的来源编号运行 supplement，再重新评估路径。只补抽有原文依据的实体和事实。没有可靠公共结构时保持原图，使用分页。暂不做无依据的自由归纳。
+
+```powershell
+# 只生成候选统计，不发 LLM 请求
+.venv\Scripts\python.exe -m mcs.v2 plan --db trial-v2.db
+# 仅访问向量服务
+.venv\Scripts\python.exe -m mcs.v2 reindex --db trial-v2.db
+# 以下会调用 LLM 并修改试验库
+.venv\Scripts\python.exe -m mcs.v2 supplement SOURCE_ID --db trial-v2.db --allow-estimate
+.venv\Scripts\python.exe -m mcs.v2 maintain --db trial-v2.db --limit 2 --allow-estimate
+```
+
+## 当前边界
+
+首版采用单进程写入、独立库和显式维护。无自动迁移、双写、跨进程索引一致性或删除来源后的级联恢复。向量索引为内存精确扫描，模型指纹改变后需 reindex。大图要先测内存与尾延迟。当前不做付费后台自动压缩，热点依据估算字节数进入候选列表，允许存在尚未压缩的高出度节点。查询页和最终请求分别设限。真实模型的合并误差、跨段代词、长文召回、归纳效果和单位正确答案成本仍待真实评测。

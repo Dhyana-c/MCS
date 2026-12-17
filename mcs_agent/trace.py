@@ -102,6 +102,7 @@ class ChatTrace:
     context_events: list[ContextEvent] = field(default_factory=list)
     termination: str = "implicit"
     used_refs: list[str] = field(default_factory=list)
+    evidence: dict[str, str] = field(default_factory=dict)
     total_tokens: int | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:

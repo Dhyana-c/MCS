@@ -27,6 +27,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from mcs.core.errors import LLMCallError
+from mcs.core.request_budget import BudgetError, guard
 from mcs.interfaces.llm import LLMInterface
 
 logger = logging.getLogger(__name__)
@@ -119,8 +120,11 @@ class ClaudeLLMPlugin(LLMInterface):
                 # system 以 text-block 数组形式传递：官方 Anthropic 与兼容网关
                 # 均接受，而部分网关会拒绝顶层 system 字符串形式（返回 400）。
                 kwargs["system"] = [{"type": "text", "text": system}]
+            guard(kwargs)
             resp = self.client.messages.create(**kwargs)
             return _collect_text(resp)
+        except BudgetError:
+            raise
         except Exception as e:
             retryable = _is_retryable_anthropic_error(e)
             raise LLMCallError(

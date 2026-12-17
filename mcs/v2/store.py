@@ -1,0 +1,290 @@
+"""SQLite-backed semantic incidence, directed navigation and separate event data."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import threading
+import unicodedata
+import uuid
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+APP_ID = 0x4D435332
+REALITY = "__reality__"
+
+SCHEMA = """
+CREATE TABLE nodes(
+ id TEXT PRIMARY KEY, universe TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('entity','fact')),
+ name TEXT NOT NULL, content TEXT NOT NULL, signature TEXT NOT NULL,
+ UNIQUE(universe,kind,signature));
+CREATE INDEX by_universe ON nodes(universe,kind);
+CREATE TABLE aliases(universe TEXT, name TEXT, entity TEXT REFERENCES nodes,
+ PRIMARY KEY(universe,name,entity));
+CREATE TABLE fact_entities(fact TEXT REFERENCES nodes, entity TEXT REFERENCES nodes,
+ PRIMARY KEY(fact,entity));
+CREATE INDEX incident ON fact_entities(entity,fact);
+CREATE TRIGGER valid_incidence BEFORE INSERT ON fact_entities
+ WHEN NOT EXISTS (SELECT 1 FROM nodes f JOIN nodes e ON f.universe=e.universe
+ WHERE f.id=NEW.fact AND e.id=NEW.entity AND f.kind='fact' AND e.kind='entity')
+ BEGIN SELECT RAISE(ABORT,'invalid entity/fact pair'); END;
+CREATE TABLE adjacency(src TEXT REFERENCES nodes, dst TEXT REFERENCES nodes, PRIMARY KEY(src,dst));
+CREATE INDEX incoming ON adjacency(dst,src);
+CREATE TRIGGER valid_arc BEFORE INSERT ON adjacency
+ WHEN NOT EXISTS (SELECT 1 FROM fact_entities WHERE
+ (fact=NEW.src AND entity=NEW.dst) OR (fact=NEW.dst AND entity=NEW.src))
+ BEGIN SELECT RAISE(ABORT,'unknown incidence'); END;
+CREATE TABLE documents(id TEXT PRIMARY KEY, universe TEXT, doc TEXT, chunk TEXT,
+ hash TEXT, body TEXT, recorded TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(universe,doc,chunk));
+CREATE TABLE evidence(obj TEXT, source TEXT REFERENCES documents, start INTEGER, end INTEGER,
+ PRIMARY KEY(obj,source,start,end));
+CREATE INDEX by_document ON evidence(source,obj);
+CREATE TABLE pending(source TEXT REFERENCES documents, raw TEXT, reason TEXT);
+CREATE TABLE events(id TEXT PRIMARY KEY, universe TEXT, content TEXT, clock TEXT,
+ start TEXT, end TEXT, raw TEXT, precision TEXT, anchor TEXT, recorded TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX chronological ON events(universe,clock,start,id);
+CREATE TRIGGER immutable_event BEFORE UPDATE ON events
+ BEGIN SELECT RAISE(ABORT,'events are immutable'); END;
+CREATE TABLE event_refs(event TEXT REFERENCES events, obj TEXT REFERENCES nodes, PRIMARY KEY(event,obj));
+CREATE INDEX ref_events ON event_refs(obj,event);
+CREATE TABLE cuts(src TEXT, dst TEXT, path TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(src,dst));
+CREATE TABLE dependencies(a TEXT,b TEXT,src TEXT,dst TEXT,PRIMARY KEY(a,b,src,dst),
+ FOREIGN KEY(src,dst) REFERENCES cuts ON DELETE CASCADE);
+CREATE TABLE vector_jobs(obj TEXT PRIMARY KEY, universe TEXT, kind TEXT);
+CREATE TABLE vectors(obj TEXT PRIMARY KEY, universe TEXT, kind TEXT, model TEXT, vec BLOB);
+CREATE INDEX by_model ON vectors(model,universe,kind);
+"""
+
+
+def norm(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def digest(*values):
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+
+
+def uid(prefix):
+    return prefix + uuid.uuid4().hex
+
+
+@dataclass(frozen=True)
+class Cut:
+    src: str
+    dst: str
+    path: tuple[str, ...]
+
+
+class Store:
+    def __init__(self, path):
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        try:
+            self.db.execute("PRAGMA foreign_keys=ON")
+            app = self.db.execute("PRAGMA application_id").fetchone()[0]
+            if not app and not self.db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                self.db.executescript(
+                    f"BEGIN IMMEDIATE; PRAGMA application_id={APP_ID}; PRAGMA user_version=1;"
+                    + SCHEMA
+                    + "COMMIT;"
+                )
+            elif app != APP_ID or self.db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                raise ValueError("Expected a new or MCS v2 database; refusing migration in place")
+        except Exception:
+            self.db.close()
+            raise
+
+    @contextmanager
+    def write(self):
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield self.db
+
+    def rows(self, sql, *params):
+        with self.lock:
+            return list(self.db.execute(sql, params))
+
+    def close(self):
+        with self.lock:
+            self.db.close()
+
+    def node(self, key):
+        rows = self.rows("SELECT * FROM nodes WHERE id=?", key)
+        if not rows:
+            raise KeyError(key)
+        return rows[0]
+
+    def entity(self, universe, name, description, identity, aliases=()):
+        sig = digest(identity)
+        self.db.execute(
+            "INSERT OR IGNORE INTO nodes VALUES(?,?,'entity',?,?,?)",
+            (uid("E"), universe, name, description, sig),
+        )
+        key = self.rows(
+            "SELECT id FROM nodes WHERE universe=? AND kind='entity' AND signature=?", universe, sig
+        )[0][0]
+        self.aliases(universe, key, [name, *aliases])
+        return key
+
+    def aliases(self, universe, key, names):
+        entity = self.node(key)
+        if entity["universe"] != universe or entity["kind"] != "entity":
+            raise ValueError("Invalid alias target")
+        self.db.executemany(
+            "INSERT OR IGNORE INTO aliases VALUES(?,?,?)",
+            [(universe, norm(n), key) for n in names if n.strip()],
+        )
+
+    def fact(self, universe, content, refs):
+        refs = sorted(set(refs))
+        if len(refs) < 2:
+            raise ValueError("At least two distinct entities required")
+        sig = digest(content.strip(), refs)
+        found = self.rows(
+            "SELECT id FROM nodes WHERE universe=? AND kind='fact' AND signature=?", universe, sig
+        )
+        if found:
+            return found[0][0]  # Never re-open a cut on replay.
+        key = uid("F")
+        self.db.execute(
+            "INSERT INTO nodes VALUES(?,?,'fact','',?,?)", (key, universe, content, sig)
+        )
+        for entity in refs:
+            self.db.execute("INSERT INTO fact_entities VALUES(?,?)", (key, entity))
+            self.db.executemany("INSERT INTO adjacency VALUES(?,?)", [(entity, key), (key, entity)])
+        return key
+
+    def event(self, universe, text, refs, clock, start, end, raw, precision, anchor):
+        if start and end and end <= start:
+            raise ValueError("Invalid half-open interval")
+        if any(self.node(k)["universe"] != universe for k in refs):
+            raise ValueError("Cross-universe event")
+        key = uid("T")
+        self.db.execute(
+            "INSERT INTO events(id,universe,content,clock,start,end,raw,precision,anchor) VALUES(?,?,?,?,?,?,?,?,?)",
+            (key, universe, text, clock, start, end, raw, precision, anchor),
+        )
+        self.db.executemany("INSERT INTO event_refs VALUES(?,?)", [(key, k) for k in set(refs)])
+        return key
+
+    def sample_events(self, entity_id, limit=5):
+        """Sample IDs without replacement, then fetch only the selected full events."""
+        entity = self.node(entity_id)
+        if entity["kind"] != "entity":
+            raise ValueError("Expected an entity ID")
+        return self.rows(
+            """SELECT e.* FROM (
+                 SELECT event FROM event_refs WHERE obj=? ORDER BY random() LIMIT ?
+               ) sample JOIN events e ON e.id=sample.event
+               WHERE e.universe=?""",
+            entity_id,
+            max(1, min(100, int(limit))),
+            entity["universe"],
+        )
+
+    def timeline(
+        self,
+        universe,
+        refs=(),
+        start=None,
+        end=None,
+        clock="calendar",
+        limit=20,
+        offset=0,
+        reverse=False,
+    ):
+        sql = "SELECT * FROM events WHERE universe=? AND clock=?"
+        params = [universe, clock]
+        for key in set(refs):
+            sql += " AND id IN (SELECT event FROM event_refs WHERE obj=?)"
+            params.append(key)
+        if start:
+            sql += " AND end>?"
+            params.append(start)
+        if end:
+            sql += " AND start<?"
+            params.append(end)
+        order = "DESC" if reverse else "ASC"
+        sql += f" ORDER BY start IS NULL, start {order},id {order} LIMIT ? OFFSET ?"
+        return self.rows(sql, *params, limit, offset)
+
+    def outgoing(self, node, limit=60, offset=0, complete=False):
+        if complete:
+            base = (
+                "SELECT entity AS dst FROM fact_entities WHERE fact=? UNION ALL "
+                "SELECT fact AS dst FROM fact_entities WHERE entity=?"
+            )
+            params = (node, node)
+        else:
+            base = "SELECT dst FROM adjacency WHERE src=?"
+            params = (node,)
+        return self.rows(
+            "SELECT n.* FROM ("
+            + base
+            + ") a JOIN nodes n ON n.id=a.dst ORDER BY a.dst LIMIT ? OFFSET ?",
+            *params,
+            limit,
+            offset,
+        )
+
+    def path(self, src, dst, hops=6, skip=None, max_visits=3000):
+        queue = deque([(src,)])
+        visited = {src}
+        while queue:
+            path = queue.popleft()
+            if path[-1] == dst:
+                return path
+            if len(path) > hops:
+                continue
+            for row in self.rows(
+                "SELECT dst FROM adjacency WHERE src=? ORDER BY dst LIMIT ?", path[-1], max_visits
+            ):
+                key = row[0]
+                if key in visited or (path[-1], key) == skip:
+                    continue
+                if len(visited) >= max_visits:
+                    return None
+                visited.add(key)
+                queue.append((*path, key))
+        return None
+
+    def apply_cuts(self, plans):
+        """Validate the entire batch, including dependencies of earlier reductions."""
+        plans = list(plans)
+        with self.write() as db:
+            for plan in plans:
+                a, b = plan.src, plan.dst
+                if db.execute("SELECT 1 FROM dependencies WHERE a=? AND b=?", (a, b)).fetchone():
+                    raise ValueError("Prior path depends on this arc")
+                if not db.execute(
+                    "SELECT 1 FROM adjacency WHERE src=? AND dst=?", (b, a)
+                ).fetchone():
+                    raise ValueError("Preserve reverse direction")
+                if db.execute("DELETE FROM adjacency WHERE src=? AND dst=?", (a, b)).rowcount != 1:
+                    raise ValueError("Stale plan")
+            for p in plans:
+                path = p.path
+                if (
+                    not 4 <= len(path) <= 6
+                    or len(set(path)) != len(path)
+                    or path[0] != p.src
+                    or path[-1] != p.dst
+                ):
+                    raise ValueError("Invalid witness")
+                db.execute(
+                    "INSERT INTO cuts(src,dst,path) VALUES(?,?,?)", (p.src, p.dst, json.dumps(path))
+                )
+                for a, b in zip(path, path[1:], strict=False):
+                    if not db.execute(
+                        "SELECT 1 FROM adjacency WHERE src=? AND dst=?", (a, b)
+                    ).fetchone():
+                        raise ValueError("Broken witness")
+                    db.execute("INSERT INTO dependencies VALUES(?,?,?,?)", (a, b, p.src, p.dst))
+
+    def undo(self, src):
+        with self.write() as db:
+            db.execute("INSERT INTO adjacency SELECT src,dst FROM cuts WHERE src=?", (src,))
+            return db.execute("DELETE FROM cuts WHERE src=?", (src,)).rowcount
