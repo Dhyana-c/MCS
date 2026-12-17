@@ -141,27 +141,27 @@
 
 ### Requirement: SQLiteStore 维护反向邻接表
 
-`SQLiteStore` SHALL 维护反向邻接表 `_reverse_adjacency`（`target_id → {source_id}`），与正向邻接表 `_adjacency`（`source_id → {target_id}`）保持同步。任何改变图拓扑的操作（`add_edge` / `delete_edge` / `delete_node`）SHALL 同时更新正向与反向两张邻接表；`delete_node` 查找入边时 MUST 仅遍历 `_reverse_adjacency` 而非全表扫描；`load()` 从持久层重建图后 SHALL 重建 `_reverse_adjacency` 使其与 `_adjacency` 一致。
+`SQLiteStore` SHALL 维护关联边两端索引 `_assoc_by_node`（`node_id → {edge_id}`）、互斥边两端索引 `_mutex_by_node`（`node_id → {edge_id}`）、关联出边邻接 `_assoc_out`（`source_id → {target_id}`），三者同步更新；`delete_node` 查找入边时 MUST 仅遍历 `_assoc_by_node.get(node_id, set()) ∪ _mutex_by_node.get(node_id, set())` 而非全表扫描；`load()` 从持久层重建图后 SHALL 重建这三张索引使其与图一致。
 
 #### Scenario: add_edge 同步更新反向索引
 
-- **WHEN** `add_edge(A, B)` 被调用
-- **THEN** MUST 同时更新 `_adjacency[A].add(B)` 和 `_reverse_adjacency[B].add(A)`
+- **WHEN** `add_edge(A, B, type)` 被调用
+- **THEN** 对关联边 MUST 同时更新 `_assoc_by_node[A].add(edge.id)`、`_assoc_by_node[B].add(edge.id)`、`_assoc_out[A].add(B)`；对互斥边 MUST 同时更新 `_mutex_by_node[A].add(edge.id)`、`_mutex_by_node[B].add(edge.id)`
 
 #### Scenario: delete_edge 同步更新反向索引
 
-- **WHEN** `delete_edge(A, B)` 被调用
-- **THEN** MUST 同时更新 `_adjacency[A].discard(B)` 和 `_reverse_adjacency[B].discard(A)`
+- **WHEN** `delete_edge(edge_id)` 被调用
+- **THEN** MUST 经 `_remove_edge_by_id` 同时从两端索引 discard：关联边 `_assoc_by_node[source].discard(edge.id)`、`_assoc_by_node[target].discard(edge.id)`、`_assoc_out[source].discard(target)`；互斥边 `_mutex_by_node[source].discard(edge.id)`、`_mutex_by_node[target].discard(edge.id)`。（旧 `delete_edge(source, target)` 双参签名已 deprecated。）
 
 #### Scenario: delete_node 使用反向索引查找入边
 
-- **WHEN** `delete_node(X)` 查找指向 X 的入边
-- **THEN** MUST 仅遍历 `_reverse_adjacency.get(X, set())` 中的节点；MUST NOT 遍历 `self._adjacency` 的全部键
+- **WHEN** `delete_node(X)` 查找触及 X 的边
+- **THEN** MUST 仅遍历 `_assoc_by_node.get(X, set()) ∪ _mutex_by_node.get(X, set())`（两端索引，含入边）；MUST NOT 遍历全部节点 / 全部边
 
 #### Scenario: load 时重建反向索引
 
 - **WHEN** `SQLiteStore.load()` 从持久层加载图数据
-- **THEN** MUST 在加载完成后重建 `_reverse_adjacency`，使其与 `_adjacency` 保持一致
+- **THEN** MUST 在加载边时同步重建 `_assoc_by_node` / `_mutex_by_node` / `_assoc_out` 三张索引，使其与内存图保持一致
 
 ---
 

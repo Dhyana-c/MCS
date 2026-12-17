@@ -6,12 +6,12 @@
 ## Requirements
 ### Requirement: QueryEngine 提供 query_nodes 轻量查询方法
 
-`QueryEngine` SHALL 提供 `query_nodes(text: str, max_rounds: int = 1, universe: str | None = None) -> List[Node]` 方法，**专供写管线阶段②关联定位使用**。执行精简遍历：种子定位（ENTRY+TRIM 链）→ ③ 遍历（限制 `max_rounds` 轮、`select_purpose="select_facts_write"`）→ 直接返回 `ctx.intermediate`。**MUST NOT 有 ④ 仲裁 / ⑤ 后处理分支**（`skip_postprocess` 参数删除——读查询编排已退役，无 ④⑤ 可跳）。**MUST NOT 经任何前置插件类型**——`QUERY_PREPROCESS` 已随读查询编排退役删除、`PluginType` 无此类型，`query_nodes` / `locate_seeds` SHALL 直接把原文传给 `_locate_seeds`（无 `_run_preprocess` 中间步骤）。
+`QueryEngine` SHALL 提供 `query_nodes(text: str, max_rounds: int = 1, universe: str | None = None) -> List[Node]` 方法，**专供写管线阶段②关联定位使用**。执行精简遍历：种子定位（ENTRY+TRIM 链）→ ③ 遍历（限制 `max_rounds` 轮、`select_purpose="select_facts_write"`）→ 直接返回 `_traverse` 的 `accumulated`（局部变量，`List[Node]`）。**MUST NOT 有 ④ 仲裁 / ⑤ 后处理分支**（`skip_postprocess` 参数删除——读查询编排已退役，无 ④⑤ 可跳）。**MUST NOT 经任何前置插件类型**——`QUERY_PREPROCESS` 已随读查询编排退役删除、`PluginType` 无此类型，`query_nodes` / `locate_seeds` SHALL 直接把原文传给 `_locate_seeds`（无 `_run_preprocess` 中间步骤）。
 
 #### Scenario: 默认返回 List[Node]
 
 - **WHEN** 调用 `query_nodes("some text")`
-- **THEN** 返回值类型 MUST 为 `List[Node]`（`ctx.intermediate`），MUST NOT 经任何 PostprocessPlugin
+- **THEN** 返回值类型 MUST 为 `List[Node]`（`_traverse` 的 `accumulated`），MUST NOT 经任何 PostprocessPlugin
 
 #### Scenario: max_rounds 限制遍历深度
 
@@ -21,7 +21,7 @@
 #### Scenario: 返回 List[Node] 不经 isinstance 检查
 
 - **WHEN** `query_nodes` 返回结果
-- **THEN** 返回值 MUST 为 `ctx.intermediate`（`List[Node]`），MUST NOT 做 `isinstance(related, list) else []` 转换
+- **THEN** 返回值 MUST 为 `List[Node]`（`_traverse` 的 `accumulated`），MUST NOT 做 `isinstance(related, list) else []` 转换
 
 #### Scenario: 不经前置插件链
 
@@ -75,7 +75,7 @@
 
 ### Requirement: locate_seeds 入口为字面 foothold + 反查 + 多种
 
-`QueryEngine.locate_seeds(query, universe)`（供 agent `search` 与写管线 `query_nodes` 经 `_locate_seeds` 复用）MUST 以**字面实体链接**为主力：jieba 切词匹配概念名 / 别名得 foothold。embedding 仅在"query 无任何有名实体命中"时兜底；`__seed_root__` 下钻仅作孤儿 / 最后退路。入口只需"一个 foothold"——经反查与多种子扩散补全。
+`QueryEngine.locate_seeds(query, universe)`（供 agent `search` 与写管线 `query_nodes` 经 `_locate_seeds` 复用）MUST 以**字面实体链接**为主力：`AliasEntryPlugin`（jieba 切词 + 字面匹配概念名 / 别名）得 foothold。无任何有名实体命中时由 `HubFallbackEntryPlugin`（priority=0）从 `__seed_root__` 自顶向下 `navigate_hub` LLM 导航兜底（最后退路）。入口只需"一个 foothold"——经反查与多种子扩散补全。
 
 #### Scenario: jieba 字面命中实体
 
@@ -150,7 +150,7 @@ ENTRY 合并后，seeds MUST 经 TrimPlugin 链逐个裁剪（按 priority 降�
 
 ### Requirement: `_traverse` 的安全阀
 
-`_traverse` SHALL 强制 `max_rounds`（BFS 轮数）与 `max_accumulated_nodes`（硬节点数上限）与 `max_frontier_nodes`（frontier 宽度阀）。达任一上限 MUST 终止。主终止条件为 `token_budget.T`——`accumulated` token 超 T 即终止。
+`_traverse` SHALL 强制 `max_rounds`（BFS 轮数）与 `max_accumulated_nodes`（硬节点数上限）与 `max_frontier_nodes`（frontier 宽度阀）。`max_rounds` 与 `max_accumulated_nodes` 达上限 MUST 终止遍历；`max_frontier_nodes` 达上限 MUST 停止向下一轮 frontier 继续入队（不整体终止——frontier 不吃 T，限宽仅为防单轮 LLM 调用爆炸）。主终止条件为 `token_budget.T`——`accumulated` token 超 T 即终止。
 
 #### Scenario: 达到 max_rounds 强制终止
 

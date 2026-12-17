@@ -324,10 +324,18 @@ class SessionContext:
             view.append({**msg, "content": stub})
         base = sum(self.count(_message_text(m)) for m in view)
         if finalize:
-            # 收尾轮：轮次已尽仍未作答，硬指令立即交付（forced 从无答案失败降级为降级交付）
+            # 收尾轮：轮次已尽仍未作答，硬指令立即交付（forced 从无答案失败降级为降级交付）。
+            # 据实作答优先：只要检索到与问题相关的事实就据此作答（哪怕不完整），仅当完全
+            # 无相关结果才弃答——避免 deepseek 收尾轮过度保守弃答（locomo v8 cat4 single-hop
+            # 31% 误弃答）。adv 题若确无相关事实仍走 Insufficient 出口。
             budget_section = (
-                "\n\n# 会话预算\n轮次已尽。这是收尾轮：立即基于已有结果输出最终答案，"
-                "并以 `USED:` 列出支撑引用；不要再调用工具（工具调用将被忽略）。"
+                "\n\n# 会话预算\n轮次已尽。这是收尾轮：基于已检索到的结果给出最终答案——"
+                "只要存在与问题相关的事实，就据此作答（哪怕不完整，先给结论），不要轻易说"
+                "「信息不足」；以 `USED:` 列出支撑引用。\n"
+                "**必须用纯文字直接作答**：禁止输出 <tool_calls>、<invoke> 等 XML 标记或"
+                "「Let me search / let me check」等探索语（工具已不可用，此类输出不会被执行）。"
+                "即使信息不全，也据已检索到的最相关事实给出文字答案。"
+                "仅当确实未检索到任何与问题相关的事实时，才回答：Insufficient information."
             )
         elif turns_left <= 1:
             budget_section = (
@@ -372,3 +380,45 @@ def _message_text(msg: dict) -> str:
             args = json.dumps(args, ensure_ascii=False)
         text += "\n" + fn.get("name", "") + args
     return text
+
+
+# 兜底：LLM 在无 native tool 接口（收尾轮不传 schemas）时，可能用文本模拟 tool_call——
+# 格式因模型/端点而异：deepseek 的 <Antml:tool_calls> 嵌套 <Antml:invoke>、v4-pro 的
+# <｜｜DSML｜｜tool_calls>（**全角竖线 U+FF5C** 作命名空间分隔符）、通用 <tool_call> /
+# <function_call> 等；claude/gpt 不传 tools 时直接文字答、不模拟。
+# **只在收尾轮调用**（收尾轮语义=纯文字作答，剥离安全）；主循环传 native tools 走原生
+# tool_calling，不经此处理——不默认假设 LLM 会输出此类噪声。开闭用 backreference 同名
+# 配对（消化嵌套、不误配异名内层闭标签）；标签名字符类用 ``[^>\s]``（任意非>非空白）
+# 而非 ``[\w:.-]``——后者漏全角竖线等分隔符（locomo v13 v4-pro 51 题污染根因）。
+# 剥离后若剩空 / 探索前言 → 收尾轮无实质答案，交 loop 收尾兜底重试 / 弃答。
+_TOOLCALL_XML_RE = re.compile(
+    r"<([^>\s]*?(?:tool_calls?|function_call|invoke)[^>\s]*)[^>]*>"
+    r".*?"
+    r"</\1\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def strip_toolcall_xml(text: str) -> str:
+    """剥离 reply 中 LLM 用 XML 文本模拟的 tool_call 段（收尾轮兜底）；无则原样返回。"""
+    return _TOOLCALL_XML_RE.sub("", text).strip()
+
+
+# 收尾轮剥离后判断剩余是否构成实质答案——LLM 收尾轮（tools 不可用）有时整段输出 XML
+# 模拟 tool_call 或纯探索前言（"Let me search..."），strip 后无实质内容。判定为空 →
+# loop 收尾轮重试强制作答，仍空则弃答（locomo v13 v4-pro 全角竖线污染 51 题根因 B）。
+_EXPLORATORY_PREFIX_RE = re.compile(
+    r"^\s*(let me|i'll|i will|i am going to|let's|i need to|i'd like to|"
+    r"please|sure|certainly|okay|ok\b|好的|让我|我来|我将|我需要|我先)",
+    re.IGNORECASE,
+)
+
+
+def has_substantive_answer(text: str, min_len: int = 15) -> bool:
+    """strip 后剩余是否构成实质答案（非空、达最小长度、非纯探索前言）。"""
+    s = (text or "").strip()
+    if len(s) < min_len:
+        return False
+    if _EXPLORATORY_PREFIX_RE.match(s) and len(s) < 60:
+        return False
+    return True

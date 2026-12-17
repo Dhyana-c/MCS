@@ -50,11 +50,11 @@
 
 ### Requirement: estimate_node 缓存仅用于查询期
 
-estimate_node 缓存 SHALL 仅在 `_traverse` 内部使用。写路径（`_guard_invariant`、`FanoutReducerPlugin` 等）MUST NOT 使用此缓存，因为写路径上节点内容会变更。
+estimate_node 缓存 SHALL 仅在 `_traverse` 内部使用。写路径（`_hierarchy_over_budget`、`FanoutReducerPlugin` 等）MUST NOT 使用此缓存，因为写路径上节点内容会变更。
 
 #### Scenario: 写路径不使用缓存
 
-- **WHEN** `_guard_invariant` 调用 `estimate_node`
+- **WHEN** `_hierarchy_over_budget` 调用 `estimate_node`
 - **THEN** MUST NOT 传入 query 期的 cache dict
 
 #### Scenario: 查询路径使用缓存

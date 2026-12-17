@@ -50,7 +50,7 @@ The system SHALL build a single shared, persisted MCS graph by ingesting the ent
 
 ### Requirement: 查询→证据映射与检索指标
 
-The system SHALL convert each query's **agent 触达节点**（经记忆 agent `search` / `associate` / `reason` 等工具游走图底座触达的节点，由评测侧 `CapturingMemory.touched_nodes()` 聚合——含 search 种子 + associate 一跳邻居）into a ranked list of source documents and compute retrieval metrics against the gold evidence documents。
+The system SHALL convert each query's **agent 触达节点**（经记忆 agent `search` / `associate` / `reason` 等工具游走图底座触达的节点，由评测侧遍历 `CapturingMemory.records`（每条含 `nodes`）按出现序去重聚合——含 search 种子 + associate 一跳邻居）into a ranked list of source documents and compute retrieval metrics against the gold evidence documents。
 
 > 框架读查询管线（`mcs.query()`）已随 retire-framework-query-pipeline 退役删除；检索映射改由 agent 触达
 > 节点驱动。`CapturingMemory`（评测子类）MUST 捕获 agent 探索期实际触达的全部节点（search 种子 +
@@ -60,7 +60,7 @@ The system SHALL convert each query's **agent 触达节点**（经记忆 agent `
 
 #### Scenario: agent 触达节点映射到来源文档
 
-- **WHEN** 记忆 agent 对某 query 完成多步探索（search + associate + ...），`CapturingMemory.touched_nodes()` 返回触达节点 `List[Node]`
+- **WHEN** 记忆 agent 对某 query 完成多步探索（search + associate + ...），调用方从 `CapturingMemory.records` 的各 `nodes` 字段聚合、按节点触达顺序去重得到触达节点 `List[Node]`
 - **THEN** 框架 MUST 从每个 node 的 `extensions["source_tracking"]["sources"]` 取来源文档标识（一个概念有多个来源时取并集），按节点触达顺序去重得到"来源文档有序列表"
 - **AND** 触达节点 MUST 含 associate 一跳邻居（不只 search 种子）——否则多跳可达性被低估
 
@@ -93,12 +93,12 @@ The system SHALL evaluate `null_query` items separately from retrieval recall.
 
 ### Requirement: 评测运行器与断点续跑
 
-The system SHALL provide a runner that drives build + query + metrics, supports two-level resume, and outputs results.
+The system SHALL provide the benchmark as split scripts: build (`scripts/build.py` / `_common.build_graph`, only builds the graph), agent query + metrics + report (`scripts/agent_full_run.py`, reads an externally-built `graph.db`), and case analysis (`scripts/agent_case_study.py`); there is no single entry-point runner that drives build + query + metrics in sequence.
 
 #### Scenario: 完整评测流程
 
-- **WHEN** 调用运行器的 run
-- **THEN** 框架 MUST 依次：加载数据（+子集过滤）→ 构建共享图 → 逐 query 检索并映射证据 → 计算并输出 Hit@k/MAP@k/MRR@k 及 null_query 诊断
+- **WHEN** 运行评测
+- **THEN** 框架 MUST 经 `scripts/build.py` 加载数据（+子集过滤）并构建共享图，再由 `scripts/agent_full_run.py` 读已建 `graph.db` 逐 query 检索并映射证据 → 计算并输出 Hit@k/MAP@k/MRR@k 及 null_query 诊断（构建与查询分离为不同脚本，非单一 runner 依次驱动）
 
 #### Scenario: 两层断点续跑
 
@@ -110,24 +110,19 @@ The system SHALL provide a runner that drives build + query + metrics, supports 
 - **WHEN** 每个 query 评估完成
 - **THEN** 框架 MUST 增量落盘检索结果与进度，崩溃不丢已完成工作；stdout 输出 MUST 为 UTF-8 安全
 
-#### Scenario: dry-run 预估
-
-- **WHEN** 以 dry-run 模式调用
-- **THEN** 框架 MUST 仅用实测 token 模型预估首建图 token 与费用，不执行 LLM 调用
-
 ---
 
 ### Requirement: 评测配置
 
-The system SHALL provide a config dataclass with the parameters needed to run the benchmark.
+The system SHALL provide a JSON config (`bench/multihop_rag/config/default.json`) plus per-script CLI/script params; there is no config dataclass (config is consumed as JSON + argparse args).
 
 #### Scenario: 配置项
 
 - **WHEN** 检查配置字段
-- **THEN** MUST 包含 `corpus_path: str`, `queries_path: str`, `corpus_subset: int | None`, `llm_backend: str`, `db_path: str`, `output_dir: str`, `k_values: list[int]`, `resume: bool`, `dry_run: bool`
+- **THEN** MUST 包含 `corpus_path`, `queries_path`, `corpus_subset`, `llm_backend`, `token_budget`, `k_values`, `resume`（JSON + 各脚本形参）；可选 `whole_doc` / `max_chunks_per_doc` / `exclude_null` / `rerank*` / `doc_rerank*`；`db_path` / `output_dir` 经各脚本 `--output` / `--db` 传入（不在 JSON 内）
 
 #### Scenario: 默认值
 
-- **WHEN** 不提供配置
-- **THEN** 默认 MUST 为 `corpus_subset=None`（全量）, `llm_backend="deepseek"`, `k_values=[2, 4, 10]`, `resume=True`, `dry_run=False`
+- **WHEN** 不提供配置（用参考 `config/default.json`）
+- **THEN** 默认为 `corpus_subset=200`（参考样例，非库强制）、`llm_backend="deepseek"`、`k_values=[2, 4, 10]`、`resume=true`（默认值分散在各脚本与参考 JSON，无统一 dataclass 承载）
 

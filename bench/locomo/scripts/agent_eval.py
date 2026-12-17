@@ -1,13 +1,19 @@
-"""LoCoMo agent 评测（QA 轨，D5/D6/D7）。
+"""LoCoMo agent 评测（QA 轨 + 检索副轨，D5/D6/D7）。
 
-**同一套图服务 QA 评测**（语料与问题统一用 V2 人名）：
+**同一套图、同一次跑服务两轨**（语料与问题统一用 V2 人名）：
 
 - **QA 轨**（V2 全部 1922 题）：``agent.chat(question)`` → LLM 生成答案 → LLM judge 判对错
   （主指标）；F1 / 时间容忍为副。agent 工具集 = golden_cage QUERY_TOOLS + **timeline**
   （temporal 题查对话 universe 叙事时间轴）。adversarial 弃答判定交 judge（不用关键词匹配）。
+- **检索副轨**（仅移植到 evidence 的题）：``LoCoMoCapturingMemory`` 捕获本题探索**实际触达
+  的节点** → ``metrics.retrieved_sessions`` 按 ``chunk_id`` 映射为 session 序列 → 与 gold
+  求交出 Recall@k。**零额外 LLM**，随 QA 轨同一次 chat 采集（触达节点无法事后回算）。
+  诊断性副指标：定位「没检索到」还是「检索到没答对」，MUST NOT 与外部系统对比。
 
 读查询编排（框架 ``mcs.query`` 检索轨）随 retire-framework-query-pipeline 退役——检索
-Recall@k 改由 agent 触达节点 + ``bench.plugins.doc_rerank`` 离线映射。
+Recall@k 改由 agent **触达序**计算：``bench.plugins.doc_rerank`` 按 ``doc_id`` 聚合，而
+LoCoMo 每对话 ``doc_id`` 恒为 ``sample_id``、session 靠 ``chunk_id`` 区分，过它会把整个
+对话塌成一个 doc、chunk 信息全丢，故不经重排。
 
 稳健性沿用 golden_cage 模式：逐题落盘 + 断点续跑（按 qid 跳过）+ 单题异常隔离 + 连续失败熔断。
 每对话独立 db（``locomo_{sample_id}.db``）；试点 conv-26 优先。
@@ -20,6 +26,7 @@ import json
 import logging
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -33,26 +40,67 @@ _ROOT = _BENCH.parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from bench.locomo.builder import DEFAULT_DB_DIR, PILOT_SAMPLE_ID, build_locomo_graph
-from bench.locomo.data import LoCoMoDataLoader, LoCoMoDoc
+from bench.golden_cage.runner import CapturingMemory
+from bench.locomo.builder import (
+    DEFAULT_DB_DIR,
+    PILOT_SAMPLE_ID,
+    build_all_graphs,
+    selfcheck_graph,
+)
+from bench.locomo.builder import _make_mcs as _builder_make_mcs
+from bench.locomo.data import LoCoMoDataLoader, LoCoMoDoc, LoCoMoQA
 from bench.locomo.metrics import (
     f1_token_level,
     judge_correct,
+    retrieved_sessions,
     temporal_offset_accept,
 )
 from bench.multihop_rag.builder import _make_mcs
 from mcs_agent.llm import make_openai_llm_call
 from mcs_agent.loop import MemoryAgent
-from mcs_agent.memory import MemoryStore
 from mcs_agent.tools import ToolsetConfig
 from mcs_agent.trace import ChatTrace
 
 logger = logging.getLogger(__name__)
 
 # QA 轨工具集：golden_cage QUERY_TOOLS + timeline（temporal 题查叙事时间轴）。
-QUERY_TOOLS = ["search", "associate", "reason", "generalize", "arbitrate", "timeline"]
+QUERY_TOOLS = ["search", "associate", "reason", "generalize", "arbitrate", "timeline", "read_source"]
 NULL_ANSWER = "Insufficient information."
 DEFAULT_OUT_DIR = _BENCH / "outputs" / "agent_run"
+
+# 渲染文本里的节点 id 标记（``_render_nodes`` / ``_render_event_line`` 同一形态）。
+_ID_MARKER_RE = re.compile(r"\[id:([^\]\s]+)\]")
+
+
+class LoCoMoCapturingMemory(CapturingMemory):
+    """在 golden_cage 捕获（search / associate）之上补捕 **timeline / read_source**。
+
+    LoCoMo 工具集比 golden_cage 多这两个，它们同样把节点摆到 agent 面前——检索轨算
+    session recall 必须计入触达，否则系统性低估（``read_source`` 尤甚：它就是 chunk
+    级原文回溯）。
+
+    - ``timeline``：从**已渲染文本**里抠 ``[id:...]``，而非复算 ``narrative_timeline``
+      + T 截断——保证捕获的正是 agent 实际看到的那批事件（复算会把被 T 截掉的也算上，
+      虚高 recall）。
+    - ``read_source``：节点即入参 ``node_id``；其 ``source_tracking`` 带 chunk_id。
+
+    与基类同样：单题独占一个实例（借还池），``reset()`` 后 ``records`` 只属本题。
+    """
+
+    def _do_timeline(self, universe: str, limit: int) -> str:
+        text = super()._do_timeline(universe, limit)
+        ids = _ID_MARKER_RE.findall(text)
+        nodes = [n for n in self._mcs.store.get_nodes(ids) if n is not None] if ids else []
+        self.records.append({"tool": "timeline", "args": {"universe": universe},
+                             "nodes": nodes})
+        return text
+
+    def _do_read_source(self, node_id: str) -> str:
+        text = super()._do_read_source(node_id)
+        node = self._mcs.store.get_node(node_id)
+        self.records.append({"tool": "read_source", "args": {"node_id": node_id},
+                             "nodes": [node] if node is not None else []})
+        return text
 
 
 def build_query_system_prompt(doc: LoCoMoDoc) -> str:
@@ -74,6 +122,12 @@ def build_query_system_prompt(doc: LoCoMoDoc) -> str:
         f"- 用 search（mode=keyword, universe={doc.sample_id}）定位入口种子；复杂问题拆成多个实体/人名，"
         f"分别 search（universe={doc.sample_id}）。\n"
         "- 用 associate 从种子扩展相关事实；多跳问题对每个对象各自展开。\n"
+        "- **精确措辞 / 原话 / 具体细节题**（single-hop 常见）：检索到事实后用 read_source\n"
+        f"  回溯其原文 chunk 核对——归纳 content 可能丢原文措辞（如「awesome mom」「2 years」），\n"
+        "  对话原文在来源 chunk 里。但不要无差别全调（成本），只在 content 不够精确时。\n"
+        "- **信息未提及 / 对抗性问题**：若 read_source 回溯的原文（或归纳事实）**不直接、\n"
+        "  明确**回答问题——只是相关、边角、或可推测——则 MUST 弃答（Insufficient information），\n"
+        "  不要为「答点什么」而硬答。read_source 是核对精确措辞，不是把没说的说成说了。\n"
         "- **时间 / 先后类问题（when / 日期 / 多久以前）**：优先用 timeline"
         f"（universe={doc.sample_id}）查叙事时间轴——对话里谈及的「发生」（如某人某日做了"
         "什么）落在叙事事件层、按时间排序。\n"
@@ -145,10 +199,12 @@ def run_agent_eval(
     context_budget: int | None = 200_000,
     fold_after_turns: int = 99,
 ) -> dict:
-    """对单对话跑 QA 轨：agent.chat 每题 + LLM judge，写 qa_results_{sample_id}.jsonl。
+    """对单对话跑 QA 轨 + 检索副轨：写 ``qa_results_{sample_id}.jsonl``（每题）与
+    ``retrieval_results_{sample_id}.jsonl``（**仅带 evidence 的题**）。
 
     断点续跑（按 qid 跳过）；单题异常隔离 + 失败熔断；``max_questions`` 限量本次新评
-    题数（0=全部，冒烟/控成本用）。
+    题数（0=全部，冒烟/控成本用）。检索副轨零额外 LLM，随同一次 chat 采集——触达节点
+    只存在于本次探索过程中，事后无法从 qa_results 回算，故不做开关、恒采。
 
     **上下文配置 = "纯收尾轮"**（conv-26 三版实测教训）：``context_budget=200K``（远超
     QA 单题上下文峰值 30-60K，折叠/兜底/拒注永不触发）+ ``fold_after_turns=99``（不按
@@ -169,8 +225,12 @@ def run_agent_eval(
         llm_call = _make_llm_call()
     out_dir.mkdir(parents=True, exist_ok=True)
     results_path = out_dir / f"qa_results_{doc.sample_id}.jsonl"
+    retrieval_path = out_dir / f"retrieval_results_{doc.sample_id}.jsonl"
 
     done = _load_done(results_path)
+    # 检索轨独立去重：qa 轨已完成的题本就整题跳过，此表兜住「qa 文件被删/重建、
+    # 检索文件仍在」的重跑，避免同 qid 追加两行把 Recall 分母灌水。
+    done_ret = _load_done(retrieval_path)
     todo = [q for q in doc.qa_list if q.qid not in done]
     if max_questions and max_questions > 0:
         todo = todo[:max_questions]
@@ -180,17 +240,17 @@ def run_agent_eval(
     if not todo:
         return {"sample_id": doc.sample_id, "evaluated": len(done), "skipped_all": True}
 
-    def _make_memory(idx: int) -> MemoryStore:
+    def _make_memory(idx: int) -> LoCoMoCapturingMemory:
         # 每 store 独立 record 文件，避免多连接并发 append 同一 jsonl 交错
         suffix = "" if n_pool == 1 else f"_w{idx}"
         rec = out_dir / f"query_llm_calls_{doc.sample_id}{suffix}.jsonl"
-        return MemoryStore(lambda: _make_mcs(
+        return LoCoMoCapturingMemory(lambda: _make_mcs(
             "deepseek", str(db_path), token_budget=token_budget,
             record_path=str(rec), rerank=True,
         ))
 
-    stores: list[MemoryStore] = [_make_memory(i) for i in range(n_pool)]
-    pool: queue.Queue[MemoryStore] = queue.Queue()
+    stores: list[LoCoMoCapturingMemory] = [_make_memory(i) for i in range(n_pool)]
+    pool: queue.Queue[LoCoMoCapturingMemory] = queue.Queue()
     for m in stores:
         pool.put(m)
     # 强制 search/timeline 传 universe=对话 universe（概念/事实归对话 universe，
@@ -203,12 +263,17 @@ def run_agent_eval(
     })
     sys_prompt = build_query_system_prompt(doc)
 
-    def _eval_one(q) -> dict[str, Any]:
-        """评一题：从池借独立 MemoryStore + 独立 agent/traces（线程安全）。"""
+    def _eval_one(q: LoCoMoQA) -> dict[str, Any]:
+        """评一题：从池借独立 MemoryStore + 独立 agent/traces（线程安全）。
+
+        store 在 get / put 之间为本线程独占，``reset()`` + ``touched_nodes()`` 都在
+        这段内完成——检索轨记录只含本题触达，无跨题 / 跨线程串味。
+        """
         t0 = time.time()
         traces: list[ChatTrace] = []
         memory = pool.get()
         try:
+            memory.reset()
             agent = MemoryAgent(
                 memory, llm_call,
                 tools=toolset, system_prompt=sys_prompt,
@@ -217,6 +282,9 @@ def run_agent_eval(
                 fold_after_turns=fold_after_turns,
             )
             reply = agent.chat(q.question) or ""
+            # 触达快照 MUST 在归还前取——归还后别的线程会 reset() 掉 records。
+            touched = memory.touched_nodes()
+            n_tools = len(memory.records)
         finally:
             pool.put(memory)
         ct = traces[-1] if traces else None
@@ -233,7 +301,7 @@ def run_agent_eval(
             "qid": q.qid, "sample_id": doc.sample_id, "category": q.category,
             "question": q.question, "gold_answer": q.answer,
             "adversarial_answer": q.adversarial_answer,
-            "reply": reply[:500],
+            "reply": reply,
             "judge_correct": bool(correct),
             "f1": round(f1_token_level(reply, q.answer), 4),
             "n_llm_agent": len(ct.llm_calls) if ct else 0,
@@ -242,20 +310,40 @@ def run_agent_eval(
         }
         if q.category == 2:
             rec["temporal_accept"] = bool(temporal_offset_accept(reply, q.answer))
+        # 检索副轨：仅 evidence 移植命中的题（gold 为空的题 MUST NOT 进检索轨）。
+        gold = sorted(q.evidence_sessions)
+        if gold:
+            rec["_retrieval"] = {
+                "qid": q.qid, "sample_id": doc.sample_id, "category": q.category,
+                "gold_sessions": gold,
+                "ranked_sessions": retrieved_sessions(touched),
+                "n_nodes": len(touched),
+                "n_tools": n_tools,
+                "judge_correct": bool(correct),  # 归因用：检索到了但没答对
+            }
         return rec
 
     fh = results_path.open("a", encoding="utf-8")
+    fh_ret = retrieval_path.open("a", encoding="utf-8")
     lock = threading.Lock()
     t_run = time.time()
     n_done = 0
     n_fail = 0
 
     def _commit(rec: dict[str, Any]) -> None:
-        """锁内落盘 + 进度打印（并发完成乱序 append，jsonl 无序无碍）。"""
+        """锁内落盘 + 进度打印（并发完成乱序 append，jsonl 无序无碍）。
+
+        检索记录同锁内写另一文件，与 qa 记录原子成对（同一把锁 = 不会半边落盘）。
+        """
         nonlocal n_done
+        ret_rec = rec.pop("_retrieval", None)
         with lock:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
             fh.flush()
+            if ret_rec is not None and ret_rec["qid"] not in done_ret:
+                fh_ret.write(json.dumps(ret_rec, ensure_ascii=False) + "\n")
+                fh_ret.flush()
+                done_ret[ret_rec["qid"]] = ret_rec
             n_done += 1
             i = n_done
         if i % 5 == 0 or i == len(todo):
@@ -296,11 +384,13 @@ def run_agent_eval(
                             break
     finally:
         fh.close()
+        fh_ret.close()
         for m in stores:
             m.shutdown()
 
     return {"sample_id": doc.sample_id, "evaluated": n_done,
-            "total": len(doc.qa_list), "wall_s": round(time.time() - t_run, 1)}
+            "total": len(doc.qa_list), "retrieval_rows": len(done_ret),
+            "wall_s": round(time.time() - t_run, 1)}
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +415,7 @@ def run_eval(
     build: bool = True,
     force_build: bool = False,
 ) -> dict:
-    """建图 + QA 评测（conv-26 优先）。
+    """建图 + QA 评测（含检索副轨采集，conv-26 优先）。
 
     ``max_questions`` 每对话限量新评题数（0=全部，冒烟用）；``workers`` QA 轨并发数。
     """
@@ -341,14 +431,12 @@ def run_eval(
 
     # 建图（统一走 build_all_graphs，含 pilot 优先排序 + resume）
     if build:
-        from bench.locomo.builder import build_all_graphs
         build_stats = build_all_graphs(
             selected, llm, db_dir, token_budget=token_budget, force=force_build,
         )
         summary["build"] = build_stats
 
         # D10/D11 试点诊断：对 pilot 对话调用 selfcheck_graph
-        from bench.locomo.builder import selfcheck_graph, _make_mcs as _builder_make_mcs
         pilot_db = db_dir / f"locomo_{PILOT_SAMPLE_ID}.db"
         if pilot_db.exists():
             try:

@@ -24,12 +24,12 @@
 
 ### Requirement: llm_call 内部提取 token 用量和延迟
 
-`make_openai_llm_call` 返回的 callable SHALL 从 OpenAI SDK 响应对象提取 `usage` 字段和调用延迟，构造 `LLMCallTrace` 并附加到返回 dict 的 `_trace` 键。
+`OpenAIAgentLLM.chat()` / `AnthropicAgentLLM.chat()` SHALL 从 SDK 响应提取 usage 与 latency，构造 `LLMCallTrace` 并赋给 `AssistantMessage.trace` 一等字段（`make_openai_llm_call` 仅为废弃别名，内部委托 `OpenAIAgentLLM` 并回填 `_trace` 键以保旧 dict 口径）。
 
 #### Scenario: 提取 token usage
 
 - **WHEN** OpenAI SDK 响应含 `usage` 字段（非 None）
-- **THEN** 返回 dict 的 `_trace` 键 MUST 包含 `LLMCallTrace`，其中 `token_usage` 为实际值
+- **THEN** `AssistantMessage.trace`（废弃别名 `make_openai_llm_call` 经 CallableAgentLLM 回填到 dict `_trace` 键）MUST 包含 `LLMCallTrace`，其中 `token_usage` 为实际值
 
 #### Scenario: usage 字段缺失
 
@@ -39,24 +39,24 @@
 #### Scenario: 延迟记录
 
 - **WHEN** `llm_call` 执行
-- **THEN** `LLMCallTrace.latency_ms` MUST 记录从调用开始到响应返回的毫秒数（`time.perf_counter`）
+- **THEN** `OpenAIAgentLLM.chat()` / `AnthropicAgentLLM.chat()` SHALL 用 `time.perf_counter` 记录调用开始到响应返回的毫秒数，填入 `LLMCallTrace.latency_ms`（废弃别名 `make_openai_llm_call` 经委托同样满足）
 
 #### Scenario: mock llm_call 无 trace
 
 - **WHEN** 注入的 mock `llm_call` 返回的 dict 不含 `_trace` 键
-- **THEN** `loop.py` MUST 将 `LLMCallTrace` 的各字段置为默认/None 值，MUST NOT 崩溃
+- **THEN** `CallableAgentLLM` 将 `AssistantMessage.trace` 置为 None，`loop.py` 跳过该次 LLM 调用的 trace 追加（不构造默认 `LLMCallTrace`），MUST NOT 崩溃
 
 ---
 
 ### Requirement: _trace 键剥离
 
-`loop.py` 将 LLM 返回的 `assistant` dict 追加到 `messages` 列表前 SHALL 剥离 `_trace` 键，防止内部元数据泄露到 LLM 消息历史。
+`loop.py` SHALL 从 `AssistantMessage.trace` 提取 `LLMCallTrace` 到 `llm_traces`，随后构造追加到 `messages` 的 assistant dict 仅含 `role`/`content`/`tool_calls`（`AssistantMessage` 已将 trace 与消息载荷分离，无需剥离）。经废弃别名 `make_openai_llm_call` 注入的 dict 由 `CallableAgentLLM` 先把 `_trace` 键提到 `AssistantMessage.trace`、再丢弃 dict（dict 不进入 messages）。
 
 #### Scenario: 追加前剥离
 
-- **WHEN** `llm_call` 返回的 dict 含 `_trace` 键
-- **THEN** 追加到 `messages` 的 dict MUST NOT 含 `_trace` 键
-- **AND** `_trace` 中的 `LLMCallTrace` MUST 被提取到 `ChatTrace.llm_calls`
+- **WHEN** `llm_call` 返回的 `AssistantMessage` 含 `trace` 字段（为 `LLMCallTrace` 实例）
+- **THEN** 追加到 `messages` 的 assistant dict MUST NOT 含 `_trace` 键（仅 `role`/`content`/`tool_calls`）
+- **AND** `AssistantMessage.trace` 中的 `LLMCallTrace` MUST 被提取到 `ChatTrace.llm_calls`
 
 #### Scenario: 无 _trace 键时不崩溃
 
@@ -113,13 +113,12 @@
 
 ### Requirement: 结构化日志输出 ChatTrace
 
-`create_app()` SHALL 为 `MemoryAgent` 配置 `on_trace` 回调，使用 `logging.info` + `dataclasses.asdict()` 输出结构化 trace 日志。
+`build_agent_from_env()` SHALL 为 `MemoryAgent` 配置 `on_trace` 回调，使用 `logging.info` + `json.dumps` 输出脱敏的结构化聚合指标（调用数、工具名、总延迟、总 token、消息长度），不含用户原文摘要，日志为 JSON 可解析。
 
 #### Scenario: trace 日志输出
 
 - **WHEN** 一次 `chat()` 完成
-- **THEN** MUST 通过 `logging.info` 输出包含 `ChatTrace` 全部字段的日志条目
-- **AND** 日志 MUST 可被 JSON formatter 解析
+- **THEN** MUST 通过 `logging.info` 输出脱敏的结构化聚合指标（不含用户原文摘要），日志为 JSON 可解析
 
 #### Scenario: 不影响响应
 
@@ -130,7 +129,7 @@
 
 ### Requirement: LLM 调用可注入
 
-`MemoryAgent` SHALL 接受 `llm_call(messages, tools) -> assistant_dict` 可注入 callable，而非绑定具体 LLM SDK。`llm_call` 返回的 dict MAY 含 `_trace` 键（内部元数据），`MemoryAgent` SHALL 在追加到 `messages` 前剥离 `_trace` 键。
+`MemoryAgent` SHALL 接受 `AgentLLMInterface` 后端或裸 `llm_call(messages, tools) -> dict` callable（经 `CallableAgentLLM` 自动适配）。生产后端（`OpenAIAgentLLM`/`AnthropicAgentLLM`）返回 `AssistantMessage`，trace 为一等字段；废弃别名 `make_openai_llm_call` 仍返回 dict 并回填 `_trace` 键（经 `CallableAgentLLM` 提取为 `AssistantMessage.trace`）。追加到 `messages` 的 assistant dict 不含 trace 数据。
 
 #### Scenario: 测试注入 mock
 
@@ -140,6 +139,6 @@
 
 #### Scenario: 生产 llm_call 含 _trace
 
-- **WHEN** `make_openai_llm_call` 返回的 dict 含 `_trace` 键
-- **THEN** `MemoryAgent` MUST 提取 trace 数据并剥离 `_trace` 键
-- **AND** 追加到 `messages` 的 assistant dict MUST NOT 含 `_trace` 键
+- **WHEN** 生产后端返回 `AssistantMessage`（trace 为一等字段）或废弃别名 `make_openai_llm_call` 返回的 dict 含 `_trace` 键
+- **THEN** `MemoryAgent` MUST 提取 trace 数据（`AssistantMessage.trace` 或经 `CallableAgentLLM` 从 dict `_trace` 键提取）
+- **AND** 追加到 `messages` 的 assistant dict MUST NOT 含 trace 数据

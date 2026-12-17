@@ -25,6 +25,7 @@ from collections import Counter
 from typing import Any, Callable
 
 from bench.locomo.data import CATEGORY_NAMES, dia_id_to_session
+from mcs_agent.llm import make_openai_llm_call
 
 # 检索轨 Recall@k 的默认 k 值（session 级）。
 DEFAULT_K_VALUES: tuple[int, ...] = (5, 10, 20)
@@ -207,7 +208,6 @@ def _parse_verdict(raw: Any) -> dict:
 
 def _default_judge_llm() -> Callable[[list[dict], list[dict]], Any]:
     """从 DEEPSEEK_* env 构造 judge LLM callable（与 golden_cage 同口径）。"""
-    from mcs_agent.llm import make_openai_llm_call
     api_key = os.environ.get("DEEPSEEK_API_KEY", "")
     if not api_key:
         raise SystemExit("DEEPSEEK_API_KEY 未设置（judge 需 LLM，检查 .env）")

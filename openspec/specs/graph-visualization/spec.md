@@ -42,12 +42,12 @@
 
 ### Requirement: graph_view 返回结构为 JSON 友好纯 dict
 
-`graph_view` 返回的 `node` 与 `nodes[*]` MUST 为 `{id, name, content, node_class, degree}`（`degree` = 不同邻居数（关系边端点 ∪ 相关事件，去重），int，供热力图）；`edges[*]` MUST 为 `{id, source, target, type}`（`id` 取 `edge.id`，供前端按 id 去重）。所有字段 MUST 为 JSON 可序列化纯值，MUST NOT 携带 dataclass 实例 / 内部引用。`nodes` MUST 按 id 去重。焦点→下钻成员的连线即焦点作 source 的关联边（`get_relations` 已含，统一模型层级=关联），同一对节点 MUST NOT 因另造虚拟边而出现多条。`edges` 按 `edge.id` 去重（关系边 ∪ 事件背书边，兜 store 实现差异）。MUST NOT 含 `relation_model` / `kind` / `label` / `role` 字段。
+`graph_view` 返回的 `node` 与 `nodes[*]` MUST 为 `{id, name, content, node_class, hub, degree}`（`hub` = 组织中心标记 bool，取自 `node.hub`；`degree` = 不同邻居数（关系边端点 ∪ 相关事件，去重），int，供热力图）；`edges[*]` MUST 为 `{id, source, target, type}`（`id` 取 `edge.id`，供前端按 id 去重）。所有字段 MUST 为 JSON 可序列化纯值，MUST NOT 携带 dataclass 实例 / 内部引用。`nodes` MUST 按 id 去重。焦点→下钻成员的连线即焦点作 source 的关联边（`get_relations` 已含，统一模型层级=关联），同一对节点 MUST NOT 因另造虚拟边而出现多条。`edges` 按 `edge.id` 去重（关系边 ∪ 事件背书边，兜 store 实现差异）。MUST NOT 含 `relation_model` / `kind` / `label` / `role` 字段。
 
 #### Scenario: 节点序列化字段
 
 - **WHEN** 序列化任一节点
-- **THEN** MUST 含且仅含 `id` / `name` / `content` / `node_class` / `degree`，值为 JSON 可序列化纯值
+- **THEN** MUST 含且仅含 `id` / `name` / `content` / `node_class` / `hub` / `degree`，值为 JSON 可序列化纯值
 
 #### Scenario: 边序列化字段与 type 取值
 

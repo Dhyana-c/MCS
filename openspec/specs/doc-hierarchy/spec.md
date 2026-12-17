@@ -158,7 +158,7 @@
 
 ### Requirement: plugin-system.md 插件体系说明
 
-系统 SHALL 在 `docs/plugin-system.md` 覆盖全部 14 类 PluginType、每类的接口签名与职责、注册机制、生命周期、自定义插件开发示例与内置插件清单。
+系统 SHALL 在 `docs/plugin-system.md` 覆盖全部 10 类 PluginType（+1 个已废弃别名 `PREPROCESS`）、每类的接口签名与职责、注册机制、生命周期、自定义插件开发示例与内置插件清单。
 
 #### Scenario: PluginType 完整枚举
 
@@ -187,11 +187,11 @@
 
 ### Requirement: memory-agent.md Agent 说明
 
-系统 SHALL 在 `docs/memory-agent.md` 覆盖 ReAct loop 架构、5 个导航工具（learn / search / associate / reason / recall）、MemoryStore 单线程封装、FastAPI 后端端点、启动方式、与 MCP Server 的区别。
+系统 SHALL 在 `docs/memory-agent.md` 覆盖 ReAct loop 架构、全部 13 个内置工具（见 `BUILTIN_TOOLS`：learn / search / associate / reason / recall / timeline / generalize / arbitrate / split / merge / get_cross_universe_edges / link_cross_universe / read_source）、MemoryStore 单线程封装、FastAPI 后端端点、启动方式、与 MCP Server 的区别。
 
 #### Scenario: 工具清单完整
 
-- **WHEN** 对比文档工具列表与 `mcs_agent/loop.py` 中 `MEMORY_TOOLS` 定义
+- **WHEN** 对比文档工具列表与 `mcs_agent/tools.py` 中 `BUILTIN_TOOLS` / `MEMORY_TOOLS` 定义（`loop.py` 仅 re-export）
 - **THEN** 工具名称一一对应
 
 #### Scenario: 启动方式可操作

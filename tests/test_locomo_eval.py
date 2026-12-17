@@ -196,6 +196,49 @@ class TestRunAgentEval:
         assert "temporal_accept" in recs[0]  # cat-2 带
         assert "temporal_accept" not in recs[1]  # 非 temporal 不带
 
+    def _run_with_fakes(self, doc, db, out, ranked, n_reply):
+        agent = MagicMock()
+        agent.chat.side_effect = [f"reply{i}" for i in range(n_reply)]
+        with patch.object(ae, "MemoryAgent", return_value=agent), \
+                patch.object(ae, "judge_correct", return_value=True), \
+                patch.object(ae, "retrieved_sessions", return_value=ranked), \
+                patch.object(ae, "_make_mcs", return_value=MagicMock()):
+            return ae.run_agent_eval(doc, db, out, llm_call=lambda m, t: {},
+                                     token_budget=100, max_turns=2)
+
+    def _retrieval_rows(self, out: Path, sample_id: str) -> list[dict]:
+        p = out / f"retrieval_results_{sample_id}.jsonl"
+        return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def test_retrieval_rows_only_for_evidence_questions(self, tmp_path):
+        """检索副轨：带 evidence 的题各一行；evidence 为空的题 MUST NOT 入轨。"""
+        doc = _doc(n_qa=3)  # 前两题 evidence=D1:1 / D2:1，第三题空
+        db = tmp_path / f"locomo_{doc.sample_id}.db"
+        db.write_bytes(b"")
+        out = tmp_path / "out"
+        stats = self._run_with_fakes(doc, db, out, [3, 1], 3)
+
+        rows = self._retrieval_rows(out, doc.sample_id)
+        assert stats["retrieval_rows"] == 2
+        assert [r["qid"] for r in rows] == [q.qid for q in doc.qa_list[:2]]
+        assert [r["gold_sessions"] for r in rows] == [[1], [2]]
+        assert rows[0]["ranked_sessions"] == [3, 1]
+        for key in ("sample_id", "category", "n_nodes", "n_tools", "judge_correct"):
+            assert key in rows[0]
+
+    def test_retrieval_rows_not_duplicated_on_rerun(self, tmp_path):
+        """边界：qa 文件被删重跑时，检索轨按 qid 去重，不把 Recall 分母灌水。"""
+        doc = _doc(n_qa=3)
+        db = tmp_path / f"locomo_{doc.sample_id}.db"
+        db.write_bytes(b"")
+        out = tmp_path / "out"
+        self._run_with_fakes(doc, db, out, [3, 1], 3)
+        (out / f"qa_results_{doc.sample_id}.jsonl").unlink()  # 只剩检索文件
+        stats = self._run_with_fakes(doc, db, out, [3, 1], 3)
+
+        assert stats["retrieval_rows"] == 2  # 仍是 2，未追加重复行
+        assert len(self._retrieval_rows(out, doc.sample_id)) == 2
+
 
 # ---------------------------------------------------------------------------
 # 报告（口径分离）

@@ -30,10 +30,12 @@
 
 **无独立"层级 / 事实"边**——关系语义改由**命题（事实）节点**承载（谓词落 content）；组织层级由聚类涌现（关联 + hub 标记）。关系边 MUST 只存一份、两端可达，MUST NOT 落对向副本。边持久化 MUST 在 `save_full` / `load` 后逐条保真（含 `type` / `priority`）。
 
-#### Scenario: 关系落命题节点 + 关联边、两端可达
+#### Scenario: 关系落关联边、两端可达（谓词由事实节点承载）
 
 - **WHEN** `judge_relations` 为概念 a 与 b 建立关系
-- **THEN** MUST 建命题节点（含谓词）+ `a —关联— 命题`、`命题 —关联— b`；`get_relations(a)` 与 `get_relations(b)` 经命题可达；MUST NOT 建带 label 事实边、MUST NOT 落反向副本
+- **THEN** MUST 建一条 `a —关联— b` 直接边（无中间命题节点、无 label、无 kind）；`get_relations(a)` 与 `get_relations(b)` 经该边两端可达
+- **AND** 关系谓词语义由独立的事实节点承载（`CLASS_FACT`、谓词落 content、由 `edges_to` 连其端点），而非把每条概念间关系都 reify 成中间命题节点
+- **AND** MUST NOT 建带 label 事实边、MUST NOT 落反向副本
 
 #### Scenario: 边持久化保真
 

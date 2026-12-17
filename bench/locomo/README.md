@@ -49,9 +49,13 @@ MCS 的**双轨事件模型**（当下事件 vs 谈话中的事件）、universe
 - **QA 轨**（1922 题，主指标）：`agent.chat(question)` → LLM 生成答案 → LLM judge 判对错。
   agent 工具集含 `timeline`（temporal 题查叙事时间轴）。adversarial 弃答判定交 judge（不用
   关键词匹配）。
-- **检索轨**（evidence 题，诊断副指标）：记忆 agent 触达节点（含 search 种子 + associate
-  邻居）经 `bench.plugins.doc_rerank` 离线重排 → session 级 Recall@k（any/all-evidence hit）。
-  框架 `mcs.query()` 检索轨已随 retire-framework-query-pipeline 退役（改由 agent 触达驱动）。
+- **检索轨**（evidence 题，诊断副指标）：`LoCoMoCapturingMemory` 捕获记忆 agent 触达节点
+  （search 种子 + associate 邻居 + timeline 事件 + read_source 回溯）→ 按 `chunk_id` 的
+  **触达序**映射为 session 级 Recall@k（any/all-evidence hit），落 `retrieval_results_*.jsonl`。
+  **随 QA 轨同一次 chat 采集、零额外 LLM**（触达节点事后无法回算，故恒采无开关）。
+  不经 `doc_rerank`：它按 `doc_id` 聚合，而 LoCoMo `doc_id` 恒为 `sample_id`、session 靠
+  `chunk_id` 区分，过它会丢 chunk 信息。框架 `mcs.query()` 检索轨已随
+  retire-framework-query-pipeline 退役。
 
 **口径分离**（spec 硬要求）：主表仅 LLM-judge 正确率；F1 / 时间容忍 / 检索 Recall 为副表，
 不混入同一对比表。
@@ -87,8 +91,8 @@ python -m bench.locomo all --max-conversations 1
 | Ingest（272 会话） | ~2M | 每次 ~7K（extract_concepts + judge_relations + extract_work_events + 守门） |
 | Agent QA（1922 题） | ~42M | 每题 ~22K（agent 多轮工具循环） |
 | LLM judge（1922 题） | ~5M | 每题 ~2.5K |
-| 检索轨（抽样） | ~2.4M | 每题 ~8K |
-| **合计** | **~51M** | |
+| 检索轨 | 0 | 复用 QA 轨同一次 chat 的触达节点，纯图读、零额外 LLM |
+| **合计** | **~49M** | |
 
 **策略**：先跑 conv-26 单对话（~5M）验证全链路（③b 抽取质量、narr_timestamp 可排序比例、
 timeline 命中率），确认后再放量。

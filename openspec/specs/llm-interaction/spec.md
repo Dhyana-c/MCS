@@ -28,7 +28,7 @@ The system SHALL define a unified LLM call signature: `call(purpose: str, nodes_
 
 `purpose` SHALL 为固定命名集合之一。Phase 1 MUST 至少支持：`extract_concepts`、`judge_relations`、`decide_directions`、`decide_hub`、`navigate_hub`、`synthesize`、`gen_aliases`、`gen_summary`、`select_facts_write`。**`arbitrate` purpose 已删除**（原 `LLMArbitrationPlugin` + `arbitrate` prompt bundle 随读查询编排退役——读查询改由记忆 agent 驱动；仲裁功能在 agent 层经 `adjudicate` purpose 表达，见 arbitrate 原语 delta）。**读侧 `select_facts` bundle 已删除**（仅留写侧 `select_facts_write`）。**agent 层 `MemoryStore` 调用的语义判断 purpose（`generalize` / `adjudicate` / `split` / `merge`）同样经统一入口 `call(purpose, nodes_in, free_args)`、注册于 `DEFAULT_PROMPTS`**——其中 `split` / `merge` 为概念拆分 / 合并 purpose，由 agent 工具内部加载节点 + 边后调用、产出结构化方案（`into[]/relation/edges[]` 或 `keep/absorb/merged_content`）；这些 purpose 不在 core 读写管线位置上，但服从同一统一签名、同一「system / template / parser 可覆盖」契约。
 
-> ContextRenderer 的「全节点摘要」purpose 集合（`_ALL_SUMMARY_PURPOSES`）MUST NOT 再含 `arbitrate`（死分支随该 purpose 退役删除）；`_SUMMARY_PURPOSES`（`decide_directions` / `decide_hub` / `navigate_hub` / `extract_concepts`）保留——仍有活跃消费者。
+> ContextRenderer 的 `_SUMMARY_PURPOSES`（`decide_directions` / `decide_hub` / `navigate_hub` / `extract_concepts`）MUST NOT 含 `arbitrate`（随该 purpose 退役删除）；该集合仍保留——有活跃消费者（非焦点节点 summary 降级）。
 
 #### Scenario: purpose 不含 arbitrate
 
@@ -56,7 +56,7 @@ The system SHALL define a unified LLM call signature: `call(purpose: str, nodes_
 
 ### Requirement: select_facts 渲染为统一编号的事实条目
 
-`ContextRenderer` SHALL 提供 `render_facts(nodes, edges) -> str`，将节点（概念 / 命题）与关系边（`关联` / `互斥`）按**单一连续编号**（①②③… 跨节点与边单调递增、节点在前边在后）平铺：节点为 `① name (id=xxx)\n  content`，关系边为 `② 主 — 宾`（**无 label**）。框架 MUST 维护「编号 → 节点 / 边」映射供 parser 回查。关系边渲染 MUST 与 token 估算共用同一函数（铁律一）。`select_facts` prompt MUST 指导 LLM 返回选中编号列表。
+`ContextRenderer` SHALL 提供 `render_facts(nodes, edges, purpose="select_facts") -> str`（`purpose` 用于切换边扩展在该渲染下的可见性），将节点（概念 / 命题）与关系边（`关联` / `互斥`）按**单一连续编号**（①②③… 跨节点与边单调递增、节点在前边在后）平铺：节点为 `① name (id=xxx)\n  content`，关系边为 `② 主 — 宾`（**无 label**）。框架 MUST 维护「编号 → 节点 / 边」映射供 parser 回查。关系边渲染 MUST 与 token 估算共用同一函数（铁律一）。`select_facts` prompt MUST 指导 LLM 返回选中编号列表。
 
 #### Scenario: 关系边条目无 label
 
@@ -71,7 +71,7 @@ The system SHALL define a unified LLM call signature: `call(purpose: str, nodes_
 #### Scenario: parser 回查编号
 
 - **WHEN** LLM 返回选中编号
-- **THEN** parser MUST 返回 `list[int]`，框架据编号映射回节点 / 边
+- **THEN** parser MUST 返回编号列表（写侧为 flat `list[int]` 经 `coerce_select_result` 归一为 `SelectFactsResult(result, frontier)`，两者相等；result/frontier 分别进返回集与下一跳 frontier）；框架据编号映射回节点 / 边
 
 ---
 
@@ -133,7 +133,7 @@ The system SHALL provide `ContextRenderer` (replacing the old `Serializer.serial
 
 ### Requirement: system_prompt / user_template / parser 用户可覆盖
 
-For each `purpose`, the system SHALL allow the user to override three artifacts: the system prompt, the user prompt template (with placeholders for rendered material and free_args), and the result parser. Default implementations MUST be provided for all 9 purposes.
+For each `purpose`, the system SHALL allow the user to override three artifacts: the system prompt, the user prompt template (with placeholders for rendered material and free_args), and the result parser. Default implementations MUST be provided for all purposes enumerated in this spec (the Phase-1 9 plus agent-layer generalize/adjudicate/split/merge and merge_content, registered in `DEFAULT_PROMPTS`); 用户不提供覆盖时一切可工作。
 
 #### Scenario: 覆盖 system_prompt
 
@@ -150,10 +150,10 @@ For each `purpose`, the system SHALL allow the user to override three artifacts:
 - **WHEN** 用户为 `purpose = judge_relations` 提供自定义 parser
 - **THEN** 框架 MUST 用该 parser 处理 LLM 原始输出；MUST NOT 用默认 JSON parser
 
-#### Scenario: 9 个 purpose 默认实现齐全
+#### Scenario: 默认实现覆盖所有 purpose
 
 - **WHEN** Phase 1 默认配置加载
-- **THEN** 9 个 purpose 的 default system_prompt / user_template / parser MUST 全部就位；用户不提供覆盖时一切可工作
+- **THEN** 本 spec 枚举的全部 purpose 的 default system_prompt / user_template / parser MUST 全部就位（注册于 `DEFAULT_PROMPTS`）；用户不提供覆盖时一切可工作
 
 ---
 
@@ -243,7 +243,7 @@ The data structures `ConceptDraft` (output of `extract_concepts`) and `DecisionL
 
 ### Requirement: 默认 prompt 语言跟随
 
-每个 purpose 的默认 prompt（`system` + `template`）MUST 指示 LLM：其生成的自然语言文本（节点 `content` / 概括 / 摘要 / 别名 / 社区 `theme` / `summary` 等）MUST 使用**输入文本或被处理节点的原文语言**，MUST NOT 翻译——即使该实体在通用知识里有其他语言（如中文）的名称，也 MUST 保留原文语言表述。此要求覆盖所有产出自然语言文本的 purpose：`extract_concepts` / `extract_work_events` / `judge_relations` / `decide_hub` / `navigate_hub` / `synthesize` / `gen_aliases` / `gen_summary` / `gen_graph_summary` / `generalize` / `adjudicate` / `split` / `merge` / `merge_content`。
+每个 purpose 的默认 prompt（`system` + `template`）MUST 指示 LLM：其生成的自然语言文本（节点 `content` / 概括 / 摘要 / 别名 / 社区 `theme` / `summary` 等）MUST 使用**输入文本或被处理节点的原文语言**，MUST NOT 翻译——即使该实体在通用知识里有其他语言（如中文）的名称，也 MUST 保留原文语言表述。此要求覆盖所有产出自然语言文本的 purpose：`extract_concepts` / `extract_work_events` / `judge_relations` / `decide_hub` / `synthesize` / `gen_aliases` / `gen_summary` / `gen_graph_summary` / `generalize` / `adjudicate` / `split` / `merge` / `merge_content`。
 
 #### Scenario: 知名英文实体不翻译
 

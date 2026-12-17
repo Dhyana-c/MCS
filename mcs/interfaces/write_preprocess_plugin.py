@@ -1,6 +1,6 @@
 """写入管线前置处理插件接口 - 用于写入管线阶段 ① 的文本预处理。
 
-与 QueryPreprocessPluginInterface 分离，提供类型安全的挂载点。
+提供写入管线阶段 ① 文本预处理的类型安全挂载点。
 参见 openspec/specs/plugin-protocol/spec.md。
 """
 

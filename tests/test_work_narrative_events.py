@@ -290,6 +290,40 @@ def test_work_event_draft_distinct_dataclass() -> None:
     assert d.participants == ["曹操"]
 
 
+def test_work_event_draft_reexported_from_entities_package() -> None:
+    """mcs.entities 包 re-export WorkEventDraft（与 ConceptDraft/EventData 同列）。"""
+    import mcs.entities as entities_pkg
+
+    # 1. 包级别可导入且为 dataclass
+    from mcs.entities import WorkEventDraft as PkgWorkEventDraft
+    assert PkgWorkEventDraft is WorkEventDraft
+    assert dataclasses.is_dataclass(PkgWorkEventDraft)
+
+    # 2. 进 __all__
+    assert "WorkEventDraft" in entities_pkg.__all__
+    # 与语义近邻同列（EventDraft 落在 EventData 旁）
+    assert "EventData" in entities_pkg.__all__
+    assert "ConceptDraft" in entities_pkg.__all__
+
+
+def test_work_event_draft_defaults_boundary() -> None:
+    """WorkEventDraft 默认值边界：narr_timestamp=None、participants=[]。"""
+    # 只给必填 name/content，两个可选字段取默认
+    d = WorkEventDraft(name="e", content="c")
+    assert d.narr_timestamp is None  # 无明确纪年 → None（时间线排序垫底）
+    assert d.participants == []  # 默认空列表，且每个实例独立（default_factory）
+    # 同字段顺序与 decisions.py:155-158 一致
+    assert [f.name for f in dataclasses.fields(d)] == [
+        "name", "content", "narr_timestamp", "participants",
+    ]
+
+    # 默认 participants 必须是每实例独立列表（default_factory 防共享可变默认）
+    a = WorkEventDraft(name="a", content="ca")
+    b = WorkEventDraft(name="b", content="cb")
+    a.participants.append("曹操")
+    assert b.participants == []  # 不串
+
+
 # === 4.7 转述时间不盖用户时间轴 ===
 
 

@@ -47,7 +47,7 @@ The system SHALL define `EntryPluginInterface` inheriting `Plugin`, with: `get_t
 
 ### Requirement: 提供 TrimPluginInterface 用于统一裁剪
 
-The system SHALL define `TrimPluginInterface` with abstract method `trim(nodes: List[Node], budget: int, *, query: str = "", ctx = None) -> List[Node]`. TrimPlugin 采用链式语义：可注册多个实现，按优先级排序依次执行。此接口 MUST be reusable at both stage ② (seed trimming) and as the underlying implementation of `PriorityArbitrationPlugin` at stage ④.
+The system SHALL define `TrimPluginInterface` with abstract method `trim(nodes: List[Node], budget: int, *, query: str = "", ctx = None) -> List[Node]`. TrimPlugin 采用链式语义：可注册多个实现，按优先级排序依次执行。此接口 MUST be reusable for seed trimming at stage ②。
 
 #### Scenario: trim 不破坏顺序语义（基本实现）
 
@@ -63,11 +63,6 @@ The system SHALL define `TrimPluginInterface` with abstract method `trim(nodes: 
 
 - **WHEN** 注册了多个 TrimPlugin [T1, T2]（按优先级降序）
 - **THEN** 框架 MUST 依次调用 T1.trim(nodes, budget, query, ctx) → T2.trim(T1输出, budget, query, ctx)
-
-#### Scenario: TrimPlugin 可挂载在多个位置
-
-- **WHEN** 同一个 TrimPlugin 实例同时被读流程 ② 和（通过 PriorityArbitrationPlugin 包装后）④ 引用
-- **THEN** 框架 MUST 允许此种复用，不要求每个挂载点持有独立实例
 
 #### Scenario: 语义 TrimPlugin 使用 query 参数
 
@@ -121,7 +116,7 @@ The system SHALL define `WritePreprocessPluginInterface` inheriting `Plugin`, wi
 
 ### Requirement: 提供 CompactionPluginInterface 用于写流程压缩
 
-The system SHALL define `CompactionPluginInterface` with: `should_run(changed_nodes, graph) -> bool`, `run(changed_nodes, graph, llm_caller) -> None`, and `guard(node, store, llm_caller) -> None`. Only plugins whose `should_run` returns True execute `run()`. The `guard` method performs invariant checking and compaction for a single node that may exceed budget; it has a default no-op implementation so existing plugins are unaffected.
+The system SHALL define `CompactionPluginInterface` with abstract `should_run(changed_nodes, store: StoreInterface) -> bool` and `run(changed_nodes, store, llm_caller) -> None`. Only plugins whose `should_run` returns True execute `run()`. `write_pipeline._run_compaction` iterates all CompactionPlugins, calling `should_run` (with a core budget-pressure bypass) then `run`.
 
 #### Scenario: should_run 短路 run
 
@@ -132,21 +127,6 @@ The system SHALL define `CompactionPluginInterface` with: `should_run(changed_no
 
 - **WHEN** CompactionPlugin.run 被调用
 - **THEN** 框架 MUST 传入 `llm_caller`（统一调用模式的入口）；插件可用它执行 `decide_hub` 等 purpose
-
-#### Scenario: guard 默认为空操作
-
-- **WHEN** CompactionPlugin 未覆写 `guard` 方法
-- **THEN** 默认实现 MUST 为空操作（不执行任何检查或压缩）
-
-#### Scenario: guard 被 _guard_invariant 遍历调用
-
-- **WHEN** `_guard_invariant` 检查超预算节点
-- **THEN** MUST 遍历所有 CompactionPlugin 并调用 `guard(node, store, llm_caller)`；MUST NOT import 具体插件类（如 FanoutReducerPlugin）或调用其私有方法
-
-#### Scenario: FanoutReducerPlugin 覆写 guard
-
-- **WHEN** FanoutReducerPlugin 实现了 `guard`
-- **THEN** 该方法 MUST 内部调用预算检查（原 `_exceeds_budget` 逻辑）和裂变压缩（原 `_compact_node` 逻辑）
 
 ---
 
@@ -194,12 +174,12 @@ The system SHALL extend `NodeExtensionInterface` (kept from original architectur
 
 ### Requirement: 插件优先级排序与短路语义统一
 
-For any plugin chain that supports priority (entry plugins, postprocess plugins), the system SHALL use the same semantics: priority obtained via `get_priority()` (descending order); tie-breaking by registration order; explicit `exclusive=True` on EntryPlugin short-circuits lower priorities; no implicit short-circuiting elsewhere.
+For the entry plugin chain that supports priority, the system SHALL use the following semantics: priority obtained via `get_priority()` (descending order); tie-breaking by registration order; explicit `exclusive=True` on EntryPlugin short-circuits lower priorities; no implicit short-circuiting elsewhere.
 
-#### Scenario: 同种插件链语义一致
+#### Scenario: EntryPlugin 链语义
 
-- **WHEN** 实现 EntryPlugin chain 与 Postprocess chain
-- **THEN** 两者 MUST 使用相同排序规则（`get_priority()` 降序）；MUST 仅 EntryPlugin 支持 `exclusive=True`（Postprocess 是串联管道而非选择器）
+- **WHEN** 实现 EntryPlugin chain
+- **THEN** 排序 MUST 按 `get_priority()` 降序；MUST 仅 EntryPlugin 支持 `exclusive=True`（短路低优先级插件）
 
 #### Scenario: 同 priority 行为稳定
 

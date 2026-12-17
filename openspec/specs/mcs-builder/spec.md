@@ -41,13 +41,13 @@
 
 #### Scenario: Builder 只依赖 core 类型
 
-- **WHEN** 检查 `mcs/core/builder.py` 的非 TYPE_CHECKING 导入
-- **THEN** MUST 只导入 `mcs/core/` 下的模块，MUST NOT 导入 `mcs/plugins/` 或 `mcs/presets/`
+- **WHEN** 检查 `mcs/core/builder.py` 的顶层非 TYPE_CHECKING 导入
+- **THEN** MUST 不依赖 `mcs/plugins/` 或 `mcs/presets/`（`build()` 内的延迟导入可经 `mcs/interfaces/`、`mcs/stores/` 获取核心依赖）
 
 #### Scenario: Builder 构建完成态 MCS 实例
 
 - **WHEN** 调用 `builder.build()` 返回 MCS 实例
-- **THEN** 返回的实例 MUST 已完成全部初始化，可直接调用 `ingest()` 和 `query()`
+- **THEN** 返回的实例 MUST 已完成全部初始化，可直接调用 `ingest()`
 - **AND** MUST NOT 有 `initialize()` 方法可调用
 
 #### Scenario: Builder 从 shared/write/read 收集注册表
@@ -62,24 +62,23 @@
 `MCSBuilder.build()` SHALL 执行以下完整流程并返回即用的 MCS 实例：
 
 1. 实例化 Store（根据 config）
-2. 实例化 TokenBudget
-3. 实例化双 PluginManager（write_manager / read_manager）
-4. 按 shared/write/read 分类实例化并注册插件
-5. 处理 LLM 分离逻辑
-6. 初始化 SQLiteStore（schema_extensions + node_extensions）
-7. 创建 ContextRenderer（传入 read_manager，用于 PluginContext）
-8. 构建 PluginContext 并初始化所有插件
-9. 应用 prompt_overrides 到 LLM
-10. 构建 QueryEngine（read_manager + read_llm）
-11. 构建 WritePipeline（write_manager + write_llm + query_engine）
-12. 构建 MCS（传入已组装好的所有组件）
-13. 执行 load-on-startup（若 Store 为空且 SQLiteStore 可用）
-14. 返回 MCS 实例
+2. 实例化双 PluginManager（write_manager / read_manager）
+3. 按 shared/write/read 分类注册插件（含 LLM 分离逻辑，得到 write_llm / read_llm）
+4. 实例化 TokenBudget（用 write_llm.count_tokens）
+5. 初始化 SQLiteStore（schema_extensions + node_extensions + edge_extensions + priority_scorer）
+6. 创建 ContextRenderer（传入 read_manager，用于 PluginContext）
+7. 构建 PluginContext 并初始化所有插件
+8. 应用 prompt_overrides 到 LLM
+9. 构建 QueryEngine（read_manager + read_llm）
+10. 构建 WritePipeline（write_manager + write_llm + query_engine）
+11. 构建 MCS（传入已组装好的所有组件）
+12. 执行 load-on-startup（若 Store 为空且 SQLiteStore 可用）
+13. 返回 MCS 实例
 
 #### Scenario: build 返回的 MCS 可直接使用
 
 - **WHEN** 调用 `builder.build()` 返回 MCS 实例
-- **THEN** 返回的实例 MUST 可直接调用 `ingest()` 和 `query()`
+- **THEN** 返回的实例 MUST 可直接调用 `ingest()`
 - **AND** MUST NOT 需要额外调用 `initialize()`
 
 #### Scenario: build 中共享插件双注册

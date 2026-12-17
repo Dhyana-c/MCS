@@ -372,3 +372,161 @@ def test_chat_shutdown_multi_tool_call_stops_remaining():
     agent.chat("q")
     assert mem.calls == ["search"]  # recall 未执行（内层 break）
     assert traces[0].termination == "shutting_down"
+
+
+# === locomo v7 收尾轮修复：finalize 不传工具 schema ===
+
+
+def test_finalize_turn_omits_tools():
+    """收尾轮不传工具 schema——强制作答（locomo v7 18+ 题失分根因）。
+
+    context_budget 开启 + max_turns 耗尽 → 触发收尾轮（有界 +1 LLM 调用）。收尾轮
+    ``llm.chat`` 收到的 tools 必须为 ``[]``，而非 ``self.schemas``——传 schemas 时
+    deepseek 仍会调工具、输出 "Let me search..." 前言，被当 finalized 答案返回。
+    """
+    memory = FakeMemory()
+    tools_seen: list[list] = []
+
+    def llm(messages, tools):
+        tools_seen.append(list(tools))
+        if len(tools_seen) <= 2:  # 主循环 2 轮：一直调工具耗尽 max_turns
+            return _assistant(tool_calls=[_tc("1", "search", '{"query": "q"}')])
+        return _assistant(content="最终答案")  # 收尾轮作答
+
+    agent = MemoryAgent(memory, llm, max_turns=2, context_budget=8000)
+    assert agent.chat("q") == "最终答案"
+    assert len(tools_seen) == 3  # 2 主循环 + 1 收尾轮
+    assert tools_seen[0]  # 主循环传 schemas（非空）
+    assert tools_seen[-1] == []  # 收尾轮不传工具——修复核心断言
+
+
+def test_strip_toolcall_xml_removes_simulated_toolcall():
+    """剥离 LLM 无 native tools 时用 XML 文本模拟的 tool_call 段（v9 cat4 根因 A）。
+
+    覆盖多种端点格式：deepseek <Antml:tool_calls>、通用 <tool_call>、<function_call>——
+    不只 hardcoded deepseek 一种（健壮性）。
+    """
+    from mcs_agent.context import strip_toolcall_xml
+
+    # deepseek 格式（Antml 命名空间，invoke 嵌套在 tool_calls 内）
+    deepseek = (
+        "Let me check.\n"
+        "<Antml:tool_calls>\n<Antml:invoke name=\"search\">"
+        "<Antml:parameter name=\"query\">q</Antml:parameter>"
+        "</Antml:invoke>\n</Antml:tool_calls>"
+    )
+    assert strip_toolcall_xml(deepseek) == "Let me check."
+    # 通用 <tool_call> 格式
+    assert strip_toolcall_xml('答前 <tool_call>{"name":"x"}</tool_call> 后') == "答前  后"
+    # <function_call> 格式
+    assert strip_toolcall_xml("a <function_call>...</function_call> b") == "a  b"
+    # 无 tool_call XML 不动（含普通 < > 也不误伤）
+    assert strip_toolcall_xml("普通答案，无 XML") == "普通答案，无 XML"
+
+
+def test_finalize_reply_strips_xml():
+    """收尾轮 XML 模拟剥后剩探索前言 → 重试一次强制作答（v9 前言 + v13 全角竖线统一逻辑）。
+
+    旧逻辑只剥 XML、保留"Let me search"前言当答案返回（judge 判错）；新逻辑剥后无实质
+    答案则重试作答。
+    """
+    memory = FakeMemory()
+    empty_calls = [0]
+
+    def llm(messages, tools):
+        if tools:
+            return _assistant(tool_calls=[_tc("1", "search", '{"query": "q"}')])
+        empty_calls[0] += 1  # 收尾轮（tools 空）
+        if empty_calls[0] == 1:  # 第一次收尾：前言 + XML 模拟
+            return _assistant(content=(
+                "Let me search more.\n"
+                "<Antml:tool_calls><Antml:invoke name=\"search\">"
+                "<Antml:parameter name=\"query\">x</Antml:parameter>"
+                "</Antml:invoke></Antml:tool_calls>"
+            ))
+        return _assistant(content="Sarah lives in New York.")  # 重试作答
+
+    agent = MemoryAgent(memory, llm, max_turns=1, context_budget=8000)
+    reply = agent.chat("q")
+    assert "<Antml:tool_calls>" not in reply  # XML 段已剥离
+    assert reply == "Sarah lives in New York."  # 前言不作数，用重试的实质答案
+
+
+def test_strip_toolcall_xml_removes_fullwidth_pipe():
+    """v4-pro 用全角竖线｜(U+FF5C)作命名空间分隔符：剥 <｜｜DSML｜｜tool_calls>（v13 根因）。
+
+    旧正则字符类 ``[\\w:.-]`` 漏全角字符 → v4-pro 51 题收尾轮污染未剥离、判错。
+    """
+    from mcs_agent.context import strip_toolcall_xml
+
+    v4pro = (
+        "<｜｜DSML｜｜tool_calls>\n"
+        "<｜｜DSML｜｜invoke name=\"read_source\">"
+        "<｜｜DSML｜｜parameter name=\"node_id\" string=\"true\">abc-123"
+        "</｜｜DSML｜｜parameter></｜｜DSML｜｜invoke>"
+        "</｜｜DSML｜｜tool_calls>"
+    )
+    assert strip_toolcall_xml(v4pro) == ""  # 整段模拟 tool_call，剥后空
+    # 混在实质答案前后也要剥净
+    assert strip_toolcall_xml("答案是 X。\n" + v4pro) == "答案是 X。"
+
+
+def test_has_substantive_answer():
+    """strip 后剩余是否构成实质答案（收尾兜底判定）。"""
+    from mcs_agent.context import has_substantive_answer
+
+    assert not has_substantive_answer("")
+    assert not has_substantive_answer("ok")  # 太短
+    assert not has_substantive_answer("Let me search the graph.")  # 纯探索前言且短
+    assert has_substantive_answer("Sarah is a counselor living in New York.")
+    assert has_substantive_answer("Insufficient information.")  # 明确弃答句算实质
+    # 探索前言后接长内容 → 算实质（"Let me check... 结论"）
+    assert has_substantive_answer(
+        "Let me check. Based on the graph, Sarah is a counselor who lives in NYC."
+    )
+
+
+def test_finalize_retry_after_empty_strip():
+    """收尾轮整段模拟 tool_call（剥后空）→ 重试一次给实质答案，用重试答案（v13 根因 B）。"""
+    memory = FakeMemory()
+    empty_calls = [0]
+
+    def llm(messages, tools):
+        if tools:  # 主循环
+            return _assistant(tool_calls=[_tc("1", "search", '{"query": "q"}')])
+        empty_calls[0] += 1  # 收尾轮（tools 空）
+        if empty_calls[0] == 1:  # 第一次收尾：整段 XML 模拟（v4-pro 全角竖线）
+            return _assistant(content=(
+                "<｜｜DSML｜｜tool_calls>"
+                "<｜｜DSML｜｜invoke name=\"read_source\">"
+                "<｜｜DSML｜｜parameter name=\"node_id\">x"
+                "</｜｜DSML｜｜parameter>"
+                "</｜｜DSML｜｜invoke>"
+                "</｜｜DSML｜｜tool_calls>"
+            ))
+        return _assistant(content="Sarah is a counselor.")  # 重试作答
+
+    agent = MemoryAgent(memory, llm, max_turns=1, context_budget=8000)
+    assert agent.chat("q") == "Sarah is a counselor."
+    assert empty_calls[0] == 2  # 收尾 + 重试
+
+
+def test_finalize_retry_still_empty_falls_back():
+    """收尾轮 + 重试都只模拟 tool_call（剥后空）→ 弃答 Insufficient information."""
+    memory = FakeMemory()
+    empty_calls = [0]
+
+    def llm(messages, tools):
+        if tools:
+            return _assistant(tool_calls=[_tc("1", "search", '{"query": "q"}')])
+        empty_calls[0] += 1
+        return _assistant(content=(
+            "<｜｜DSML｜｜tool_calls>"
+            "<｜｜DSML｜｜invoke name=\"search\">"
+            "</｜｜DSML｜｜invoke>"
+            "</｜｜DSML｜｜tool_calls>"
+        ))
+
+    agent = MemoryAgent(memory, llm, max_turns=1, context_budget=8000)
+    assert agent.chat("q") == "Insufficient information."
+    assert empty_calls[0] == 2  # 收尾 + 重试，都失败 → 弃答

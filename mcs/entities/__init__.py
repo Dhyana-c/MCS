@@ -27,6 +27,7 @@ from mcs.entities.decisions import (
     IngestInput,
     MultiHubDecision,
     SourceData,
+    WorkEventDraft,
 )
 from mcs.entities.graph import Edge, Node, Subgraph
 
@@ -43,6 +44,7 @@ __all__ = [
     "MultiHubDecision",
     "ActionType",
     "EventData",
+    "WorkEventDraft",
     "SourceData",
     "IngestInput",
     # config

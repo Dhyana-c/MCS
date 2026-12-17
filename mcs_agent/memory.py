@@ -230,14 +230,15 @@ def _bfs_path(
 
 
 class MemoryStore:
-    """MCS 的单 worker 线程包装，提供 12 个原语供 agent 调用。
+    """MCS 的单 worker 线程包装，提供 13 个原语供 agent 调用。
 
     5 个导航 / 写入原语（learn / search / associate / find_path / recall）+ 1 个
     时间线视图原语（``timeline``，某 universe 事件层按时间升序、只读不落图）+ 2 个
     只读语义判断原语（``generalize`` / ``arbitrate``，调 MCS LLM 插件、不改图）
     + 2 个写图语义重组原语（``split_concept`` / ``merge_concepts``，调 MCS LLM 插件
     产方案 + 执行改图、过守门）+ 2 个跨 universe 原语（``get_cross_universe_edges`` /
-    ``link_cross_universe``）。
+    ``link_cross_universe``）+ 1 个原文回溯原语（``read_source``，节点 → 来源 chunk
+    原文、只读不改图）。
 
     Args:
         build_fn: 在 worker 线程内构建并返回 MCS 实例的 callable（SQLite 连接
@@ -494,6 +495,57 @@ class MemoryStore:
         "建安五年"等混合纪年 Phase 2 归一化前垫底）。
         """
         return self._submit(self._do_timeline, universe, limit)
+
+    # === read_source（原文回溯：节点 → 来源 chunk 原文，绕开 lean 归纳丢精度） ===
+
+    def _do_read_source(self, node_id: str) -> str:
+        """读节点 ``source_tracking.sources`` → 查 ``document_chunks.content`` 返回原文。
+
+        agent-source-recall：归纳事实（lean content）丢 gold 精确措辞，本方法按需回溯
+        来源 chunk 原文。多 source 去重；原文未存则降级告知（旧库 content 列为空）。
+        """
+        store = self._mcs.store
+        node = store.get_node(node_id)
+        if node is None:
+            return f"[error] 节点不存在：{node_id}"
+        slot = (node.extensions or {}).get("source_tracking", {})
+        sources = slot.get("sources", []) if isinstance(slot, dict) else []
+        if not sources:
+            return f"[read_source] 节点 [{node_id}] {node.name or ''} 无来源记录"
+        conn = getattr(store, "conn", None)
+        if conn is None:
+            return "[read_source] 存储层不支持原文查询（非 SQLite）"
+        chunks: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for s in sources:
+            doc_id = s.doc_id if hasattr(s, "doc_id") else (s.get("doc_id") if isinstance(s, dict) else "")
+            chunk_id = s.chunk_id if hasattr(s, "chunk_id") else (s.get("chunk_id") if isinstance(s, dict) else "")
+            if not chunk_id or (doc_id, chunk_id) in seen:
+                continue
+            seen.add((doc_id, chunk_id))
+            row = conn.execute(
+                "SELECT content FROM document_chunks WHERE doc_id=? AND chunk_id=?",
+                (doc_id, chunk_id),
+            ).fetchone()
+            if row and row[0]:
+                # 截断保 agent 上下文有界：T 不变量针对图节点活跃视图（read_source 不动图），
+                # 原文是工具结果进 agent context_budget；单 chunk 长则截断，累积由 budget 折叠管。
+                text = row[0]
+                if len(text) > 1500:
+                    text = text[:1500] + "\n…(原文截断，完整 chunk 在 document_chunks)"
+                chunks.append(f"[来源 {doc_id}/{chunk_id}]\n{text}")
+        if not chunks:
+            return (f"[read_source] 节点 [{node_id}] 来源原文未存"
+                    "（旧库 content 列为空，需重建图）")
+        return "\n---\n".join(chunks)
+
+    def read_source(self, node_id: str) -> str:
+        """从归纳事实/概念节点回溯来源 chunk 原文（按需、只读、不改图）。
+
+        single-hop / 精确措辞题：检索到 lean 归纳事实后，回溯原文核对 gold 措辞（绕开
+        extract_concepts lean 基线丢精度，不冲击核心不变量——原文不入活跃视图常驻）。
+        """
+        return self._submit(self._do_read_source, node_id)
 
     # === generalize / arbitrate（只读语义判断，调 MCS LLM 插件、不改图） ===
 

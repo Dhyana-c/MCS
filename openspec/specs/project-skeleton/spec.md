@@ -57,7 +57,7 @@ The system SHALL provide all interfaces as ABC classes with `@abstractmethod`-de
 #### Scenario: 接口文件覆盖全部 PluginType 与扩展接口
 
 - **WHEN** 检查 `mcs/interfaces/` 目录
-- **THEN** 存在与 13 类 PluginType 对应的接口文件（如 `entry_plugin.py`, `trim_plugin.py`, `arbitration_plugin.py`, `postprocess_plugin.py`, `write_preprocess_plugin.py`, `query_preprocess_plugin.py`, `compaction_plugin.py`, `index.py`, `llm.py`, `maintenance.py`）
+- **THEN** 存在与 10 类 PluginType 对应的接口文件（`entry_plugin.py`, `trim_plugin.py`, `write_preprocess_plugin.py`, `compaction_plugin.py`, `index.py`, `llm.py`, `maintenance.py`, `node_extension.py`, `edge_extension.py`, `storage_schema_ext.py`）
 - **AND** 存在扩展接口 `node_extension.py`, `edge_extension.py`, `storage_schema_ext.py`, `priority_scorer.py`
 - **AND** **不**存在已废弃的 `pipeline_hook.py` 或 `query_hook.py`
 
@@ -78,12 +78,12 @@ The system SHALL provide skeleton implementations of all core engine modules lis
 #### Scenario: Node 和 Edge dataclass 定义
 
 - **WHEN** 加载 `mcs.entities.graph`
-- **THEN** 存在 `Node` dataclass（字段 `id, name, content, node_class, extensions`）和 `Edge` dataclass（字段 `source_id, target_id, id, type, priority, extensions`）
+- **THEN** 存在 `Node` dataclass（字段 `id, name, content, node_class, universe, extensions`，其中 `universe` 默认 `REALITY_UNIVERSE`，为与 `node_class` 并列的结构行为归属轴，由 multi-universe-graph 引入）和 `Edge` dataclass（字段 `source_id, target_id, id, type, priority, extensions`）
 
 #### Scenario: MCS 类为瘦门面（双 Manager）
 
 - **WHEN** 加载 `mcs.core.mcs`
-- **THEN** 存在 `MCS` class，作为瘦门面暴露 `ingest`, `query`, `run_maintenance`, `register_plugin`, `register_shared_plugin`, `unregister_plugin`, `get_plugin`, `show`, `shutdown`
+- **THEN** 存在 `MCS` class，作为瘦门面暴露 `ingest`, `run_compaction`, `run_maintenance`, `register_plugin`, `register_shared_plugin`, `unregister_plugin`, `get_plugin`, `show`, `shutdown`
 - **AND** 存在 `write_manager` 和 `read_manager` 两个 `PluginManager` 实例
 - **AND** **不**存在 `initialize` 或 `persist_full` 方法（初始化由 Builder 完成、持久化由写入管线阶段 ⑦ 完成）
 
@@ -105,7 +105,7 @@ The system SHALL be a valid PEP 517/518 Python package configured via `pyproject
 #### Scenario: pyproject.toml 元数据完整
 
 - **WHEN** 解析 `pyproject.toml`
-- **THEN** `[project]` 表包含 `name = "mcs"`, `version`, `requires-python = ">=3.10"`, `dependencies` 列表, `description`
+- **THEN** `[project]` 表包含 `name = "mcs-core"`（PyPI 发行物名，含 mcs / mcs_agent / mcs_mcp 三包）, `version`, `requires-python = ">=3.10"`, `dependencies` 列表, `description`
 
 #### Scenario: 可被 pip 安装
 
@@ -120,7 +120,7 @@ The system SHALL be a valid PEP 517/518 Python package configured via `pyproject
 #### Scenario: 包发现配置正确
 
 - **WHEN** 解析 `pyproject.toml`
-- **THEN** `[tool.setuptools.packages.find]`（或等价配置）的 `include` 字段限定为 `["mcs*"]`，避免把根目录 markdown 文件误打包
+- **THEN** `[tool.setuptools.packages.find]`（或等价配置）的 `include` 字段限定为 `["mcs*", "mcs_mcp*", "mcs_agent*"]`，并 `exclude = ["tests*", "examples*"]`，避免把根目录 markdown 文件误打包；另有 `[tool.setuptools.package-data]` 为 `mcs_agent` 发 `static/**` 资源
 
 ---
 
@@ -194,7 +194,7 @@ The system SHALL include `.gitignore` and updated `README.md`.
 #### Scenario: README 含项目简介与快速开始
 
 - **WHEN** 打开 `README.md`
-- **THEN** 包含项目简介（一段话）、对 `docs/architecture.md`（及文档索引 `docs/INDEX.md`）的引用、`pip install -e .` 安装步骤、`pytest` 执行命令
+- **THEN** 包含项目简介（一段话）、对 `docs/architecture.md`（及文档索引 `docs/INDEX.md`）的引用、`pip install -e .` 安装步骤；pytest 依赖经 `pip install -e "..[dev]"` 提供、执行命令见 `CONTRIBUTING.md`
 - **AND** **不**引用已删除的 `docs/technical-design.md` 或 `docs/core-flows.md`
 
 ### Requirement: 插件按 PluginType 组织

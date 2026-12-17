@@ -8,7 +8,7 @@
 
 ### Requirement: LLM 适配器对可重试错误自动退避重试
 
-LLM 适配器的 `_raw_call` 方法 SHALL 对 HTTP 429（Rate Limit）和网络连接错误实施指数退避重试。默认重试次数为 3 次，初始延迟 1 秒，退避因子 2（即延迟序列 1s, 2s, 4s）。
+LLM 适配器的 `_raw_call` 方法 SHALL 对可重试错误（HTTP 429 Rate Limit、5xx 服务器错误、网络连接错误）实施指数退避重试。默认重试次数为 3 次（即首次 + 3 次重试，共 4 次尝试），初始延迟 1 秒，退避因子 2（基础序列 1s, 2s, 4s，每次叠加 [0, base_delay) 的随机 jitter 以避免惊群）。
 
 #### Scenario: 429 触发重试
 
@@ -27,13 +27,14 @@ LLM 适配器的 `_raw_call` 方法 SHALL 对 HTTP 429（Rate Limit）和网络�
 
 #### Scenario: 重试次数耗尽
 
-- **WHEN** 连续 3 次均返回 429 或网络错误
+- **WHEN** 连续 4 次（初始 1 次 + 3 次重试）均返回可重试错误
 - **THEN** MUST 抛出 `LLMCallError`，包含最后一次的错误信息
 
 #### Scenario: 非可重试错误直接抛出
 
-- **WHEN** `_raw_call` 收到非 429/网络错误（如 400、401、500）
+- **WHEN** `_raw_call` 收到非可重试错误（如 400 客户端请求错误、401 鉴权失败、404 not found）
 - **THEN** MUST 直接抛出 `LLMCallError`，MUST NOT 重试
+- **AND** 服务器 5xx 错误（500 InternalServerError / 503 / 529 overload）MUST 视为可重试（见上一 Scenario），MUST NOT 直接抛出
 
 #### Scenario: 重试参数可配置
 

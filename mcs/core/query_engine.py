@@ -330,7 +330,14 @@ class QueryEngine:
               节点对象，遍历结束经 ``_persist_read_repairs`` 标脏落盘（内存与 DB 一致；
               被并方节点不删除，仅目标节点内容变更）
             - 合并后用 estimate_node 重算 token 差值（铁律一：口径 == 渲染）
-            - 超 T 则挂起（不合并，保留两个节点）
+            - **两层守门**（spec unified-graph-schema「合并产物 MUST 过守门」）：
+              ① **答案窗口守门**（``used_tokens + delta > budget``、budget=T）：超则
+                 MUST 回滚 content（不能破坏当前查询的答案窗口 T）——保留两个节点。
+              ② **层级视图守门**（target 合并后 content + 下钻成员 > T）：合并后层级超 T
+                 则**不回滚 content**（保留合并、content 已并），把 target_id 记入
+                 ``store.pending_compaction_nodes`` deferred 队列，交下次 ingest /
+                 maintenance 异步 fanout 收敛（MUST NOT 读路径同步跑 decide_hub）。
+                 read-repair 只改 content+别名、下钻成员不变，故层级变化主要来自 content 增长。
             - 同名≠同义需消歧：Phase 1 不做 LLM 判定，仅字面同名合并
 
             返回合并后的有效节点（可能是已有的那个，也可能是原节点）。
@@ -386,16 +393,31 @@ class QueryEngine:
             )
             delta = new_target_token - old_target_token
 
-            # 守门：合并后是否超 T
+            # 守门 ①：答案窗口守门（合并后查询答案窗口是否超 T）
             if used_tokens + delta > budget:
-                # 超 T → 挂起（恢复 content，不合并）
+                # 超 T → 挂起（恢复 content，不合并；保留两个节点）
                 target_node.content = saved_content
                 estimate_cache.pop(target_id, None)
                 # 恢复缓存为旧值
                 estimate_cache[target_id] = old_target_token
                 return node
 
-            # 合并确认：used_tokens 增量
+            # 守门 ②：层级视图守门（合并后 target 层级视图是否超 T）
+            # 口径 = estimate_node(target 新 content) + sum(estimate_node(下钻成员))，
+            # 与 write_pipeline._hierarchy_over_budget / fanout_reducer fanout 守门同口径
+            # （decide_hub 只看节点、不含关系边 token）。read-repair 只改 content+别名、
+            # 下钻成员不变，故层级变化主要来自 content 增长。
+            hierarchy_total = new_target_token
+            for child in (
+                self.store.get_out_hierarchy(target_id, universe=target_node.universe)
+                or []
+            ):
+                hierarchy_total += self.token_budget.estimate_node(child, estimate_cache)
+                if hierarchy_total > budget:
+                    break
+            hierarchy_over = hierarchy_total > budget
+
+            # 合并确认：used_tokens 增量（答案窗口未超）
             used_tokens += delta
 
             # 别名追加（用 setdefault 模式，与 write_pipeline 一致）
@@ -404,6 +426,33 @@ class QueryEngine:
             ).setdefault("aliases", [])
             if node.name and node.name not in aliases and node.name != target_node.name:
                 aliases.append(node.name)
+
+            # 层级超 T：MUST NOT 回滚 content（保留合并）；记 deferred 交异步 fanout
+            # （spec：MUST NOT 读路径同步 decide_hub）。query_engine 与 write_pipeline
+            # 经同一 MCS 共享 store，故 store.pending_compaction_nodes 天然互通、下次
+            # ingest _run_compaction 消费（惰性创建兼容 duck-typed store）。
+            if hierarchy_over:
+                pending = getattr(self.store, "pending_compaction_nodes", None)
+                if pending is None:
+                    pending = set()
+                    try:
+                        setattr(self.store, "pending_compaction_nodes", pending)
+                    except AttributeError:
+                        # 不可变 store（如某些代理）→ 降级：仅 warning，靠现有
+                        # maintenance 周期兜底（方案 B）。content 合并仍保留。
+                        logger.warning(
+                            "read-repair 合并后层级超 T 但 store 不可挂 deferred "
+                            "（%s target=%s），靠 maintenance 周期兜底",
+                            type(self.store).__name__, target_id,
+                        )
+                        pending = None
+                if pending is not None:
+                    pending.add(target_id)
+                    logger.warning(
+                        "read-repair 合并后层级视图超 T，target=%s 记 deferred "
+                        "交下次 ingest 异步 fanout（content 已合并、未回滚）",
+                        target_id,
+                    )
 
             # 标记此节点已被合并；target 内容已改写，记入待落盘集
             merged_into[node.id] = target_id
@@ -577,17 +626,54 @@ class QueryEngine:
             if active_budget <= 0:
                 break
 
-            # 贪心按层打包：合计 ≤ active_budget 合并为一批；单节点超限自成一批
+            # 贪心按层打包：合计 ≤ active_budget 合并为一批；单节点超限自成一批。
+            # **跨 center 共享邻居 token 仅计一次**（spec token-budget-traverse
+            # 「批量打包 token 估算去重」+ §2「Shared neighbors ... counted only once」）：
+            # 实际 LLM 调用阶段（下方 merged_seen / merged_fact_ids 去重）合并视图后
+            # 共享邻居只渲染一次，故打包估算 MUST 与之同口径（铁律一：估算 == 渲染）。
+            # 对每个候选 center 只累加其相对本批已见集合的「新增」token（新增节点条目
+            # estimate_node + 新增关系边 estimate_relation_edge；type 不计、无 label）；
+            # 加入 batch 时把 id 并入 batch_seen_*；切批时清空。
+            batch_seen_nodes: set[str] = set()
+            batch_seen_edges: set[str] = set()
             batches: list[list] = []
             cur: list = []
             cur_tok = 0
+            def _inc_tok(view_nodes, facts, node_map, seen_n, seen_e) -> int:
+                """相对 seen_n / seen_e 的新增 token（节点条目 + 关系边 主—宾，去重）。"""
+                tok = 0
+                for n in view_nodes:
+                    if n.id not in seen_n:
+                        tok += self.token_budget.estimate_node(n, estimate_cache)
+                for e in facts:
+                    if e.id not in seen_e:
+                        tok += self.token_budget.estimate_relation_edge(e, node_map)
+                return tok
+
             for item in prepared:
-                if cur and cur_tok + item[3] > active_budget:
+                _center, view_nodes, facts, _full_est = item
+                # node_map 用本 center view_nodes 构建（与 estimate_relation_edge 取 name 口径一致）
+                node_map = {n.id: n for n in view_nodes}
+                inc_tok = _inc_tok(
+                    view_nodes, facts, node_map, batch_seen_nodes, batch_seen_edges
+                )
+                if cur and cur_tok + inc_tok > active_budget:
                     batches.append(cur)
                     cur = []
                     cur_tok = 0
+                    batch_seen_nodes = set()
+                    batch_seen_edges = set()
+                    # 切批后本 center 进新批、已见集合为空 → 增量重算为全量
+                    inc_tok = _inc_tok(
+                        view_nodes, facts, node_map, batch_seen_nodes, batch_seen_edges
+                    )
                 cur.append(item)
-                cur_tok += item[3]
+                cur_tok += inc_tok
+                # 累积去重簿记（item 内 id 全部并入，后续 center 共享时只计增量）
+                for n in view_nodes:
+                    batch_seen_nodes.add(n.id)
+                for e in facts:
+                    batch_seen_edges.add(e.id)
             if cur:
                 batches.append(cur)
 

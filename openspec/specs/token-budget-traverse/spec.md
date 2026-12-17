@@ -7,7 +7,7 @@
 ## Requirements
 ### Requirement: _traverse 删除 max_picked 参数，改用 token 预算控制
 
-The system SHALL modify `QueryEngine._traverse` to remove `max_picked` parameter and use `token_budget.T` as the termination condition. In batch expansion mode, the packing threshold SHALL be `token_budget.T * 0.8` to reserve margin for estimation errors. The `used_tokens` variable SHALL be maintained incrementally — incremented when nodes are added to `accumulated` — rather than recomputed from scratch each iteration.
+The system SHALL modify `QueryEngine._traverse` to remove `max_picked` parameter and use `token_budget.T` as the termination condition. In batch expansion mode, the packing budget SHALL be `token_budget.T - used_tokens` (the active region budget, shrinking as accumulated grows). The `used_tokens` variable SHALL be maintained incrementally — incremented when nodes are added to `accumulated` — rather than recomputed from scratch each iteration.
 
 #### Scenario: 不再依赖节点计数
 
@@ -19,10 +19,10 @@ The system SHALL modify `QueryEngine._traverse` to remove `max_picked` parameter
 - **WHEN** `used_tokens` (incrementally maintained) > `token_budget.T`
 - **THEN** 遍历 MUST 立即终止
 
-#### Scenario: 批量打包使用 80% 预算阈值
+#### Scenario: 批量打包使用活跃区预算阈值
 
 - **WHEN** packing multiple centers into a batch
-- **THEN** the framework MUST stop packing when `batch_tokens >= token_budget.T * 0.8`
+- **THEN** the framework MUST stop packing when `batch_tokens > token_budget.T - used_tokens`（活跃区余量）
 
 #### Scenario: used_tokens 增量累加
 
@@ -48,7 +48,7 @@ The system SHALL modify `_traverse` to initialize `accumulated` as empty list. S
 #### Scenario: LLM 筛选种子
 
 - **WHEN** 新一轮 BFS 开始
-- **THEN** 框架 MUST 调用 LLM（purpose="select_nodes"）筛选当前 frontier 中的相关节点
+- **THEN** 框架 MUST 调用 LLM（purpose="select_facts_write"，双角色输出 result+frontier）筛选当前 frontier 中的相关节点
 
 #### Scenario: 选中节点加入 accumulated
 
@@ -85,12 +85,12 @@ The system SHALL modify `_traverse` so that only LLM-selected nodes are added to
 
 ### Requirement: 遍历流程实现用户定义的语义
 
-The system SHALL implement `_traverse` with batch expansion. Selected items carry a **dual role** (`结果` / `探索` / both) from the `select_facts` call; routing is by role. The flow is:
+The system SHALL implement `_traverse` with batch expansion. Selected items carry a **dual role** (`结果` / `探索` / both) from the `select_facts_write` call; routing is by role. The flow is:
 
 1. Initialize: `accumulated = []`, `visited = set()`, `frontier = [...seeds]`, `used_tokens = 0`, `estimate_cache = {}`
-2. Pack batch: greedily take nodes from `frontier` until `batch_tokens >= T * 0.8`. Shared neighbors across centers MUST be counted only once in batch_tokens estimation.
+2. Pack batch: greedily take nodes from `frontier` until `batch_tokens > token_budget.T - used_tokens`（活跃区余量）. Shared neighbors across centers MUST be counted only once in batch_tokens estimation.
 3. Load neighbors for each center in the batch. Use `{id: node}` dict for O(1) lookup.
-4. LLM filter: `result_idx, frontier_idx = select_facts(nodes_in=[*centers, *all_neighbors], query, accumulated)` — output carries dual role
+4. LLM filter: `result_idx, frontier_idx = select_facts_write(nodes_in=[*centers, *all_neighbors], query, accumulated)` — output carries dual role
 5. Route by role:
    - For each `结果` item (incl. both): if not visited, add to `accumulated` and `visited`, increment `used_tokens += estimate_node(node, estimate_cache)`. Selected fact-edge endpoints inherit the edge role.
    - For each `探索` item (incl. both): if not visited, add to next `frontier` and `visited`. MUST NOT add to `accumulated`. MUST NOT increment `used_tokens`.

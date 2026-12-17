@@ -813,6 +813,18 @@ class SQLiteStore(StoreInterface):
                 f"TEXT NOT NULL DEFAULT '{REALITY_UNIVERSE}'"
             )
         cursor.execute(idx_nodes_universe_sql)
+        # 旧库迁移：nodes 表若无 extensions_json 列则补列（旧行 NULL=无扩展，
+        # load 时反序列化为空扩展槽）。新库 base_columns 已含 extensions_json，
+        # 此处幂等跳过。与 edges.extensions_json 对称（node/edge 扩展槽同源）。
+        if "extensions_json" not in existing_cols:
+            cursor.execute("ALTER TABLE nodes ADD COLUMN extensions_json TEXT")
+
+        # 旧库迁移：edges 表若无 extensions_json 列则补列（旧行 NULL=无扩展，
+        # load 时反序列化为空扩展槽）。新库 edges_sql 已含 extensions_json，
+        # 此处幂等跳过。
+        edge_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(edges)")}
+        if "extensions_json" not in edge_cols:
+            cursor.execute("ALTER TABLE edges ADD COLUMN extensions_json TEXT")
 
         self.conn.commit()
 

@@ -21,9 +21,12 @@ def get_phase1_plugin_registry() -> dict[str, type[Plugin]]:
 
     包含：
       - `source_tracking`, `summary`（shared）
-      - `idempotency_check`, `fanout_reducer`, `summary_regen`, `graph_summary`（write）
+      - `idempotency_check`, `fanout_reducer`, `graph_summary`（write，与
+        `PHASE1_WRITE_PLUGINS` 一致）
       - `alias_index`, `alias_entry`, `hub_fallback`, `priority_trim`（read）
       - `deepseek_llm`, `claude_llm`, `ollama_llm`（LLM）
+      - `summary_regen`（opt-in：仍登记在注册表供手动注册，但**不在**默认 write 链
+        ——`PHASE1_WRITE_PLUGINS` 不含它）
 
     注意：`sqlite_storage` 不是插件，是 Store 配置项，不在此注册表中。
 

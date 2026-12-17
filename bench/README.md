@@ -45,7 +45,7 @@ bench/
 - **数据三源合成**（V2 base 主体 + caption 变体按 dia_id 移植 + V1 evidence 按换名映射移植）
 - **双轨评测**：QA 轨 LLM-judge 主指标（口径对齐 Mem0/Zep）+ 检索轨 session 级 Recall@k（诊断副指标）
 - **口径分离**：F1 / 时间容忍 / 检索 Recall 单列副表，不混入主 judge 对比表
-- 每对话独立 db；先 conv-26 试点（~5M token）再放量（全量 ~51M）
+- 每对话独立 db；先 conv-26 试点（~5M token）再放量（全量 ~49M；检索轨复用 QA 轨触达节点、零额外 LLM）
 
 ## 输出管理
 

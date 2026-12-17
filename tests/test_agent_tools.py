@@ -12,20 +12,21 @@ from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolSpec, ToolsetConfig
 # === ToolSpec / BUILTIN_TOOLS / MEMORY_TOOLS 别名 ===
 
 
-def test_builtin_tools_has_12():
+def test_builtin_tools_has_13():
     assert set(BUILTIN_TOOLS) == {
         "learn", "search", "associate", "reason", "recall", "timeline",
         "generalize", "arbitrate", "split", "merge",
         "get_cross_universe_edges", "link_cross_universe",
+        "read_source",
     }
     for spec in BUILTIN_TOOLS.values():
         assert isinstance(spec, ToolSpec)
         assert spec.schema["type"] == "function"
 
 
-def test_memory_tools_alias_is_12_schemas():
-    """MEMORY_TOOLS 废弃别名 = 全 12 内置 schemas（保 import 不断裂）。"""
-    assert len(MEMORY_TOOLS) == 12
+def test_memory_tools_alias_is_13_schemas():
+    """MEMORY_TOOLS 废弃别名 = 全 13 内置 schemas（保 import 不断裂）。"""
+    assert len(MEMORY_TOOLS) == 13
     assert [s["function"]["name"] for s in MEMORY_TOOLS] == [
         "learn",
         "search",
@@ -39,23 +40,79 @@ def test_memory_tools_alias_is_12_schemas():
         "merge",
         "get_cross_universe_edges",
         "link_cross_universe",
+        "read_source",
     ]
+
+
+def test_docstring_tool_count_matches_reality():
+    """C4 回归守卫：tools/loop/memory 三个模块 docstring/注释里的工具数 ==
+    len(BUILTIN_TOOLS)，且 read_source 被提及——防 docstring 与实际再次漂移。"""
+    import re as _re
+
+    from mcs_agent import loop as _loop
+    from mcs_agent import memory as _memory
+    from mcs_agent import tools as _tools
+
+    expected = len(BUILTIN_TOOLS)  # 当前 13
+
+    # tools.py 顶部模块 docstring：含「N 个内置工具」、且明细列了 read_source
+    tools_doc = _tools.__doc__ or ""
+    m = _re.search(r"(\d+) 个内置工具", tools_doc)
+    assert m is not None, "tools.py 模块 docstring 缺「N 个内置工具」计数"
+    assert int(m.group(1)) == expected, f"tools.py docstring 计数 {m.group(1)} != 实际 {expected}"
+    assert "read_source" in tools_doc, "tools.py docstring 明细漏 read_source"
+
+    # MemoryStore 类 docstring：含「N 个原语」、且明细列了 read_source
+    store_doc = _memory.MemoryStore.__doc__ or ""
+    m2 = _re.search(r"(\d+) 个原语", store_doc)
+    assert m2 is not None, "MemoryStore docstring 缺「N 个原语」计数"
+    assert int(m2.group(1)) == expected, f"memory.py docstring 计数 {m2.group(1)} != 实际 {expected}"
+    assert "read_source" in store_doc, "MemoryStore docstring 明细漏 read_source"
+
+    # MemoryAgent / loop.py：tools=None 注释与 enabled docstring 应含正确计数
+    # （DEFAULT_SYSTEM_PROMPT 已含 read_source，这里只校计数不再写「12」）
+    loop_blob = _loop.__doc__ or ""
+    agent_doc = _loop.MemoryAgent.__doc__ or ""
+    for label, text in (("loop 模块", loop_blob), ("MemoryAgent", agent_doc)):
+        for stale in ("12 个工具", "12 个内置", "全 12 内置", "全部 12"):
+            assert stale not in text, f"{label} docstring 仍含过期「{stale}」"
+
 
 
 # === build_toolset ===
 
 
-def test_build_toolset_default_all_12():
+def test_build_toolset_default_all_13():
     schemas, dispatch = build_toolset(BUILTIN_TOOLS, None)
     names = {s["function"]["name"] for s in schemas}
     assert names == {
         "learn", "search", "associate", "reason", "recall", "timeline",
         "generalize", "arbitrate", "split", "merge",
         "get_cross_universe_edges", "link_cross_universe",
+        "read_source",
     }
     assert set(dispatch) == names
     for _, params in dispatch.values():
         assert params == {}  # 默认无 params
+
+
+def test_read_source_handler_forwards_node_id():
+    """read_source handler 把 node_id 转发给 memory.read_source（agent-source-recall）。"""
+
+    class _M:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def read_source(self, node_id: str) -> str:
+            self.calls.append(node_id)
+            return f"原文[{node_id}]"
+
+    m = _M()
+    out = BUILTIN_TOOLS["read_source"].handler(m, {"node_id": "abc"})
+    assert out == "原文[abc]" and m.calls == ["abc"]
+    assert BUILTIN_TOOLS["read_source"].readonly is True  # 只读，不改图
+    BUILTIN_TOOLS["read_source"].handler(m, {})  # 空 node_id 兜底
+    assert m.calls[-1] == ""
 
 
 def test_build_toolset_enabled_subset():

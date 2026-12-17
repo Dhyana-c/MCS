@@ -16,7 +16,7 @@ TBD - created by archiving change conversational-memory-bench. Update Purpose af
 #### Scenario: evidence 移植命中率校验
 
 - **WHEN** 全量 10 对话合成完成
-- **THEN** V2 1922 题中移植到 `evidence` 的题数 MUST ≥ 95%（实测 1881/1922 = 98%）
+- **THEN** V2 1922 题中移植到 `evidence` 的题数 MUST ≥ 95%（实测 1881/1922 ≈ 97.9%，代码注释记 ~97%）
 - **AND** 未命中的题 `evidence` 为空、仅参与 QA 轨，MUST NOT 参与检索轨
 
 #### Scenario: 类别映射钉死
@@ -26,12 +26,12 @@ TBD - created by archiving change conversational-memory-bench. Update Purpose af
 
 ### Requirement: 对话式 ingest 产生双轨事件
 
-builder SHALL 对每个会话执行一次 `mcs.ingest(IngestInput(content=拼接文本, timestamp=会话时间ISO, work_id=sample_id, metadata={"doc_id": sample_id, "chunk_id": "session_N"}))`，会话按时间升序依次 ingest。拼接格式为逐行 `[会话时间] 说话者: 文本`，带 caption 轮次追加 ` [shared image: {caption}]`。
+builder SHALL 对每个会话执行一次 `mcs.ingest(IngestInput(content=拼接文本, timestamp=会话时间ISO, work_id=sample_id), doc_id=sample_id, chunk_id="session_N")`，会话按时间升序依次 ingest。拼接格式为逐行 `[会话时间] 说话者: 文本`，带 caption 轮次追加 ` [shared image: {caption}]`。
 
 #### Scenario: 当下事件落 __reality__ 时间轴
 
 - **WHEN** ingest 某会话（会话时间 `"1:56 pm on 8 May, 2023"`）
-- **THEN** 本次摄入行为事件节点 MUST `universe="__reality__"` 且 `event_meta.timestamp == "2023-05-08T13:56:00"`（解析格式 `"%I:%M %p on %d %B, %Y"` → `.isoformat()`）
+- **THEN** 本次摄入行为事件节点 MUST `universe="__reality__"` 且 `event_meta.timestamp == "2023-05-08T13:56:00"`（由 `parse_timestamp` 手动解析 `"1:56 pm on 8 May, 2023"` 得到，locale 无关；`TIMESTAMP_FORMAT = "%I:%M %p on %d %B, %Y"` 仅作文档参考、实际不用 strptime）
 
 #### Scenario: 谈话中的事件落对话 universe 叙事时间轴
 
@@ -50,11 +50,16 @@ builder SHALL 对每个会话执行一次 `mcs.ingest(IngestInput(content=拼接
 
 ### Requirement: 检索轨 session 级 Recall@k
 
-检索轨 SHALL 仅对移植到 `evidence` 的题运行：**记忆 agent 触达节点**（`CapturingMemory.touched_nodes()`，含 search 种子 + associate 邻居）经 `bench.plugins.doc_rerank` 离线重排后，按 `source_tracking.sources` 的 `chunk_id`（`"session_N"`）映射为召回 session 序列（去重保序）；gold = evidence `dia_id` 的 `D{N}` 前缀集合。主指标为 any-evidence hit（gold 与 top-k 交非空），副指标 all-evidence hit；k = 5, 10, 20。
+检索轨（session 级 Recall@k）SHALL 随 QA 轨**同一次 `agent.chat`** 采集：`agent_eval.LoCoMoCapturingMemory` 捕获本题探索**实际触达的节点**，经 `metrics.retrieved_sessions` 按 `source_tracking.sources` 的 `chunk_id`（`"session_N"`）映射为召回 session 序列（**按触达序去重保序**）；gold = evidence `dia_id` 的 `D{N}` 前缀集合。主指标为 any-evidence hit（gold 与 top-k 交非空），副指标 all-evidence hit；k = 5, 10, 20（纯函数 `bench/locomo/metrics.py`：`aggregate_retrieval` / `retrieved_sessions` / `session_recall_at_k`）。逐题落 `retrieval_results_{sample_id}.jsonl`，`analyze.write_report` 聚合为**诊断性副表**（MUST NOT 与外部系统对比——Multi-Mention Flaw 致系统偏低）。触达节点只存在于探索过程中、事后无法从 `qa_results_*.jsonl` 回算，故 MUST NOT 做成开关，恒采（零额外 LLM）。
 
-> 框架 `mcs.query(question)` 检索轨已随 retire-framework-query-pipeline 退役删除；检索 Recall@k 改由 agent
-> 触达节点 + `doc_rerank` 离线映射计算。`run_eval` 签名已无 `track` 形参（`bench/locomo/__main__.py`
-> MUST NOT 传 `track=`）。
+- **AND** 捕获 MUST 覆盖全部取节点工具：`search` / `associate`（继承 `bench.golden_cage.runner.CapturingMemory`）+ `timeline` / `read_source`（LoCoMo 工具集特有），漏捕即系统性低估 recall
+- **AND** `timeline` 捕获 MUST 取**已渲染文本**中的 `[id:...]`，MUST NOT 复算 `narrative_timeline`——被 T 截断的事件没进 agent 视野，计入即虚高
+- **AND** 检索轨记录 MUST 按 `qid` 去重（qa 文件被删重跑时不重复追加）
+
+> 检索轨 MUST NOT 经 `bench.plugins.doc_rerank`：它按 `doc_id` 聚合并返回 doc_id 列表，而 LoCoMo 每对话
+> `doc_id` 恒为 `sample_id`、session 靠 `chunk_id` 区分——过它会把整个对话塌成一个 doc、chunk 信息全丢。
+> 框架 `mcs.query(question)` 检索轨已随 retire-framework-query-pipeline 退役删除；`run_eval` 签名已无
+> `track` 形参（`bench/locomo/__main__.py` MUST NOT 传 `track=`）。
 
 #### Scenario: dia_id 映射 session
 
@@ -65,6 +70,11 @@ builder SHALL 对每个会话执行一次 `mcs.ingest(IngestInput(content=拼接
 
 - **WHEN** k=5 且召回 session 序列前 5 为 `[3, 1, 7, 4, 9]`，gold 为 `{1, 2}`
 - **THEN** any-evidence hit MUST 为真，all-evidence hit MUST 为假
+
+#### Scenario: 无 evidence 的题不进检索轨
+
+- **WHEN** 某题 evidence 移植未命中（`evidence == []`）
+- **THEN** 该题 MUST 只写 `qa_results_*.jsonl`，MUST NOT 在 `retrieval_results_*.jsonl` 产生行（gold 为空的题进轨会污染 Recall 分母）
 
 #### Scenario: 入口不传已退役的 track 形参
 

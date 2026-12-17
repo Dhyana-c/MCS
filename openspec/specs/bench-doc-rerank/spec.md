@@ -5,11 +5,11 @@
 
 ### Requirement: 文档级重排候选文档
 
-The bench layer SHALL provide a document-level reranker that, given the `query()` result `List[Node]` and the query text, maps nodes to their source documents, scores each candidate document by query relevance over document-level text, and returns the documents reranked and truncated by score.
+The bench layer SHALL provide a document-level reranker that, given a recalled `List[Node]` (agent-retrieved in the current agent track; historically `query()`-returned) and the query text, maps nodes to their source documents, scores each candidate document by query relevance over document-level text, and returns the documents reranked and truncated by score.
 
 #### Scenario: 按文档级相关性重排
 
-- **WHEN** 评测启用文档级重排，且 `query()` 召回一组 `List[Node]`
+- **WHEN** 评测取得一组召回/触达 `List[Node]`
 - **THEN** 框架 MUST 把节点按 `source_tracking` 的 `doc_id` 反向聚合成候选文档集，对每篇文档用查询文本打相关性分，并 MUST 按分降序返回重排后的文档 id 列表（替代原 `retrieved_docs` 的节点-rank 顺序）
 
 #### Scenario: 文档级文本由标题与召回节点聚合
@@ -36,19 +36,19 @@ The bench layer SHALL provide a document-level reranker that, given the `query()
 
 ### Requirement: 多跳评测集成文档级重排开关
 
-The MultiHop-RAG bench SHALL expose an opt-in switch that routes `retrieved_docs` through the document-level reranker, orthogonal to the node-level `--rerank`.
+The MultiHop-RAG agent bench SHALL apply the document-level reranker (`bench.plugins.doc_rerank.doc_rerank`) to the touched-node set of every query, producing the ranked doc-id list used for Hit@k/MAP/MRR. （节点级 reranker 与 `--doc-rerank`/`--rerank` CLI 开关随 retire-framework-query-pipeline 退役。）
 
-#### Scenario: 启用文档级重排
+#### Scenario: 文档级重排作用于 agent 触达节点
 
-- **WHEN** 评测以 `--doc-rerank` 运行
-- **THEN** 框架 MUST 对每个 query 用文档级重排产出 `retrieved_docs`，再按现有口径计算 Hit@k/MAP/MRR
+- **WHEN** 评测以 `scripts/agent_full_run.py` 运行
+- **THEN** 框架 MUST 对每个 query 取 agent 触达节点（search/associate，按出现序去重），调用 `doc_rerank(nodes, query)` 产出 ranked 文档列表，再按现有口径计算 Hit@k/MAP/MRR
 
-#### Scenario: 默认 opt-in 不改基线
+#### Scenario: 基线对照口径保留于 metrics
 
-- **WHEN** 未传 `--doc-rerank`
-- **THEN** `retrieved_docs` MUST 与现状一致（按节点 rank 映射、去重），评测基线不变
+- **WHEN** 计算 reached/used_docs 诊断字段
+- **THEN** 基线对照（agent 触达节点按首次出现序的 `retrieved_docs`）作为对照口径保留于 `metrics.retrieved_docs`，供 reached/used_docs 诊断；`ranked` 字段恒为 `doc_rerank` 重排序
 
-#### Scenario: 与节点级重排正交
+#### Scenario: 与（已退役的）节点级重排历史对照
 
-- **WHEN** 分别或同时启用 `--rerank`（节点级）与 `--doc-rerank`（文档级）
-- **THEN** 两者 MUST 可独立组合；文档级重排 MUST 作用于 `query()` 召回节点映射出的候选文档（不依赖节点级开关），使三方（baseline / 节点级 / 文档级）可对比
+- **WHEN** 对照文档级与节点级重排
+- **THEN** 文档级重排与（已退役的）框架节点级重排历史对照见 `reports/doc_rerank_experiment.md`；当前 agent 轨仅产文档级 `ranked`

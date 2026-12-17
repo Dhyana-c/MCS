@@ -52,6 +52,7 @@ def merge_content(
     target: str,
     incoming: str,
     merge_llm: Optional[Callable[[str, str], str]] = None,
+    max_len: int = 120,
 ) -> str:
     """合并两段 content 成一个稳定定义（不机械换行追加）。
 
@@ -59,6 +60,9 @@ def merge_content(
       target ⊆ incoming → incoming；含一方空）。
     - 非子串 + merge_llm：LLM 语义合并；异常 / 空返回 → 降级保留 target + warning。
     - 非子串 + merge_llm=None：返回 target（不碰）。
+    - LLM 合并结果超 ``max_len`` → 硬截断兜底（lean 不变量优先）：merge_content 是
+      "产出 lean content 的唯一出口"，已无单独的 gen_summary 二次压缩兜底，故 LLM 若
+      未遵守 prompt 的 ~24 token 上限，由本处硬截断保证 content 有界。
     """
     rel = substring_relation(target, incoming)
     if rel == "target":
@@ -78,4 +82,8 @@ def merge_content(
     if not merged or not merged.strip():
         logger.warning("merge_content: LLM 返回空，保留 target content")
         return target
-    return merged.strip()
+    merged = merged.strip()
+    if max_len and len(merged) > max_len:
+        # LLM 未遵守 prompt 的 ~24 token 上限 → 硬截断兜底（替代旧的 gen_summary 二次压缩）
+        merged = merged[:max_len]
+    return merged

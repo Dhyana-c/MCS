@@ -70,3 +70,56 @@ def test_run_maintenance_isolates_plugin_failure_and_continues(caplog):
         and "维护插件" in r.message
         for r in caplog.records
     )
+
+
+class _StubPipeline:
+    """记录 run_compaction 调用的桩写入管线（用于 deferred 消费测试）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[list] = []
+
+    def run_compaction(self, changed_nodes: list) -> None:
+        self.calls.append(list(changed_nodes))
+
+
+def test_run_maintenance_consumes_read_repair_deferred():
+    """concern 3：run_maintenance 先消费 read-repair deferred（pending_compaction_nodes）。
+
+    纯查询不 ingest 场景下 read-repair 合并产物层级超 T 时挂入 pending；维护入口
+    先调 write_pipeline.run_compaction([]) 走 fanout 收敛（与 ingest 阶段⑥同路径）。
+    """
+    store = InMemoryStore()
+    store.pending_compaction_nodes = {"T"}  # 模拟 read-repair 挂起的待收敛节点
+    stub = _StubPipeline()
+    mcs = MCS(
+        write_pipeline=stub,  # type: ignore[arg-type]
+        query_engine=None,  # type: ignore[arg-type]
+        store=store,
+        write_manager=PluginManager(),
+        read_manager=PluginManager(),
+    )
+
+    ran = mcs.run_maintenance(force=True)
+
+    # pending 非空 → 调 run_compaction([]) 消费 deferred
+    assert stub.calls == [[]]
+    assert "read_repair_deferred" in ran
+    # 实际清空由真实 _run_compaction 完成（test_traverse_primitives 端到端覆盖）
+
+
+def test_run_maintenance_skips_compaction_when_no_deferred():
+    """pending 为空（或无该属性）→ 不调 run_compaction（省 should_run 扫描）。"""
+    store = InMemoryStore()  # 无 pending_compaction_nodes 属性
+    stub = _StubPipeline()
+    mcs = MCS(
+        write_pipeline=stub,  # type: ignore[arg-type]
+        query_engine=None,  # type: ignore[arg-type]
+        store=store,
+        write_manager=PluginManager(),
+        read_manager=PluginManager(),
+    )
+
+    ran = mcs.run_maintenance(force=True)
+
+    assert stub.calls == []  # 未调 run_compaction
+    assert "read_repair_deferred" not in ran

@@ -3,11 +3,11 @@
 ## Purpose
 TBD - created by archiving change test-and-script-cleanup. Update Purpose after archive.
 ## Requirements
-### Requirement: MockLLMBuilder 继承 MCSBuilder
+### Requirement: MockLLMBuilder 经内部匿名子类组装
 
-测试代码 SHALL 提供 `MockLLMBuilder` 类，继承 `MCSBuilder` 并覆写 `get_plugin_class()` 和 `_instantiate_plugin()`，使 `build()` 走父类完整流程。
+测试代码 SHALL 提供 `MockLLMBuilder` 类，内部在 `build()` 中创建 MCSBuilder 的匿名子类（覆写 `get_plugin_class()`、`_instantiate_plugin()`、`_init_store()`），使 `build()` 走父类完整流程（组合而非继承）。
 
-#### Scenario: MockLLMBuilder 正确继承 MCSBuilder
+#### Scenario: MockLLMBuilder 正确组装 MCS
 
 - **WHEN** 创建 `MockLLMBuilder(config, mock_llm)` 并调用 `build()`
 - **THEN** 返回的 MCS 实例 MUST 与 `MCSBuilder.build()` 流程一致
@@ -20,7 +20,7 @@ TBD - created by archiving change test-and-script-cleanup. Update Purpose after 
 
 #### Scenario: mock_llm 实例注入
 
-- **WHEN** `MockLLMBuilder._instantiate_plugin("mock_llm")` 被调用
+- **WHEN** `build()` 过程中覆写的 `_instantiate_plugin("mock_llm")` 被调用
 - **THEN** MUST 返回构造时注入的 `mock_llm` 实例（而非新建实例）
 - **AND** `write_manager.get_by_name("mock_llm") is read_manager.get_by_name("mock_llm")` MUST 为 True
 
@@ -79,7 +79,7 @@ TBD - created by archiving change test-and-script-cleanup. Update Purpose after 
 
 ### Requirement: QueryEngine 构建 helper
 
-`tests/conftest.py` SHALL 提供 `make_query_engine()` 函数，封装 PluginManager + PluginContext 初始化 + QueryEngine 构建模式（用于 `test_pipeline_query` / `test_dual_edge` 的 `_build_engine` 去重）。
+`tests/conftest.py` SHALL 提供 `make_query_engine()` 函数，封装 PluginManager + PluginContext 初始化 + QueryEngine 构建模式（用于 `test_rw_select_prompt_split` / `test_traverse_primitives` 的去重）。
 
 #### Scenario: 返回已初始化的 QueryEngine
 
@@ -129,8 +129,6 @@ TBD - created by archiving change test-and-script-cleanup. Update Purpose after 
 以下测试文件 SHALL 删除手动组装 MCS/QueryEngine/WritePipeline 的函数，改用 conftest 提供的构建工厂和 helper：
 
 - `test_pipeline_write.py`：删除 `_build_mcs_with_store`
-- `test_pipeline_query.py`：删除 `_build_engine`
-- `test_dual_edge.py`：删除 `_build_engine`
 - `test_hub_fallback.py`：删除 `_init`
 - `test_directed_navigation.py`：删除 `_init_plugin`
 - `test_directed_hierarchy.py`：删除 `_fanout_with_root`
@@ -151,7 +149,7 @@ TBD - created by archiving change test-and-script-cleanup. Update Purpose after 
 
 #### Scenario: 测试使用 QueryEngine 构建 helper
 
-- **WHEN** 测试需要构建 QueryEngine（如 `test_pipeline_query` / `test_dual_edge`）
+- **WHEN** 测试需要构建 QueryEngine（如 `test_rw_select_prompt_split` / `test_traverse_primitives`）
 - **THEN** MUST 使用 `make_query_engine()` helper
 - **AND** MUST NOT 包含手动创建 PluginManager + PluginContext + QueryEngine 的代码
 

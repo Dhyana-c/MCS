@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 
 import pytest
 
@@ -474,3 +475,163 @@ def test_estimate_relation_edge_mutex_equals_render():
     exts = [ActivityEdgeExt()]
     rendered = ContextRenderer.render_relation_edge(edge, _nm(), exts, "select_facts")
     assert tb.estimate_relation_edge(edge, _nm(), exts, "select_facts") == tb.estimate(rendered)
+
+
+# ─── 旧库 edges.extensions_json 补列（B1 修复）──────────────────────────────
+
+
+def _make_legacy_db_without_edges_ext_column(db_path: str) -> None:
+    """手造早于 edge-extension-model 的旧库：edges 表无 extensions_json 列。"""
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE nodes ("
+        "id TEXT PRIMARY KEY, name TEXT NOT NULL, content TEXT, "
+        "node_class TEXT DEFAULT '概念', universe TEXT NOT NULL DEFAULT '__reality__', "
+        "extensions_json TEXT"
+        ")"
+    )
+    conn.execute(
+        "CREATE TABLE edges ("
+        "id TEXT PRIMARY KEY, source_id TEXT NOT NULL, target_id TEXT NOT NULL, "
+        "type TEXT NOT NULL DEFAULT '关联', priority REAL NOT NULL DEFAULT 0.0"
+        ")"
+    )
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    # 插一条旧边（无 extensions_json 列时只能写五列）
+    conn.execute("INSERT INTO nodes (id, name, content) VALUES ('a', 'A', '')")
+    conn.execute("INSERT INTO nodes (id, name, content) VALUES ('b', 'B', '')")
+    conn.execute(
+        "INSERT INTO edges (id, source_id, target_id, type, priority) "
+        "VALUES ('e1', 'a', 'b', '关联', 0.0)"
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_legacy_db_edges_backfills_extensions_json_column(tmp_path):
+    """旧库 edges 缺 extensions_json 列 → initialize 后补列、可写含扩展的边。"""
+    db = str(tmp_path / "legacy_edges.db")
+    _make_legacy_db_without_edges_ext_column(db)
+
+    store = SQLiteStore({"path": db})
+    store.initialize(edge_extensions={"activity": ActivityEdgeExt()})
+    cols = {r[1] for r in store.conn.execute("PRAGMA table_info(edges)")}
+    assert "extensions_json" in cols  # 补列生效
+
+    # 补列后能 INSERT 含 extensions_json 的边（不抛 OperationalError）
+    store.add_edge(
+        "a", "b", type=EDGE_ASSOC, extensions={"activity": {"count": 5}},
+    )
+    store.save_full()
+    store.shutdown()
+
+
+def test_legacy_db_edges_backfill_idempotent_on_new_db(tmp_path):
+    """新库已有 extensions_json 列 → 再开不重复 ALTER、不报错（幂等）。"""
+    db = str(tmp_path / "idem_edges.db")
+    s1 = SQLiteStore({"path": db})
+    s1.initialize()
+    s1.shutdown()
+
+    s2 = SQLiteStore({"path": db})
+    s2.initialize()  # 不抛 duplicate column / 不报错
+    cols = [r[1] for r in s2.conn.execute("PRAGMA table_info(edges)")]
+    # 列仅一份（ALTER 未重复执行——表结构未变）
+    assert cols.count("extensions_json") == 1
+    s2.shutdown()
+
+
+def test_legacy_db_existing_edge_extensions_deserialize_to_empty(tmp_path):
+    """旧 edges 行补列后 extensions_json=NULL → load 反序列化为空扩展槽、不报错。"""
+    db = str(tmp_path / "legacy_edge_null.db")
+    _make_legacy_db_without_edges_ext_column(db)
+
+    store = SQLiteStore({"path": db})
+    store.initialize(edge_extensions={"activity": ActivityEdgeExt()})
+    store.load()
+    # 旧边 'e1' 补列后 extensions_json NULL → 空扩展槽
+    edge = store._edges["e1"]
+    assert edge.extensions == {} or edge.extensions.get("activity", {}).get("count", 0) == 0
+    # get_relations 反查不报错
+    rels = store.get_relations("a")
+    assert len(rels) == 1
+    assert rels[0].extensions.get("activity", {}).get("count", 0) == 0
+    store.shutdown()
+
+
+def _make_legacy_db_without_nodes_ext_column(db: str) -> None:
+    """造一个 nodes 表无 extensions_json 列的旧库（edges 含，隔离 nodes 补列）。
+
+    nodes 含 universe（universe 补列跳过、精确隔离 extensions_json 补列）。
+    """
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE nodes ("
+        "id TEXT PRIMARY KEY, name TEXT NOT NULL, content TEXT, "
+        "node_class TEXT DEFAULT '概念', universe TEXT NOT NULL DEFAULT '__reality__'"
+        ")"  # 无 extensions_json
+    )
+    conn.execute(
+        "CREATE TABLE edges ("
+        "id TEXT PRIMARY KEY, source_id TEXT NOT NULL, target_id TEXT NOT NULL, "
+        "type TEXT NOT NULL DEFAULT '关联', priority REAL NOT NULL DEFAULT 0.0, "
+        "extensions_json TEXT"
+        ")"
+    )
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO nodes (id, name, content) VALUES ('a', 'A', 'x')")
+    conn.commit()
+    conn.close()
+
+
+def test_legacy_db_nodes_backfills_extensions_json_column(tmp_path):
+    """旧库 nodes 缺 extensions_json 列 → initialize 后补列、可写含扩展的节点 + load 不报错。"""
+    db = str(tmp_path / "legacy_nodes.db")
+    _make_legacy_db_without_nodes_ext_column(db)
+
+    store = SQLiteStore({"path": db})
+    store.initialize()  # 补 nodes.extensions_json
+    cols = {r[1] for r in store.conn.execute("PRAGMA table_info(nodes)")}
+    assert "extensions_json" in cols  # 补列生效
+
+    # 补列后 load 不抛 OperationalError、能写含扩展的节点
+    store.load()
+    store.add_node(Node(id="c", name="C", content="", extensions={"hub": True}))
+    store.save_full()
+    store.shutdown()
+
+
+def test_legacy_db_nodes_backfill_idempotent(tmp_path):
+    """新库 nodes 已有 extensions_json → 再开不重复 ALTER、不报错（幂等）。"""
+    db = str(tmp_path / "idem_nodes.db")
+    s1 = SQLiteStore({"path": db})
+    s1.initialize()
+    s1.shutdown()
+
+    s2 = SQLiteStore({"path": db})
+    s2.initialize()  # 不抛 duplicate column
+    cols = [r[1] for r in s2.conn.execute("PRAGMA table_info(nodes)")]
+    assert cols.count("extensions_json") == 1  # 列仅一份
+    s2.shutdown()
+
+
+def test_legacy_db_existing_node_extensions_deserialize_to_empty(tmp_path):
+    """旧 nodes 行补列后 extensions_json=NULL → load 反序列化为空扩展槽、不报错。"""
+    db = str(tmp_path / "legacy_node_null.db")
+    _make_legacy_db_without_nodes_ext_column(db)
+
+    store = SQLiteStore({"path": db})
+    store.initialize()  # 补列
+    store.load()  # 旧行 'a' extensions_json NULL → 空扩展槽
+    node = store._nodes["a"]
+    assert node.extensions == {} or "hub" not in node.extensions
+    store.shutdown()
+
+
+def test_inmemory_store_unaffected_by_edge_backfill():
+    """InMemoryStore 路径不受 SQLite 补列影响（回归）。"""
+    store = InMemoryStore()
+    store.add_node(Node(id="a", name="A", content=""))
+    store.add_node(Node(id="b", name="B", content=""))
+    store.add_edge("a", "b", type=EDGE_ASSOC, extensions={"activity": {"count": 3}})
+    assert store.get_relations("a")[0].extensions.get("activity", {}).get("count") == 3

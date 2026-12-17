@@ -22,7 +22,12 @@ import logging
 import time
 from typing import Any, Callable
 
-from mcs_agent.context import CONTEXT_MANAGEMENT_PROMPT, SessionContext
+from mcs_agent.context import (
+    CONTEXT_MANAGEMENT_PROMPT,
+    SessionContext,
+    has_substantive_answer,
+    strip_toolcall_xml,
+)
 from mcs_agent.llms import AgentLLMInterface, CallableAgentLLM
 from mcs_agent.memory import MemoryShuttingDown
 from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, build_toolset
@@ -62,6 +67,8 @@ DEFAULT_SYSTEM_PROMPT = (
     "mode=keyword 按用户输入字面匹配（主力，已实现）；"
     "mode=direct 返回顶层 hub（无明确关键词时用，已实现）；mode=vector 未实现。\n"
     "- associate：从种子联想扩展——一跳邻居（关联/互斥端点，含 id），零成本、即时；多跳靠对邻居 id 继续 associate。\n"
+    "- read_source：回溯某节点的来源 chunk 原文（只读）。归纳事实 content 精简、可能丢原文措辞；\n"
+    "  核对精确细节（原话/数字/确切措辞）时取回原文 chunk。仅归纳 content 不够精确时调，普通作答不必。\n"
     "- reason：在两个已知节点间找连通路径（允许失败）。\n"
     "- recall：回忆最近发生的事件（按时间倒排），回答「最近记了什么/最近有什么」。\n"
     "- timeline：组装某世界的叙事时间线（该世界事件层按时间**升序**，只读），回答"
@@ -100,7 +107,7 @@ class MemoryAgent:
     Args:
         memory: 暴露 learn/search/associate/find_path/recall/generalize/arbitrate 的对象（通常是 ``MemoryStore``）。
         llm: ``(messages, tools) -> dict`` 裸 callable（自动包 ``CallableAgentLLM``）或 ``AgentLLMInterface`` 后端。
-        tools: 工具集配置（启用子集 / 覆盖参数）；None = 全部 12 个内置工具。
+        tools: 工具集配置（启用子集 / 覆盖参数）；None = 全部 13 个内置工具。
         system_prompt: 系统提示词。
         max_turns: 单次 chat 的最大 LLM 轮次（防失控循环）。
         summary_budget: 注入 system prompt 的图摘要字符预算（第二道闸，防归纳超标进入上下文）。
@@ -134,7 +141,7 @@ class MemoryAgent:
         self.llm: AgentLLMInterface = (
             llm if isinstance(llm, AgentLLMInterface) else CallableAgentLLM(llm)
         )
-        # 工具集：build_toolset 产 (schemas_for_llm, dispatch)；tools=None → 全 12 内置
+        # 工具集：build_toolset 产 (schemas_for_llm, dispatch)；tools=None → 全 13 内置
         self.schemas, self.dispatch = build_toolset(BUILTIN_TOOLS, tools)
         self.system_prompt = system_prompt
         self.max_turns = max_turns
@@ -243,12 +250,25 @@ class MemoryAgent:
                 # 降级为「降级交付」（termination=finalized）；仍无内容则保持 forced 兜底。
                 try:
                     send = ctx.assemble(messages, self.max_turns, self.max_turns, finalize=True)
-                    assistant = self.llm.chat(send, self.schemas)
+                    # 收尾轮不传工具 schema——强制作答。传 schemas 时 deepseek 仍可调工具、
+                    # 输出 "Let me search..." 前言，被当 finalized 答案返回（locomo v7 18+ 题失分根因）。
+                    # openai.py 对空 tools 省略不传（deepseek 空 tools 报 400 已规避）。
+                    assistant = self.llm.chat(send, [])
                     if isinstance(assistant.trace, LLMCallTrace):
                         llm_traces.append(assistant.trace)
                     if assistant.content:
                         reply, _, used_refs = ctx.parse_finish(assistant.content)
+                        stripped = strip_toolcall_xml(reply)  # 收尾轮兜底：剥离 LLM 文本模拟的 tool_call（deepseek/v4-pro 等，仅此场景）
+                        xml_removed = stripped != reply
+                        reply = stripped
                         termination = "finalized"
+                        # 仅当剥离了 XML 模拟 tool_call、且剩空/探索前言时才重试——说明
+                        # LLM 收尾轮在模拟工具调用而非作答（v4-pro 全角竖线 <｜DSML｜tool_calls>
+                        # 等）；无 XML 的正常短答案（"Yes."/"最终答案"）不触发重试。仍空 →
+                        # 弃答（cat5 adv 弃答判对；singlehop 等本就未作答，不比 XML 污染差）。
+                        if xml_removed and not has_substantive_answer(reply):
+                            reply, used_refs = self._finalize_retry(
+                                send, assistant, ctx, llm_traces)
                 except Exception as exc:
                     logger.warning("收尾轮 LLM 调用失败: %s", exc)
 
@@ -272,6 +292,34 @@ class MemoryAgent:
                 logger.warning("on_trace callback failed", exc_info=True)
 
         return reply
+
+    def _finalize_retry(self, send, first_assistant, ctx, llm_traces) -> tuple[str, Any]:
+        """收尾轮 strip 后无实质答案：重试一次（强指令纯文字作答）；仍空 → 弃答。
+
+        返回 ``(reply, used_refs)``。重试失败或仍无实质答案 → 返回弃答句 +
+        ``None``（used_refs 不再可用）。cat5 adv 弃答判对、singlehop 等本就未作答，
+        不比收尾轮 XML 污染（整段模拟 tool_call）差。
+        """
+        retry_send = list(send) + [
+            {"role": "assistant", "content": first_assistant.content or ""},
+            {"role": "user", "content": (
+                "你上一轮输出了工具调用格式（<tool_calls> 等），但这是收尾轮，工具已不可用。"
+                "请直接用纯文字给出最终答案（先给结论，再附依据），禁止任何 XML 或工具调用标记。"
+                "若确实未检索到相关信息，回答：Insufficient information."
+            )},
+        ]
+        try:
+            retry = self.llm.chat(retry_send, [])
+            if isinstance(retry.trace, LLMCallTrace):
+                llm_traces.append(retry.trace)
+            if retry.content:
+                r2, _, used = ctx.parse_finish(retry.content)
+                r2 = strip_toolcall_xml(r2)
+                if has_substantive_answer(r2):
+                    return r2, used
+        except Exception as exc:
+            logger.warning("收尾轮重试失败: %s", exc)
+        return "Insufficient information.", None
 
     def _fetch_summary(self) -> str:
         """取图级摘要；memory 无 ``graph_summary`` 或调用异常时返回空串（不阻塞 chat）。"""

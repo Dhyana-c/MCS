@@ -27,30 +27,30 @@ The system SHALL maintain a bench directory structure with `bench/README.md` ser
 
 ---
 
-### Requirement: 启动脚本无命令行参数
+### Requirement: 启动脚本提供默认参数
 
-每个启动脚本 SHALL 硬编码所有配置参数，不依赖命令行参数。不同实验配置 SHALL 使用不同的脚本文件。
+每个启动脚本 SHALL 为所有配置参数提供默认值（argparse default），保证零参数即可跑通；亦支持 `--limit` / `--output` 等覆盖默认值。不同实验配置 SHALL 使用不同的脚本文件或不同的 `--output` 目录区分。
 
 #### Scenario: 脚本直接运行
 
-- **WHEN** 运行 `python bench/multihop_rag/scripts/run_baseline.py`
-- **THEN** 脚本 SHALL 无需任何命令行参数即可完成评测
+- **WHEN** 运行 `python bench/multihop_rag/scripts/build.py`
+- **THEN** 脚本 SHALL 提供默认参数，可不传任何命令行参数完成评测，亦支持 `--docs` / `--token-budget` / `--output` 等覆盖默认值
 
 #### Scenario: 不同配置使用不同脚本
 
 - **WHEN** 需要运行文档级重排评测
-- **THEN** SHALL 使用 `run_doc_rerank.py` 而非在基线脚本上传递参数
+- **THEN** SHALL 使用 `bench/multihop_rag/scripts/exp_llm_rerank_offline.py`（离线 LLM 重排实验）或经 `doc_rerank` 插件（`bench/plugins/doc_rerank.py`）启用重排，而非在基线脚本上传递参数
 
 ---
 
 ### Requirement: 启动脚本命名规范
 
-脚本文件名 SHALL 使用 `run_<实验配置>.py` 格式，名称清晰表达评测类型和配置差异。
+脚本文件名 SHALL 使用 snake_case，名称清晰表达用途（建图用 `build.py` / `agent_build.py`，实验用 `exp_<描述>.py` / `cf_<描述>.py`，分析用 `analyze_<对象>.py` / `case_study_<对象>.py`）。
 
 #### Scenario: 命名格式
 
 - **WHEN** 创建新的启动脚本
-- **THEN** 文件名 SHALL 匹配 `run_<kebab-case-描述>.py` 格式
+- **THEN** 文件名 SHALL 使用 snake_case、名称清晰表达用途（建图 / 实验 / 分析），MUST NOT 使用 `run_` 前缀或 kebab-case
 
 ---
 

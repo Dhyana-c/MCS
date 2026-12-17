@@ -266,20 +266,19 @@ def test_default_phase1_config_plugins() -> None:
 
     # 健全性检查：默认插件数（移除了 sqlite_storage，它不是插件）
     # shared: source_tracking, summary (2)
-    # write: idempotency_check, fanout_reducer, summary_regen, graph_summary (4)
+    # write: idempotency_check, fanout_reducer, graph_summary (3) — summary_regen 已移除
     # read: alias_index, alias_entry, hub_fallback, priority_trim (4)
-    # total: 2 + 4 + 4 = 10 个插件
+    # total: 2 + 3 + 4 = 9 个插件
     assert len(PHASE1_SHARED_PLUGINS) == 2
-    assert len(PHASE1_WRITE_PLUGINS) == 4
+    assert len(PHASE1_WRITE_PLUGINS) == 3
     assert len(PHASE1_READ_PLUGINS) == 4
-    assert len(PHASE1_DEFAULT_PLUGINS) == 10
+    assert len(PHASE1_DEFAULT_PLUGINS) == 9
 
     assert "alias_entry" in PHASE1_READ_PLUGINS
     assert "hub_fallback" in PHASE1_READ_PLUGINS
     assert "priority_trim" in PHASE1_READ_PLUGINS
     assert "idempotency_check" in PHASE1_WRITE_PLUGINS
     assert "fanout_reducer" in PHASE1_WRITE_PLUGINS
-    assert "summary_regen" in PHASE1_WRITE_PLUGINS
     assert "graph_summary" in PHASE1_WRITE_PLUGINS
     assert "source_tracking" in PHASE1_SHARED_PLUGINS
     assert "summary" in PHASE1_SHARED_PLUGINS

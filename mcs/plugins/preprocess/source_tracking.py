@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import logging
 import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
+
+logger = logging.getLogger(__name__)
 
 from mcs.core.plugin import PluginType
 from mcs.interfaces.node_extension import NodeExtensionInterface
@@ -118,8 +121,26 @@ class SourceTrackingPlugin(
         # 获取 SQLiteStore 的 conn 用于 idempotency 检查
         if isinstance(self.store, SQLiteStore):
             self.storage = self.store
+            self._migrate_content_column()
         else:
             self.storage = None
+
+    def _migrate_content_column(self) -> None:
+        """旧库 ``document_chunks`` 无 ``content`` 列 → ``ALTER TABLE`` 补上。
+
+        新建库由 ``auxiliary_tables`` 的 CREATE 已含 content；旧库 ``IF NOT EXISTS`` 不会
+        加列，故在此检测 + ALTER（agent-source-recall）。失败仅告警——回溯降级「原文未存」。
+        """
+        conn = getattr(self.storage, "conn", None)
+        if conn is None:
+            return
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(document_chunks)")}
+        if "content" not in cols:
+            try:
+                conn.execute("ALTER TABLE document_chunks ADD COLUMN content TEXT")
+                conn.commit()
+            except Exception:
+                logger.warning("document_chunks 加 content 列失败", exc_info=True)
 
     def shutdown(self) -> None:
         self.storage = None
@@ -180,6 +201,7 @@ class SourceTrackingPlugin(
                     doc_id TEXT NOT NULL,
                     chunk_id TEXT NOT NULL,
                     content_hash TEXT NOT NULL,
+                    content TEXT,
                     ingested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (doc_id, chunk_id)
                 )
@@ -323,6 +345,8 @@ class IdempotencyCheckPlugin(WritePreprocessPluginInterface):
             content_hash=content_hash,
             section_title=section_title,
         )
+        # 暂存原文（agent-source-recall）：record_ingested 写入 document_chunks.content
+        metadata["_pending_source_text"] = text
         return text
 
     # === 公共 API：幂等检查 ===
@@ -347,20 +371,21 @@ class IdempotencyCheckPlugin(WritePreprocessPluginInterface):
     # === 公共：成功落盘后标记（mark-on-success）===
 
     def record_ingested(
-        self, doc_id: str, chunk_id: str, content_hash: str
+        self, doc_id: str, chunk_id: str, content_hash: str, text: str = ""
     ) -> None:
-        """把 ``(doc_id, chunk_id, content_hash)`` 记入 ``document_chunks`` 并提交。
+        """把 ``(doc_id, chunk_id, content_hash, text)`` 记入 ``document_chunks`` 并提交。
 
-        仅应在该块的节点成功持久化之后调用（见 ``WritePipeline``），从而出错/中断
-        未落盘的块不会被标记完成、续跑会重试。
+        ``text``（原文 chunk）写入 ``content`` 列，供 agent ``read_source`` 回溯
+        （agent-source-recall）。仅应在该块的节点成功持久化之后调用（见 ``WritePipeline``），
+        从而出错/中断未落盘的块不会被标记完成、续跑会重试。
         """
         conn = getattr(self.storage, "conn", None)
         if conn is None:
             return
         conn.execute(
             "INSERT OR REPLACE INTO document_chunks "
-            "(doc_id, chunk_id, content_hash) VALUES (?, ?, ?)",
-            (doc_id, chunk_id, content_hash),
+            "(doc_id, chunk_id, content_hash, content) VALUES (?, ?, ?, ?)",
+            (doc_id, chunk_id, content_hash, text),
         )
         conn.commit()
 

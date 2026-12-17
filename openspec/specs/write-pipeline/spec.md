@@ -104,18 +104,18 @@ Stages ③ and ④ SHALL be implemented as TWO separate LLM calls, not merged in
 
 ### Requirement: DecisionList 为纯数据，与图更新严格分离
 
-阶段 ④ 输出 MUST 为可序列化的 `DecisionList`；阶段 ⑤ SHALL 原子应用、**无 LLM 调用**。关系 MUST 具体化为**命题（事实）节点**（`node_class=事实`，谓词落其 `content`）+ `关联` 边连其端点；MUST NOT 建带 `label` 的事实边、MUST NOT 按 `relation_model` 分模式。互斥 MUST 表示为两个事实节点间的 `互斥` 边。
+阶段 ④ 输出 MUST 为可序列化的 `DecisionList`；阶段 ⑤ SHALL 原子应用，除 `_dispatch_merge` 的 content 语义合并（非子串时单次 LLM 调用 `merge_content`）外，MUST NOT 发起其他 LLM 调用（如 `gen_summary` 二次压缩）。关系语义由 ③ `extract_concepts` 抽出的事实节点承载（谓词落其 `content`）；⑤ 对 ④ 产出的 `edges_to` / `edges_to_names` 建 `关联` 直连边（概念↔事实、概念↔概念），不新建独立中间命题节点。MUST NOT 建带 `label` 的事实边、MUST NOT 按 `relation_model` 分模式。互斥 MUST 表示为两个事实节点间的 `互斥` 边。
 
-#### Scenario: ⑤ 关系建命题节点 + 关联边
+#### Scenario: ⑤ 关系建关联边、谓词由事实节点承载
 
-- **WHEN** 应用一条关系决策（X 与 Y 有关系"喜欢"）
-- **THEN** ⑤ MUST 建 / 复用命题节点（content 含"喜欢"），并连 `X —关联— 命题`、`命题 —关联— Y`
-- **AND** MUST NOT 调用 `add_edge(kind="fact")`、MUST NOT 产生带 label 的边
+- **WHEN** ④ 判定 X 与某事实节点 F 有关系（F 的 content 含"喜欢"，由 ③ 抽出）
+- **THEN** ⑤ MUST 建 `X —关联— F` 的关联边（有向存储、双向可达、无 label）
+- **AND** MUST NOT 新建独立的中间命题节点、MUST NOT 产生带 label 的边、MUST NOT 调用 `add_edge(kind="fact")`
 
-#### Scenario: 图更新阶段无 LLM 调用
+#### Scenario: 图更新阶段除 merge content 外无 LLM 调用
 
 - **WHEN** 执行 ⑤
-- **THEN** 框架 MUST NOT 在 ⑤ 发起任何 LLM 调用
+- **THEN** 框架 MUST NOT 在 ⑤ 发起除 `_dispatch_merge` 的 content 语义合并（`merge_content`）外的任何 LLM 调用（如 `gen_summary` 二次压缩）
 
 ---
 
@@ -137,7 +137,7 @@ Stages ③ and ④ SHALL be implemented as TWO separate LLM calls, not merged in
 
 ### Requirement: merge 时 concept content 语义合并到目标节点
 
-`_dispatch_merge` 在合并概念时，MUST 将 `decision.concept.content` 与目标节点 `content` **语义合并**为一个稳定定义（LLM 合并：去重、择优、守时间归属），MUST NOT 机械追加（换行拼接）。合并 MUST 按目标节点类型分流时间归属（合并 purpose 携带 `node_class`）：概念 content 零时间；事实 content 禁相对/单次时间、MUST 保留固定历史时间（命题固有属性不得丢弃）。合并后 content 仍 MUST 守时间归属不变量。语义合并结果若超 `merge_content_threshold`，MUST 触发 `merge-content-compaction` 的压缩段（见该 capability —— 前提已从「追加后」协调为「合并后」）。
+`_dispatch_merge` 在合并概念时，MUST 将 `decision.concept.content` 与目标节点 `content` **语义合并**为一个稳定定义（LLM 合并：去重、择优、守时间归属），MUST NOT 机械追加（换行拼接）。合并 MUST 按目标节点类型分流时间归属（合并 purpose 携带 `node_class`）：概念 content 零时间；事实 content 禁相对/单次时间、MUST 保留固定历史时间（命题固有属性不得丢弃）。合并后 content 仍 MUST 守时间归属不变量。合并由 `merge_content` helper 完成；LLM 合并结果超 ~24 token 由 helper 内 `max_len` 硬截断兜底（lean 不变量），不再有独立的二次压缩段 / 阈值触发（曾导致 `summary_regen` / 读修复互相触发无收敛循环，已退役，见 `merge-content-compaction`）。
 
 #### Scenario: merge 语义合并 content
 
@@ -307,7 +307,7 @@ The write pipeline SHALL NOT have a stage analogous to query stage ④ arbitrati
 
 ### Requirement: ingest 输入为结构体，事件 / source 字段不经 LLM
 
-The system SHALL accept ingest input as an `IngestInput` data class with fields `content`、`timestamp`（可选，ISO 8601）、`source`（可选，`SourceData`）、`event_name`（可选）、`metadata`。`content` SHALL 是唯一进入 LLM 概念 / 事实抽取的字段；`timestamp` / `source` / `event_name` MUST 仅由规则消费、MUST NOT 经 LLM。
+The system SHALL accept ingest input as an `IngestInput` data class with fields `content`、`timestamp`（可选，ISO 8601）、`source`（可选，`SourceData`）、`event_name`（可选）、`work_id`（可选，作品 universe 归属判定，非空 → 概念 / 事实 / source 归该作品 universe，不经 LLM）、`metadata`。`content` SHALL 是唯一进入 LLM 概念 / 事实抽取的字段；`timestamp` / `source` / `event_name` / `work_id` MUST 仅由规则消费、MUST NOT 经 LLM。
 
 #### Scenario: 结构体字段分工
 

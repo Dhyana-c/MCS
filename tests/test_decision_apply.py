@@ -233,16 +233,18 @@ def test_merge_passes_node_class_to_llm(empty_graph, mock_llm):
     assert merge_calls[1]["free_args"]["node_class"] == CLASS_FACT
 
 
-def test_merge_over_threshold_triggers_compaction(empty_graph, mock_llm):
-    """merge 语义合并后 content 超 merge_content_threshold → 触发 gen_summary 压缩
-    （merge-content-compaction：前提「合并后超阈值」）。"""
+def test_merge_long_content_truncated(empty_graph, mock_llm):
+    """merge_content LLM 输出超 max_len → 硬截断兜底（lean 不变量）。
+
+    content 长度由 merge_content 的 prompt(~24 token) + 硬截断保证，不再单独调
+    gen_summary 二次压缩（避免与 summary_regen/读修复互相触发 content 改写不收敛）。
+    """
     target = Node(id="t1", name="目标", content="已有内容")
     empty_graph.add_node(target)
 
-    mock_llm.set_response("merge_content", "合并后的长定义" * 20)  # 超阈值
-    mock_llm.set_response("gen_summary", "压缩后的稳定定义")
+    long_merged = "合并后的长定义" * 20  # 远超 merge_content 默认 max_len=120
+    mock_llm.set_response("merge_content", long_merged)
     wp = _make_pipeline(empty_graph, mock_llm)
-    wp.merge_content_threshold = 50
     wp._apply_decisions(
         [
             Decision(
@@ -252,34 +254,9 @@ def test_merge_over_threshold_triggers_compaction(empty_graph, mock_llm):
             )
         ]
     )
-    assert empty_graph.get_node("t1").content == "压缩后的稳定定义"
-    assert any(c["purpose"] == "gen_summary" for c in mock_llm.call_log)
-
-
-def test_merge_compaction_failure_keeps_merged_content(empty_graph, mock_llm):
-    """压缩 LLM 失败 → 保留语义合并后的 content，merge 不抛异常（降级）。"""
-    target = Node(id="t1", name="目标", content="已有内容")
-    empty_graph.add_node(target)
-
-    merged_long = "合并后的长定义" * 20
-    mock_llm.set_response("merge_content", merged_long)
-
-    def _boom(nodes_in, free_args):
-        raise RuntimeError("gen_summary down")
-
-    mock_llm.set_response("gen_summary", _boom)
-    wp = _make_pipeline(empty_graph, mock_llm)
-    wp.merge_content_threshold = 50
-    wp._apply_decisions(
-        [
-            Decision(
-                action="merge",
-                concept=ConceptDraft(name="x", content="新增事实"),
-                target_id="t1",
-            )
-        ]
-    )
-    assert empty_graph.get_node("t1").content == merged_long
+    content = empty_graph.get_node("t1").content
+    assert content == long_merged[:120]  # 硬截断到 max_len
+    assert not any(c["purpose"] == "gen_summary" for c in mock_llm.call_log)  # 不再调 gen_summary
 
 
 def test_merge_without_target_id_raises(empty_graph, mock_llm):

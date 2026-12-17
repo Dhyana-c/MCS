@@ -5,7 +5,7 @@
 ## Requirements
 ### Requirement: 知识图谱模式默认插件清单
 
-`MCSConfig.knowledge_graph()` SHALL 返回含下列默认插件实例：`AliasIndexPlugin` (NodeExtension)、`AliasEntryPlugin` (EntryPlugin priority=100)、`HubFallbackEntryPlugin` (EntryPlugin priority=0)、`PriorityTrimPlugin` (Trim)、**`SummaryPlugin` (NodeExtension——管理 `extensions['summary']` 槽、由 `SummaryRegenPlugin` 再生，保留)**、`SourceTrackingPlugin` (NodeExtension)、`IdempotencyCheckPlugin` (**WritePreprocess**，写管线阶段 ①)、`FanoutReducerPlugin` (Compaction)、`SummaryRegenPlugin` (Compaction)、`GraphSummaryPlugin` (Maintenance)、`SQLiteStoragePlugin`、`DeepSeekLLMPlugin`。
+`MCSConfig.knowledge_graph()` SHALL 注册下列默认插件（按 shared/write/read 分类）：**shared**=`SourceTrackingPlugin` (NodeExtension)、`SummaryPlugin` (NodeExtension——管理 `extensions['summary']` 槽、保留)；**write**=`IdempotencyCheckPlugin` (WritePreprocess 阶段 ①)、`FanoutReducerPlugin` (Compaction)、`GraphSummaryPlugin` (Compaction)；**read**=`AliasIndexPlugin` (Index + NodeExtension)、`AliasEntryPlugin` (Entry priority=100)、`HubFallbackEntryPlugin` (Entry priority=0)、`PriorityTrimPlugin` (Trim)；**LLM** 由 `write_llm` / `read_llm` 名动态选（默认 `deepseek_llm`）。**注**：`SummaryRegenPlugin` 为 opt-in（登记于注册表、需手动注册、不在默认 write 链）；`SQLiteStorage` 为 Store 配置（`plugin_configs['sqlite_storage']`），非插件。
 
 **变更**：
 - `SummaryPlugin` **保留**（虽位于 `mcs/plugins/postprocess/` 目录但实为 `NodeExtensionInterface` 子类、非 Postprocess——命名陷阱；删除会 corrupt 写管线 summary 槽）。
@@ -15,7 +15,7 @@
 #### Scenario: 默认配置加载
 
 - **WHEN** 加载 `MCSConfig.knowledge_graph()`
-- **THEN** MUST 注册上述清单；MUST NOT 注册任何 `POSTPROCESS` / `ARBITRATION` / `QUERY_PREPROCESS` 插件（类型已删）；`SummaryPlugin` MUST 仍在清单中（NodeExtension）
+- **THEN** MUST 注册上述清单；MUST NOT 注册任何 `POSTPROCESS` / `ARBITRATION` / `QUERY_PREPROCESS` 插件（类型已删）；`SummaryPlugin` MUST 仍在清单中（NodeExtension）；`SummaryRegenPlugin` 为 opt-in、不在默认 write 链；`SQLiteStorage` 为 Store 配置项、不作为插件注册；LLM 按 `write_llm` / `read_llm` 名动态选择（非默认清单常驻成员）
 
 > 原 "Scenario: 默认 ArbitrationPlugin 为空" 与 "Scenario: 默认 PostprocessPlugin 链（读流程 ⑤）为空" REMOVED——对应 PluginType 已不存在。
 
@@ -73,12 +73,12 @@ The default configuration SHALL set `token_budget.T` based on the LLM model's co
 
 ### Requirement: 9 个 purpose 的默认 prompt 与 parser 就位
 
-Phase 1 SHALL provide default `SYSTEM_PROMPT` / `USER_TEMPLATE` / `parse(raw) -> ParsedType` for each of these 9 purposes: `extract_concepts`, `judge_relations`, `decide_directions`, `decide_hub`, `navigate_hub`, `arbitrate`, `synthesize`, `gen_aliases`, `gen_summary`.
+Phase 1 SHALL provide default `SYSTEM_PROMPT` / `USER_TEMPLATE` / `parse(raw) -> ParsedType` for each of these 9 purposes: `extract_concepts`, `judge_relations`, `decide_directions`, `decide_hub`, `navigate_hub`, `adjudicate`, `synthesize`, `gen_aliases`, `gen_summary`.
 
 #### Scenario: 默认 prompt 注册中心
 
 - **WHEN** 导入 `mcs.prompts.DEFAULT_PROMPTS`
-- **THEN** 它 MUST 是一个含 9 个 key 的 dict；每个 value 是 `PromptBundle(system, template, parse)` 三元组
+- **THEN** 它 MUST 至少含 `extract_concepts` / `judge_relations` / `decide_directions` / `decide_hub` / `navigate_hub` / `synthesize` / `gen_aliases` / `gen_summary` 等 purpose 的 PromptBundle（以及查询侧 `select_nodes` / `select_facts_write`、压缩 / 裁剪 / 合并等扩展 purpose）；每个 value 是 `PromptBundle(system, template, parse[, json_output])`
 
 #### Scenario: 用户可整组替换
 
@@ -103,7 +103,7 @@ Phase 1 SHALL provide default `SYSTEM_PROMPT` / `USER_TEMPLATE` / `parse(raw) ->
 
 #### Scenario: 厂商插件源码无 prompt 字符串
 
-- **WHEN** 审查 `mcs/plugins/phase1/deepseek_llm.py`
+- **WHEN** 审查 `mcs/plugins/llm/deepseek_llm.py`
 - **THEN** 该文件 MUST NOT 含 "你是" / "extract" / "判断" 等 prompt 关键短语；MUST NOT 含模板 placeholder `{name}` / `{content}` 等
 
 #### Scenario: 换厂商不动业务
@@ -115,27 +115,22 @@ Phase 1 SHALL provide default `SYSTEM_PROMPT` / `USER_TEMPLATE` / `parse(raw) ->
 
 ### Requirement: DecisionList 派发四种 action
 
-`WritePipeline._apply_decisions` SHALL handle exactly four action types: `merge`, `create`, `attach_statement`, `no_op`. An unknown action MUST raise `UnknownActionError`.
+`WritePipeline._apply_decisions` SHALL handle exactly three action types: `merge`, `create`, `no_op`. An unknown action MUST raise `UnknownActionError`（含已废弃的 `attach_statement` / `create_attribute`，解析器容忍后降级为 `no_op`）。
 
 #### Scenario: merge 派发到 GraphStore.merge_node
 
 - **WHEN** 决策 `{action: "merge", concept: c, target_id: X}`
-- **THEN** `_apply_decisions` MUST 调用 GraphStore.update_node(X, ...) 把 c 的 aliases 并入；图节点总数 MUST 不增加
+- **THEN** `_apply_decisions` 经 `_dispatch_merge` 把 c 的 aliases 并入 `target_id` 的 `extensions['alias_index']['aliases']`，并把 `c.content` 经 `merge_content` 语义合并进该节点 content（直接 mutate 节点对象、不调 `update_node`）；MUST 不新建节点、图节点总数不增加
 
 #### Scenario: create 派发到 GraphStore.add_node + add_edge
 
 - **WHEN** 决策 `{action: "create", concept: c, edges_to: [A, B]}`
-- **THEN** `_apply_decisions` MUST 新建节点 N；MUST 为 N 与 A、N 与 B 各添一条无类型双向边
-
-#### Scenario: attach_statement 派发到属性节点版本
-
-- **WHEN** 决策 `{action: "attach_statement", target_attr_node_id: D, statement: "..."}`
-- **THEN** `_apply_decisions` MUST 把说法追加到 D 节点的属性槽（Phase 1 简单列表存储，Phase 2 引入版本化）
+- **THEN** `_apply_decisions` MUST 新建节点 N（`store.add_node`）；MUST 为 N 与 A、N 与 B 各添一条 `关联` (`type=关联`) 边（有向存储、双向可达、无 label；谓词语义落事实节点 content）
 
 #### Scenario: no_op 跳过
 
 - **WHEN** 决策 `{action: "no_op", concept: c}`
-- **THEN** `_apply_decisions` MUST 不动图；记录到 WriteContext.metadata 供观测
+- **THEN** `_apply_decisions` MUST 不动图；当前实现不显式记录（仅 `continue`）
 
 #### Scenario: 未知 action 报错
 
@@ -146,12 +141,12 @@ Phase 1 SHALL provide default `SYSTEM_PROMPT` / `USER_TEMPLATE` / `parse(raw) ->
 
 ### Requirement: Phase 1 错误处理基线
 
-Phase 1 SHALL adopt the error handling baseline described in design.md §6: LLM call failures abort the pipeline (no retry); parser errors abort with raw response attached; empty entry plugin chain results in empty query result; loop hard limits force termination; empty concept extraction silently returns; unknown decision action raises explicit error.
+Phase 1 SHALL adopt the error handling baseline described in design.md §6: LLM 调用失败默认抛 `LLMCallError` 中止当次调用，对 retryable 错误（429 / 网络瞬断）经 `LLMInterface._call_with_retry` 做指数退避重试（`max_retries` / `base_delay` 可配、默认 3 / 1.0），不可重试错误或重试耗尽后中止 pipeline（详见 llm-retry-backoff capability）；parser errors abort with raw response attached; empty entry plugin chain results in empty query result; loop hard limits force termination; empty concept extraction silently returns; unknown decision action raises explicit error.
 
 #### Scenario: LLM 调用失败抛 LLMCallError
 
 - **WHEN** DeepSeekLLMPlugin._raw_call 超时或返回非 200
-- **THEN** 框架 MUST 抛 `LLMCallError`；当前 pipeline 中止；MUST NOT 自动重试
+- **THEN** 框架对 retryable 错误（429 / 网络瞬断）经 `LLMInterface._call_with_retry` 指数退避重试（默认 `max_retries=3` / `base_delay=1.0`）；非 retryable 错误或重试耗尽后 MUST 抛 `LLMCallError`、当前 pipeline 中止
 
 #### Scenario: parser 失败附带 raw response
 

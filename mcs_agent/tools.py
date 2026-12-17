@@ -1,11 +1,12 @@
 """记忆 agent 的工具注册表（可配置工具集）。
 
-12 个内置工具落成 ``ToolSpec`` 注册表 ``BUILTIN_TOOLS``，替代旧 ``loop.py`` 硬编码的
+13 个内置工具落成 ``ToolSpec`` 注册表 ``BUILTIN_TOOLS``，替代旧 ``loop.py`` 硬编码的
 ``MEMORY_TOOLS`` 列表 + ``_dispatch`` if/elif。其中 5 个导航 / 写入工具（learn / search /
 associate / reason / recall）+ 1 个时间线视图工具（``timeline``，某 universe 事件层按
 时间升序、只读不落图）+ 2 个只读语义判断工具（``generalize`` / ``arbitrate``）+
 2 个写图语义重组工具（``split`` / ``merge``，调 MCS LLM 插件产方案 + 执行改图、过守门）+
-2 个跨 universe 工具（``get_cross_universe_edges`` 只读取桥 / ``link_cross_universe`` 建概念桥）。
+2 个跨 universe 工具（``get_cross_universe_edges`` 只读取桥 / ``link_cross_universe`` 建概念桥）+
+1 个原文回溯工具（``read_source``，节点 → 来源 chunk 原文、只读不改图）。
 只读判断工具不改图、不触发写 / 守门 / 裂变；``learn`` / ``split`` / ``merge`` 为写图工具
 （``readonly=False``，排除出只读召回白名单）。工具集经 ``ToolsetConfig`` 启用 / 禁用
 子集、按**工具名**覆盖参数。
@@ -103,6 +104,10 @@ def _get_cross_universe_edges(memory: Any, args: dict) -> str:
 
 def _link_cross_universe(memory: Any, args: dict) -> str:
     return memory.link_cross_universe(args.get("source_id", ""), args.get("target_id", ""))
+
+
+def _read_source(memory: Any, args: dict) -> str:
+    return memory.read_source(args.get("node_id", ""))
 
 
 @dataclass
@@ -488,6 +493,33 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
         handler=_link_cross_universe,
         readonly=False,
     ),
+    "read_source": ToolSpec(
+        name="read_source",
+        schema={
+            "type": "function",
+            "function": {
+                "name": "read_source",
+                "description": (
+                    "回溯一个事实/概念节点的来源 chunk 原文（只读，不改图）。"
+                    "归纳事实（content 精简）可能丢原文精确措辞——核对精确细节（原话、"
+                    "具体数字、确切措辞）时，用本工具取回该节点抽取自的原文 chunk。"
+                    "node_id 由前序工具（search/associate）返回的 [id:...] 提供。"
+                    "仅当归纳 content 不够精确时才调；普通作答不必。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "node_id": {
+                            "type": "string",
+                            "description": "要回溯原文的事实/概念节点 id",
+                        },
+                    },
+                    "required": ["node_id"],
+                },
+            },
+        },
+        handler=_read_source,
+    ),
 }
 
 
@@ -504,7 +536,7 @@ class ToolsetConfig:
     """工具集配置：启用子集 + 按工具名覆盖参数。
 
     Attributes:
-        enabled: 启用的工具名列表；None = 全部 12 个内置。含未知名时该名被忽略
+        enabled: 启用的工具名列表；None = 全部 13 个内置。含未知名时该名被忽略
             （不暴露 schema，LLM 调它 → ``[error] 未知工具``）。
         params: 按工具名（非原语名）覆盖参数；合并口径 ``handler(memory, {**llm_args, **params})``
             ——``params`` 覆盖 LLM 同名入参。如 ``{"reason": {"max_hops": 8}}``
@@ -539,6 +571,6 @@ def build_toolset(
     return schemas, dispatch
 
 
-# 已废弃别名：= 全 12 内置 schemas（保外部 ``from ... import MEMORY_TOOLS`` 不断裂）。
+# 已废弃别名：= 全 13 内置 schemas（保外部 ``from ... import MEMORY_TOOLS`` 不断裂）。
 # 逻辑已由 BUILTIN_TOOLS + build_toolset 取代；后续 change 移除。
 MEMORY_TOOLS: list[dict] = [spec.schema for spec in BUILTIN_TOOLS.values()]

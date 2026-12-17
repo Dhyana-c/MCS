@@ -74,6 +74,16 @@ TBD - created by archiving change model-aware-token-estimation. Update Purpose a
 - **WHEN** 使用 `CalibratedEstimator("deepseek")` 估算中文文本
 - **THEN** CJK 字符的 token 系数 MUST 为 1.3（即 `cjk_count * 1.3`）
 
+#### Scenario: gpt 族与 claude 同系数
+
+- **WHEN** 使用 `CalibratedEstimator("gpt")`
+- **THEN** CJK 系数 MUST 为 1.7，非 CJK 除数 MUST 为 3
+
+#### Scenario: ollama 族与 deepseek 同系数
+
+- **WHEN** 使用 `CalibratedEstimator("ollama")`
+- **THEN** CJK 系数 MUST 为 1.3，非 CJK 除数 MUST 为 4
+
 #### Scenario: unknown 族采用最保守系数
 
 - **WHEN** 使用 `CalibratedEstimator("unknown")`
@@ -208,10 +218,10 @@ TBD - created by archiving change model-aware-token-estimation. Update Purpose a
 - **WHEN** 用户在 config 中设置 `token_budget = 16000`
 - **THEN** 框架 MUST 使用 16000，MUST NOT 静默回退到自动计算值
 
-#### Scenario: 未知 LLM 保守值
+#### Scenario: 未知 LLM 报错
 
-- **WHEN** write_llm 不在已知映射表中
-- **THEN** `token_budget` MUST 为 `min(8000, (16000 - 2000) // 2)` = 7000
+- **WHEN** `knowledge_graph(write_llm="unknown_llm")`（不在已知映射表）
+- **THEN** MUST 抛出 `ValueError`（write_llm 仅接受 'deepseek' / 'claude' / 'ollama'）；MUST NOT 回退到 `_DEFAULT_CONTEXT_WINDOW` 计算 T
 
 > 注：`TokenBudget` 的 counter 来源与回退行为（counter None / 异常 → `CalibratedEstimator("unknown")`）归属 `token-budget-traverse` 能力，见该 capability 的 delta spec。
 

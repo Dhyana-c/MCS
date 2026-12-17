@@ -303,10 +303,11 @@ class WritePipeline:
 
         from mcs.core.plugin import PluginType
 
+        text = ctx.metadata.get("_pending_source_text", "")  # agent-source-recall：原文回溯
         for plugin in self.plugin_manager.get_all(PluginType.WRITE_PREPROCESS):
             recorder = getattr(plugin, "record_ingested", None)
             if callable(recorder):
-                recorder(source.doc_id, source.chunk_id, source.content_hash)
+                recorder(source.doc_id, source.chunk_id, source.content_hash, text)
 
     def _attach_pending_source(self, ctx: WriteContext) -> None:
         """把 IdempotencyCheckPlugin 暂存于 ``ctx.metadata`` 的 Source 挂到本次
@@ -839,25 +840,9 @@ class WritePipeline:
                 decision.concept.content,
                 merge_llm=lambda t, i: self._merge_content_llm(t, i, node_class),
             )
-        # 3) content 压缩：合并后超阈值时调用 LLM 压缩，防止单节点 content 无界增长
-        if (
-            self.merge_content_threshold > 0
-            and len(node.content or "") > self.merge_content_threshold
-        ):
-            try:
-                compressed = self.llm.call(
-                    purpose="gen_summary",
-                    nodes_in=[node],
-                    free_args={"max_tokens": 200},
-                )
-                if isinstance(compressed, str) and compressed.strip():
-                    node.content = compressed.strip()
-            except Exception:
-                logger.warning(
-                    "merge content 压缩失败，保留原始 content (node=%s)",
-                    node.id,
-                    exc_info=True,
-                )
+        # 3) content 长度由 merge_content 的 prompt（~24 token）+ 硬截断兜底保证（lean），
+        #    不再单独调 gen_summary 二次压缩——避免与 summary_regen / 读修复互相触发
+        #    content 改写 → 无收敛循环（locomo v15 根因）。
 
     def _merge_content_llm(
         self, target: str, incoming: str, node_class: str = CLASS_CONCEPT
@@ -949,20 +934,48 @@ class WritePipeline:
         运行 CompactionPlugin（忽略 should_run）；若**无任何 CompactionPlugin**而存在
         超 T 节点，logger.error 显式暴露（不变量无法保证，不静默）。无压力时尊重各插件
         should_run（既有行为）。
+
+        **deferred 消费**（read-repair 合并产物层级超 T 时的挂起集）：``store.pending_compaction_nodes``
+        由 ``QueryEngine._try_read_repair`` 在合并后层级视图超 T 时写入（不回滚 content、
+        交异步 fanout）。query_engine 与本管线经同一 MCS 共享 store，故 deferred 天然互通。
+        本方法开头取出该集、按 id 重新加载节点（content 已被 read-repair 合并改写）、
+        并入 pressured 强制 fanout 收敛，随后清空队列——保证读路径挂起的超限节点在下次
+        ingest 收敛（spec unified-graph-schema「合并产物 MUST 过守门、超 T 交写/维护」）。
         """
         from mcs.core.plugin import PluginType
+
+        # 消费 read-repair deferred 队列（read-repair 改写 store 共享节点 content，
+        # 故按 id 取回的是已合并的最新节点）
+        deferred_ids = getattr(self.store, "pending_compaction_nodes", None)
+        deferred_nodes: list[Node] = []
+        if deferred_ids:
+            for nid in list(deferred_ids):
+                node = self.store.get_node(nid)
+                if node is not None:
+                    deferred_nodes.append(node)
+            deferred_ids.clear()
 
         plugins = self.plugin_manager.get_all(PluginType.COMPACTION)
         # 核心兜底：检测超 T 的层级视图（不依赖插件 should_run）
         pressured = [n for n in changed_nodes if self._hierarchy_over_budget(n)]
+        # deferred 节点（read-repair 合并后层级超 T）一律并入 pressured 强制 fanout
+        pressured.extend(
+            n for n in deferred_nodes if self._hierarchy_over_budget(n)
+        )
         if pressured and not plugins:
             logger.error(
                 "写入后存在超 T 节点但无 CompactionPlugin——核心不变量无法保证: %s",
                 [n.id for n in pressured],
             )
+        # 把 deferred 节点并入本轮 compaction 输入（按 id 去重；Node 为 dataclass，
+        # 用值相等去重不可靠——按 id 既快又正确）。fanout 经 plugin.run 处理。
+        changed_ids = {n.id for n in changed_nodes}
+        all_input = list(changed_nodes) + [
+            n for n in deferred_nodes if n.id not in changed_ids
+        ]
         for plugin in plugins:
-            if pressured or plugin.should_run(changed_nodes, self.store):
-                plugin.run(changed_nodes, self.store, self.llm.call)
+            if pressured or plugin.should_run(all_input, self.store):
+                plugin.run(all_input, self.store, self.llm.call)
 
     def _run_persist(self, ctx: WriteContext) -> None:
         """阶段 ⑦：把本次 ingest 的全部图变更增量落盘（节点 + 边 + 删除）。
@@ -1012,12 +1025,31 @@ def _reattach_concepts(
     decisions: DecisionList, concepts: list[ConceptDraft]
 ) -> None:
     """judge_relations 解析器只携带 concept_name；此辅助函数从 extract_concepts
-    输出中交换完整的 ConceptDraft 对象。
+    输出中交换完整的 ConceptDraft 对象（含 content / relation_hints）。
+
+    兜底：``_format_concepts`` 给 judge 展示事实时前置 ``[事实] `` 标记，judge LLM
+    引用事实时**可能带上该展示前缀**（locomo v13 v4-pro 37/255 fact decision 带
+    ``[事实]`` 前缀）。精确匹配失败 → 入库用 judge 的 ConceptDraft（content 空），
+    产出空 content 事实节点（坏数据）。去前缀 + 归一化兜底匹配恢复原 content。
     """
     by_name = {c.name: c for c in concepts}
+    by_norm = {_norm_name(c.name): c for c in concepts}
     for d in decisions:
-        if d.concept is not None and d.concept.name in by_name:
-            d.concept = by_name[d.concept.name]
+        if d.concept is None or not d.concept.name:
+            continue
+        nm = d.concept.name
+        if nm in by_name:
+            d.concept = by_name[nm]
+            continue
+        # 去 _format_concepts 的 [事实] 展示前缀 + 归一化（小写去空白）兜底匹配
+        stripped = nm[len("[事实]"):].lstrip() if nm.startswith("[事实]") else nm
+        hit = by_norm.get(_norm_name(stripped))
+        if hit is not None:
+            d.concept = hit
+        elif d.concept.node_class == CLASS_FACT and not (d.concept.content or "").strip():
+            # 防御：judge 引用了 extract 没有的 fact（幻觉）或别处漏匹配 → 用 name 回填
+            # content，避免空 content 事实节点入库（宪法：事实 content 含谓词语义）
+            d.concept.content = stripped.strip() or nm
 
 
 def _norm_name(name: str | None) -> str:

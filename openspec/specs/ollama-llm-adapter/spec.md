@@ -10,7 +10,7 @@ The system SHALL provide `OllamaLLMPlugin` implementing `LLMInterface`. Its ONLY
 #### Scenario: 插件接口契约
 
 - **WHEN** 检查 `OllamaLLMPlugin` 类
-- **THEN** `name` MUST == `"ollama_llm"`；`interfaces` MUST 含 `LLMInterface`；MUST 实现 `_raw_call(system, user) -> str`
+- **THEN** `get_name()` MUST 返回 `"ollama_llm"`；`get_type()` MUST 返回 `PluginType.LLM`（继承 `LLMInterface`）；MUST 实现 `_raw_call(system, user) -> str`
 
 #### Scenario: 复用基类编排
 
@@ -25,13 +25,13 @@ The system SHALL provide `OllamaLLMPlugin` implementing `LLMInterface`. Its ONLY
 
 #### Scenario: 源码无 prompt 字符串
 
-- **WHEN** 审查 `mcs/plugins/phase1/ollama_llm.py`
+- **WHEN** 审查 `mcs/plugins/llm/ollama_llm.py`
 - **THEN** 该文件 MUST NOT 含 "你是" / "extract" / "判断" 等 prompt 关键短语；MUST NOT 含模板 placeholder `{name}` / `{content}` 等
 
 #### Scenario: 换后端不动业务
 
 - **WHEN** 用户把后端从 DeepSeek 切换为 Ollama
-- **THEN** 仅需在配置中以 `ollama_llm` 替换 `deepseek_llm`（或用 `MCSConfig.knowledge_graph(llm="ollama")`）；MUST NOT 改动 `mcs/prompts/` 或 `mcs/core/` 任何文件
+- **THEN** 仅需在配置中以 `ollama_llm` 替换 `deepseek_llm`（或用 `MCSConfig.knowledge_graph(write_llm="ollama")`）；MUST NOT 改动 `mcs/prompts/` 或 `mcs/core/` 任何文件
 
 ---
 
@@ -86,17 +86,19 @@ The system SHALL provide `OllamaLLMPlugin` implementing `LLMInterface`. Its ONLY
 
 ### Requirement: 错误处理基线对齐 Phase 1
 
-`OllamaLLMPlugin` SHALL follow the Phase 1 error baseline: any call failure MUST raise `LLMCallError` with no retry; Ollama 未运行或模型未 pull MUST 表现为清晰的 `LLMCallError`。
+`OllamaLLMPlugin` SHALL follow the shared LLM error baseline (见 `llm-retry-backoff`): retryable errors (429 / 网络瞬断 / Ollama 未运行的连接失败) SHALL 经 `LLMInterface._call_with_retry` 指数退避重试 (default `max_retries=3`, `base_delay=1.0s`); 非 retryable 错误 (HTTP 404 模型未 pull) 或重试耗尽 MUST raise `LLMCallError` 中止 pipeline。
 
 #### Scenario: 调用失败抛 LLMCallError
 
-- **WHEN** Ollama 请求超时、连接失败或返回非成功状态
-- **THEN** 插件 MUST 抛 `LLMCallError`；当前 pipeline 中止；MUST NOT 自动重试
+- **WHEN** Ollama 请求超时、连接失败（服务未运行）或返回非成功状态
+- **THEN** 连接失败（服务未运行）MUST 经 `_call_with_retry` 重试耗尽后抛 `LLMCallError`
+- **AND** HTTP 404 / 模型未 pull MUST 直接抛 `LLMCallError`（非 retryable）；pipeline 中止（详见 `llm-retry-backoff`）
 
 #### Scenario: 未运行 / 模型未 pull 的清晰提示
 
 - **WHEN** Ollama 服务未启动（连不上）或请求的 `model` 未 pull
-- **THEN** `_raw_call` MUST 抛 `LLMCallError`，提示启动 `ollama serve` 并 `ollama pull <model>`
+- **THEN** 服务未运行（连接失败）经重试耗尽后 MUST 抛 `LLMCallError`，提示启动 `ollama serve`
+- **AND** 模型未 pull（HTTP 404 / 'not found'）MUST 直接抛 `LLMCallError`，提示执行 `ollama pull <model>`
 
 ---
 
@@ -107,7 +109,7 @@ The system SHALL provide `OllamaLLMPlugin` implementing `LLMInterface`. Its ONLY
 #### Scenario: 惰性导入不阻塞加载
 
 - **WHEN** 环境未安装 `httpx` 或 Ollama 不可达
-- **THEN** 仍 MUST 能 `import` `OllamaLLMPlugin` 类并读取其 `name` / `interfaces`（仅在实际调用时才需 client/服务）
+- **THEN** 仍 MUST 能 `import` `OllamaLLMPlugin` 类并读取其 `get_name()` / `get_type()`（仅在实际调用时才需 client/服务）
 
 #### Scenario: 本地无凭证默认构造 client
 
@@ -121,7 +123,7 @@ The system SHALL provide `OllamaLLMPlugin` implementing `LLMInterface`. Its ONLY
 
 #### Scenario: 工厂与注册表可按名引用
 
-- **WHEN** 用户 `MCSConfig.knowledge_graph(llm="ollama")` 或在 `plugins` 列表中以 `"ollama_llm"` 替换 `"deepseek_llm"`
+- **WHEN** 用户 `MCSConfig.knowledge_graph(write_llm="ollama")` 或在 `plugins` 列表中以 `"ollama_llm"` 替换 `"deepseek_llm"`
 - **THEN** 框架 MUST 能据名实例化 `OllamaLLMPlugin` 并解析为 `LLMInterface` 后端
 
 ---

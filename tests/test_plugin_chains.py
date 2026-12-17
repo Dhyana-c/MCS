@@ -119,6 +119,31 @@ def test_deprecated_preprocess_alias_emits_warning():
         assert "deprecated" in str(w[0].message).lower()
 
 
+def test_deprecated_preprocess_docstrings_omit_query_preprocess():
+    """C3：废弃说明 MUST NOT 提及已删的 QueryPreprocessPluginInterface。
+
+    plugin-protocol spec（openspec/specs/plugin-protocol/spec.md:110-113）
+    要求废弃指向仅保留 WritePreprocessPluginInterface。
+    同时校验别名行为与 PluginType 别名值不变。
+    """
+    import inspect
+
+    import mcs.interfaces.preprocess_plugin as pp
+    import mcs.interfaces.write_preprocess_plugin as wpp
+
+    # 1) 两个模块的 docstring MUST NOT 提及 QueryPreprocessPluginInterface
+    pp_doc = inspect.getmodule(pp).__doc__ or ""
+    wpp_doc = inspect.getmodule(wpp).__doc__ or ""
+    assert "QueryPreprocessPluginInterface" not in pp_doc
+    assert "QueryPreprocessPluginInterface" not in wpp_doc
+
+    # 2) 废弃别名指向不变
+    assert pp.PreprocessPluginInterface is WritePreprocessPluginInterface
+
+    # 3) PluginType.PREPROCESS == PluginType.WRITE_PREPROCESS == "write_preprocess"
+    assert PluginType.PREPROCESS == PluginType.WRITE_PREPROCESS == "write_preprocess"
+
+
 def test_write_preprocess_chain_is_sequential():
     """多个 WritePreprocessPlugin 串行执行，前一个输出是后一个输入。"""
 

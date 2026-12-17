@@ -96,6 +96,22 @@ class MCS:
         ran: list[str] = []
         seen_names: set[str] = set()
 
+        # read-repair deferred 收敛：纯查询不 ingest 场景下，read-repair 合并产物
+        # 层级超 T 时挂入 ``store.pending_compaction_nodes``（QueryEngine._try_read_repair
+        # 写）。维护入口先消费它——走 write_pipeline 压缩链（fanout_reducer）收敛，
+        # 与 ingest 阶段⑥同路径（spec unified-graph-schema「超 T 挂起交写/维护」）。
+        # pending 为空时跳过（不调 run_compaction，省一次 should_run 扫描）。
+        pending = getattr(self.store, "pending_compaction_nodes", None)
+        if pending:
+            try:
+                self.write_pipeline.run_compaction([])
+                ran.append("read_repair_deferred")
+            except Exception:
+                logger.error(
+                    "消费 read-repair deferred 失败，已跳过（其余维护插件继续）",
+                    exc_info=True,
+                )
+
         for manager in (self.write_manager, self.read_manager):
             for plugin in manager.get_all(PluginType.MAINTENANCE):
                 if plugin.get_name() in seen_names:

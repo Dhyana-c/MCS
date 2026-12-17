@@ -10,7 +10,7 @@ The system SHALL provide `ClaudeLLMPlugin` implementing `LLMInterface`. Its ONLY
 #### Scenario: 插件接口契约
 
 - **WHEN** 检查 `ClaudeLLMPlugin` 类
-- **THEN** `name` MUST == `"claude_llm"`；`interfaces` MUST 含 `LLMInterface`；MUST 实现 `_raw_call(system, user) -> str`
+- **THEN** `get_name()` MUST 返回 `"claude_llm"`；`get_type()` MUST 返回 `PluginType.LLM`（继承 `LLMInterface`）；MUST 实现 `_raw_call(system, user) -> str`
 
 #### Scenario: 复用基类编排
 
@@ -25,7 +25,7 @@ The system SHALL provide `ClaudeLLMPlugin` implementing `LLMInterface`. Its ONLY
 
 #### Scenario: 源码无 prompt 字符串
 
-- **WHEN** 审查 `mcs/plugins/phase1/claude_llm.py`
+- **WHEN** 审查 `mcs/plugins/llm/claude_llm.py`
 - **THEN** 该文件 MUST NOT 含 "你是" / "extract" / "判断" 等 prompt 关键短语；MUST NOT 含模板 placeholder `{name}` / `{content}` 等
 
 #### Scenario: 换厂商不动业务
@@ -63,7 +63,7 @@ The system SHALL provide `ClaudeLLMPlugin` implementing `LLMInterface`. Its ONLY
 #### Scenario: system / user 映射
 
 - **WHEN** `_raw_call("S", "U")` 被调用
-- **THEN** 请求 MUST 把 `"S"` 放在顶层 `system` 参数；把 `"U"` 放进 `messages` 的一条 `role="user"` 内容
+- **THEN** 请求 MUST 把 `"S"` 以 `[{"type":"text","text":system}]` text-block 数组形式放在顶层 `system` 参数（兼容部分拒绝顶层 system 字符串的网关）；把 `"U"` 放进 `messages` 的一条 `role="user"` 内容
 
 #### Scenario: 空 system 不传参
 
@@ -79,12 +79,13 @@ The system SHALL provide `ClaudeLLMPlugin` implementing `LLMInterface`. Its ONLY
 
 ### Requirement: 错误处理基线对齐 Phase 1
 
-`ClaudeLLMPlugin` SHALL follow the Phase 1 error baseline: any vendor-level call failure MUST raise `LLMCallError` with no retry; a missing SDK or missing credential MUST surface as a clear `LLMCallError` at call time.
+`ClaudeLLMPlugin` SHALL follow the shared LLM error baseline (见 `llm-retry-backoff`): retryable vendor errors (429 / 网络瞬断 / Anthropic 529 overload) SHALL 经 `LLMInterface._call_with_retry` 指数退避重试 (default `max_retries=3`, `base_delay=1.0s`); 非 retryable 错误或重试耗尽 MUST raise `LLMCallError` 中止 pipeline。A missing SDK or missing credential MUST surface as a clear `LLMCallError` at call time.
 
 #### Scenario: 调用失败抛 LLMCallError
 
 - **WHEN** Anthropic 请求超时或返回非成功状态
-- **THEN** 插件 MUST 抛 `LLMCallError`；当前 pipeline 中止；MUST NOT 自动重试
+- **THEN** retryable 错误（429 / 网络瞬断 / 529 overload）MUST 经 `_call_with_retry` 指数退避重试（默认 3 次）
+- **AND** 非 retryable 错误或重试耗尽后 MUST 抛 `LLMCallError`、中止 pipeline（详见 `llm-retry-backoff`）
 
 #### Scenario: 缺依赖或缺凭证
 
@@ -100,7 +101,7 @@ The `anthropic` SDK SHALL be an OPTIONAL dependency. `ClaudeLLMPlugin` MUST lazi
 #### Scenario: 惰性导入不阻塞加载
 
 - **WHEN** 环境未安装 `anthropic`
-- **THEN** 仍 MUST 能 `import` `ClaudeLLMPlugin` 类并读取其 `name` / `interfaces`（仅在实际发起调用时才需要 SDK）
+- **THEN** 仍 MUST 能 `import` `ClaudeLLMPlugin` 类并读取其 `get_name()` / `get_type()`（仅在实际发起调用时才需要 SDK）
 
 #### Scenario: 默认后端保持 DeepSeek
 
