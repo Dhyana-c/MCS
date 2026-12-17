@@ -60,6 +60,9 @@ def test_reopen_supplement_and_cost(tmp_path):
 
 def test_alias_match_requires_semantic_approval(graph):
     doc, data = company(2)
+    # Candidate IDs are random. Give the mock resolver an unambiguous source quote.
+    employee = next(e for e in data["entities"] if e["id"] == "0")
+    employee["quote"] = "员工0属于公司甲"
     ids = graph.ingest(doc, data=data)
     new = {"entities": [{"id": "x", "name": "员工0", "quote": "员工0"}], "facts": [], "events": []}
     graph.writer.llm = provider(lambda p: {"content": '{"matches":{"x":"nonexistent"}}'})
@@ -73,7 +76,8 @@ def test_alias_match_requires_semantic_approval(graph):
     def approve(p):
         group = json.loads(p["messages"][-1]["content"])[0]
         assert all(k.startswith("k") for k in group["candidates"])
-        key = next(k for k, v in group["candidates"].items() if "另一位" not in v[1])
+        assert len(group["candidates"]) == 2
+        (key,) = [k for k, v in group["candidates"].items() if v[2] == "员工0属于公司甲"]
         return {"content": json.dumps({"matches": {"x": key}})}
 
     graph.writer.llm = provider(approve)
