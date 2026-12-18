@@ -163,3 +163,17 @@ def test_bulk_centers_then_final_views(tmp_path):
         assert not graph.store.rows("SELECT * FROM vector_jobs")
     finally:
         graph.shutdown()
+
+
+def test_unparseable_chunk_retains_text_without_claims(tmp_path):
+    from bench.multihop_rag.full_eval import extract
+
+    writer = SimpleNamespace(
+        ask=Mock(side_effect=ValueError("invalid")), budget=RequestBudget(strict=False)
+    )
+    path = tmp_path / "failed.json"
+    result = extract(writer, "original", path)
+    assert writer.ask.call_count == 4
+    assert result["rejected"][0]["section"] == "unparsed_chunk"
+    assert not any(result[k] for k in ("events", "facts", "entities"))
+    assert read(path) == result

@@ -180,7 +180,15 @@ def extract(writer, text, path):
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             if attempt == 3:
                 if best is None:
-                    raise
+                    # Preserve the source for retrieval, without asserting any claims.
+                    best = dict(
+                        entities=[],
+                        facts=[],
+                        events=[],
+                        rejected=[
+                            dict(section="unparsed_chunk", error=type(exc).__name__, attempts=4)
+                        ],
+                    )
                 write(path, best)
                 return best
             prompt = f"重新抽取。上次未通过校验 ({type(exc).__name__})。只输出合法 JSON；quote 从原文连续复制，time 必须出现在自己的 quote 中。所有 refs 必须已声明。原文如下：\n{text}"
@@ -308,6 +316,8 @@ def build(g, docs, args, report):
         )
     )
     if width > 1 and g.index.encoder:
+        report["status"] = "indexing"
+        save(folder, report)
         g.index.refresh(10000, batch_size=256)
     else:
         g.index.refresh(10000)
