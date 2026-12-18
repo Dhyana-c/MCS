@@ -147,9 +147,9 @@ def score(g, q, reply, trace):
     return dict(
         source_spans=spans,
         best_cited_overlap=overlap,
-        gold_span_coverage=mean(coverage),
+        gold_span_coverage=mean(coverage) if coverage else None,
         span_by_evidence=coverage,
-        cited_sentence_recall=overlap.count(1.0) / len(coverage),
+        cited_sentence_recall=overlap.count(1.0) / len(coverage) if coverage else None,
         tools=dict(Counter(c.tool_name for c in trace.tool_calls)),
         id=q.query_id,
         type=q.question_type,
@@ -164,8 +164,8 @@ def score(g, q, reply, trace):
         gold=sorted(gold),
         cited=sorted(cited),
         full_chunks_from=sorted(full),
-        cited_recall=recall_at_k(sorted(cited), gold, len(cited)),
-        full_chunk_recall=len(full & gold) / len(gold),
+        cited_recall=recall_at_k(sorted(cited), gold, len(cited)) if gold else None,
+        full_chunk_recall=len(full & gold) / len(gold) if gold else None,
     )
 
 
