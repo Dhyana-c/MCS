@@ -78,3 +78,12 @@ def test_quarantine_preserves_grounded_rows_only():
     validate(text, result)
     assert not result["events"] and result["facts"]
     assert {r["section"] for r in result["rejected"]} == {"entities", "facts", "events"}
+
+
+def test_transient_windows_reader_lock():
+    from bench.multihop_rag.graph_eval import replace_checkpoint
+
+    tmp = Mock()
+    tmp.replace.side_effect = [PermissionError(), None]
+    replace_checkpoint(tmp, "report.json")
+    assert tmp.replace.call_count == 2

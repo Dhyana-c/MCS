@@ -20,14 +20,14 @@ from mcs.stores.graph_store import REALITY
 from mcs_agent.llms import OpenAIAgentLLM
 
 from .data import MultiHopDataLoader
-from .graph_eval import Meter, save
+from .graph_eval import Meter, replace_checkpoint, save
 from .graph_metrics import chunk_baseline, score, snapshot
 
 
 def write(path, value):
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf8")
-    tmp.replace(path)
+    replace_checkpoint(tmp, path)
 
 
 def read(path):
@@ -181,7 +181,11 @@ def build(g, docs, args, report):
             report["remaining"] -= 1
             report["last_doc"] = doc
             report["last_chunk"] = chunk
-            report["usage"] = read(folder / "usage.json")
+            report["usage"] = (
+                dict(g.writer.llm.counts)
+                if isinstance(g.writer.llm, CappedModel)
+                else read(folder / "usage.json")
+            )
             if report["remaining"] % 10 == 0:
                 report["stored_chunks"] = g.store.rows("SELECT count(*) FROM documents")[0][0]
                 report["stored_articles"] = g.store.rows(

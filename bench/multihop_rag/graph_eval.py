@@ -56,10 +56,22 @@ class Meter:
         return dict(calls=self.calls, texts=self.texts, errors=self.errors)
 
 
+def replace_checkpoint(tmp, target):
+    # Windows denies replacement while a reader briefly holds the destination.
+    for attempt in range(12):
+        try:
+            tmp.replace(target)
+            return
+        except PermissionError:
+            if attempt == 11:
+                raise
+            time.sleep(min(0.01 * 2**attempt, 1))
+
+
 def save(folder, report):
     path = folder / "report.tmp"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    path.replace(folder / "report.json")
+    replace_checkpoint(path, folder / "report.json")
 
 
 def main():
