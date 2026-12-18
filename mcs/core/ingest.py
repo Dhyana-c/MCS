@@ -6,6 +6,8 @@ import hashlib
 import json
 import re
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, timedelta
 
 from mcs.core.request_budget import BudgetError, TooLarge, request_scope
@@ -113,6 +115,16 @@ class Writer:
         self.budget = budget
         self.lock = threading.Lock()
         self.metrics = []
+        self._memo = ContextVar("resolution_memo", default=None)
+
+    @contextmanager
+    def reuse_decisions(self, decisions):
+        """Reuse only decisions with identical input and ordered candidate evidence."""
+        token = self._memo.set(decisions)
+        try:
+            yield
+        finally:
+            self._memo.reset(token)
 
     def ask(self, system, text):
         if self.llm is None:
@@ -150,6 +162,18 @@ class Writer:
         return data
 
     def choose(self, groups):
+        memo = self._memo.get()
+        if memo is None:
+            return self._choose(groups)
+        pairs = [(digest(group), group) for group in groups]
+        missing = [g for key, g in pairs if key not in memo]
+        fresh = self._choose(missing)
+        for key, g in pairs:
+            if key not in memo:
+                memo[key] = fresh.get(g["id"])
+        return {g["id"]: memo[key] for key, g in pairs if memo[key] is not None}
+
+    def _choose(self, groups):
         selected = {}
         if self.llm is None:
             return selected
@@ -173,8 +197,8 @@ class Writer:
                 if len(batch) == 1:
                     raise
                 mid = len(batch) // 2
-                selected.update(self.choose(batch[:mid]))
-                selected.update(self.choose(batch[mid:]))
+                selected.update(self._choose(batch[:mid]))
+                selected.update(self._choose(batch[mid:]))
             except BudgetError:
                 raise
             except (ValueError, KeyError, TypeError):

@@ -144,7 +144,7 @@ class Graph:
     def shutdown(self):
         self.store.close()
 
-    def ingest(self, text, **kwargs):
+    def ingest(self, text, *, defer_neighborhoods=False, **kwargs):
         with audit.recording(self.trace_path, "ingest"), self.lock, request_scope(self.budget):
             result = self.writer.ingest(text, **kwargs)
             audit.emit("ingested", result=result)
@@ -157,7 +157,12 @@ class Graph:
                     # not masquerade as a failed write or prevent V0 indexing.
                     result["maintenance_error"] = type(exc).__name__
             if self.index.encoder:
-                self.index.refresh(16)
+                if defer_neighborhoods:
+                    self.index.prepare_centers(
+                        [*result.get("entities", {}).values(), *result.get("facts", [])]
+                    )
+                else:
+                    self.index.refresh(16)
             return result
 
     def ingest_document(self, text, doc, universe=REALITY, chunk_chars=2400, *, version=None):

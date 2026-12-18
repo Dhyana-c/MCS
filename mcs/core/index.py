@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import urllib.request
 from collections import OrderedDict
@@ -53,6 +54,7 @@ class Index:
         self.encoder = encoder
         self.blocked_until = 0
         self.cache = {}
+        self._load_lock = threading.Lock()
         self.query_cache = OrderedDict()
         self.revision = None
         self.hop_bytes = 8000
@@ -133,7 +135,37 @@ class Index:
             )
             return None
 
-    def refresh(self, batches=1):
+    def prepare_centers(self, keys):
+        """Prime V0 for bulk ingestion. Keep every job queued until full refresh."""
+        if not self.encoder or not keys:
+            return
+        model = self.encoder.fingerprint
+        keys = list(set(keys))
+        for start in range(0, len(keys), 16):
+            group = keys[start : start + 16]
+            marks = ",".join("?" for _ in group)
+            rows = self.store.rows(
+                f"""SELECT n.id,n.universe,n.kind,n.name||' '||n.content AS text
+                FROM nodes n LEFT JOIN vectors v ON n.id=v.obj AND v.model=?
+                WHERE n.id IN ({marks}) AND v.obj IS NULL""",
+                model,
+                *group,
+            )
+            if not rows:
+                continue
+            vectors = self._encode([row["text"] for row in rows])
+            if vectors is None:
+                raise RuntimeError("Bulk indexing requires an available embedding service")
+            with self.store.write() as db:
+                for row, v in zip(rows, vectors, strict=True):
+                    db.execute(
+                        """INSERT OR REPLACE INTO vectors(obj,universe,kind,model,vec)
+                        SELECT id,universe,kind,?,? FROM nodes
+                        WHERE id=? AND name||' '||content=? AND id IN (SELECT obj FROM vector_jobs WHERE obj=?)""",
+                        (model, v.tobytes(), row["id"], row["text"], row["id"]),
+                    )
+
+    def refresh(self, batches=1, *, batch_size=16):
         """One job per object. Edges never cause a second encoding of an unchanged V0."""
         if not self.encoder:
             return 0
@@ -145,8 +177,9 @@ class Index:
                 v.vec,v.hop,v.hop_hash
                 FROM vector_jobs j LEFT JOIN nodes n ON j.obj=n.id LEFT JOIN events e ON j.obj=e.id
                 LEFT JOIN documents d ON j.obj=d.id LEFT JOIN vectors v ON v.obj=j.obj AND v.model=?
-                ORDER BY j.rowid LIMIT 16""",
+                ORDER BY j.rowid LIMIT ?""",
                 model,
+                batch_size,
             )
             if not jobs:
                 break
@@ -166,7 +199,11 @@ class Index:
                             inputs[obj, 1] = view
                 pending.append((job, view, signature, size))
             encoded = {}
-            keys = list(inputs)
+            keys = (
+                sorted(inputs, key=lambda k: len(inputs[k].encode()))
+                if batch_size > 16
+                else list(inputs)
+            )
             for start in range(0, len(keys), 16):
                 group = keys[start : start + 16]
                 vectors = self._encode([inputs[k] for k in group])
@@ -256,8 +293,16 @@ class Index:
         """Ingestion always uses V0. Querying blends V1 with the center's own V0."""
         if not texts or not self.encoder:
             return [[] for _ in texts]
-        self._sync()
-        key = (universe, kind, self.encoder.fingerprint)
+        with self._load_lock:
+            self._sync()
+            key = (universe, kind, self.encoder.fingerprint)
+            entry = self._load_matrix(key)
+        if entry is None:
+            return [[] for _ in texts]
+        ids, matrix, hop = entry
+        return self._rank_candidates(texts, k, contextual, goal, key, ids, matrix, hop)
+
+    def _load_matrix(self, key):
         if key not in self.cache:
             rows = self.store.rows(
                 """SELECT v.obj,v.vec,
@@ -267,11 +312,11 @@ class Index:
                 *key,
             )
             if not rows:
-                return [[] for _ in texts]
+                return None
             try:
                 import numpy as np
             except ImportError:
-                return [[] for _ in texts]
+                return None
             matrix = np.frombuffer(b"".join(r[1] for r in rows), dtype="<f4").reshape(
                 len(rows), self.encoder.dim
             )
@@ -281,7 +326,9 @@ class Index:
                     len(rows), self.encoder.dim
                 )
             self.cache[key] = ([r[0] for r in rows], matrix, hop)
-        ids, matrix, hop = self.cache[key]
+        return self.cache[key]
+
+    def _rank_candidates(self, texts, k, contextual, goal, key, ids, matrix, hop):
         output = []
         for begin in range(0, len(texts), 16):
             batch = texts[begin : begin + 16]

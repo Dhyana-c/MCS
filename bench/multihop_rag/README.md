@@ -5,10 +5,10 @@
 先设置 `MCS_MODEL`、`MCS_API_KEY`、`MCS_BASE_URL`，并确认本地向量服务可用。以下命令会把公开语料发给模型，预计需要数千万 token。
 
 ```powershell
-.venv\Scripts\python.exe -m bench.multihop_rag.full_eval bench/multihop_rag/outputs/full609-seed42 --seed 42 --count 200 --workers 6 --cap 60000000
+.venv\Scripts\python.exe -m bench.multihop_rag.full_eval bench/multihop_rag/outputs/full609-seed42 --seed 42 --count 200 --workers 12 --resolve-workers 8 --query-workers 6 --cap 60000000
 ```
 
-按原始问题列表无放回抽样，固定题目 ID 和语料摘要。所有文章都进入同一张新图。并发预抽取并逐块校验，按输入顺序消歧入库。重复抽取后仍不符合证据约束的条目和失去端点引用的条目单独存入 `quarantine/`，不写入图。完整回读每篇文章并确认向量队列已清空后再开始答题。评测使用同一张图，不开启写时压缩和查询永久纠错。无答案题参与整段精确匹配，证据指标记为空并从对应均值剔除。
+按原始问题列表无放回抽样，固定题目 ID 和语料摘要。所有文章都进入同一张新图。并发预抽取并逐块校验。默认按语料顺序消歧入库。提高 `--resolve-workers` 后，不同文章交错提交，每篇内部的分块顺序不变。每批在同一张图上预判消歧，串行写入前重新检索，输入和候选证据完全相同时才复用判断。并行建库先计算消歧所需的实体、事实单点向量，完成后按长度分批补齐事件、原文和完整一跳索引。此期间 vector_jobs 有积压属于正常情况。提高 `--query-workers` 后各题使用独立上下文并共享只读图。重复抽取后仍不符合证据约束的条目和失去端点引用的条目单独存入 `quarantine/`，不写入图。完整回读每篇文章并确认向量队列已清空后再开始答题。评测使用同一张图，不开启写时压缩和查询永久纠错。无答案题参与整段精确匹配，证据指标记为空并从对应均值剔除。
 
 输出目录中的 `config.json` 固定样本，`report.json` 记录当前进度、结构和汇总，`answers/` 保存逐题结果。中断后使用同样的命令追加 `--resume`，避免多个进程同时写同一目录。已校验抽取结果、已入库分块和已保存的答题结果会复用。
 

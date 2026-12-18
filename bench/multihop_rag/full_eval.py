@@ -34,6 +34,47 @@ def read(path):
     return json.loads(path.read_text(encoding="utf8"))
 
 
+class CachedMeter(Meter):
+    """Bounded cache for vectors reused during commit-time candidate checks."""
+
+    def __init__(self, encoder):
+        super().__init__(encoder)
+        self.lock = threading.Lock()
+        self.cache = {}
+
+    def encode(self, texts):
+        import numpy as np
+
+        with self.lock:
+            hits = {t: self.cache[t] for t in texts if t in self.cache}
+            missing = list(dict.fromkeys(t for t in texts if t not in hits))
+            if missing:
+                self.texts += len(missing)
+        if missing:
+            try:
+                # The local ONNX service pads a whole batch to its longest sequence.
+                # Keep long source chunks separate from short entity descriptions.
+                groups = []
+                for t in sorted(missing, key=lambda x: len(x.encode())):
+                    if not groups or len(t.encode()) > max(180, 2 * len(groups[-1][0].encode())):
+                        groups.append([])
+                    groups[-1].append(t)
+                with self.lock:
+                    self.calls += len(groups)
+                missing = [t for group in groups for t in group]
+                values = np.concatenate([self.encoder.encode(group) for group in groups])
+            except Exception:
+                with self.lock:
+                    self.errors += 1
+                raise
+            with self.lock:
+                for t, v in zip(missing, values, strict=True):
+                    hits[t] = self.cache[t] = v.copy()
+                while len(self.cache) > 4096:
+                    del self.cache[next(iter(self.cache))]
+        return np.stack([hits[t] for t in texts])
+
+
 class CappedModel(OpenAIAgentLLM):
     """Reserve a window before a call and settle with provider usage. Keep unknown charges."""
 
@@ -145,6 +186,55 @@ def extract(writer, text, path):
             prompt = f"重新抽取。上次未通过校验 ({type(exc).__name__})。只输出合法 JSON；quote 从原文连续复制，time 必须出现在自己的 quote 中。所有 refs 必须已声明。原文如下：\n{text}"
 
 
+def batches(jobs, width):
+    """At most one chunk per article per wave, preserving order inside the article."""
+    docs = {}
+    for job in jobs:
+        docs.setdefault(job[1], deque()).append(job)
+    active = deque(docs.values())
+    while active:
+        queues = [active.popleft() for _ in range(min(width, len(active)))]
+        yield [q.popleft() for q in queues]
+        active.extendleft(q for q in reversed(queues) if q)
+
+
+def speculate(writer, future):
+    data = future.result()
+    memo = {}
+    with request_scope(writer.budget), writer.reuse_decisions(memo):
+        writer.resolve(data, REALITY)
+    return data, memo
+
+
+def prepared(g, jobs, folder, workers, width):
+    waves = iter(batches(jobs, width))
+    with ThreadPoolExecutor(workers) as reads, ThreadPoolExecutor(width) as choices:
+        waiting = deque()
+        while True:
+            while len(waiting) * width < max(workers * 4, width * 3):
+                wave = next(waves, None)
+                if not wave:
+                    break
+                items = []
+                for job in wave:
+                    part = job[0]
+                    path = folder / "cache" / (hashlib.sha256(part.encode()).hexdigest() + ".json")
+                    items.append((job, reads.submit(extract, g.writer, part, path)))
+                waiting.append(items)
+            if not waiting:
+                return
+            items = waiting.popleft()
+            if len(items) == 1:
+                job, future = items[0]
+                yield job, future.result(), {}
+                continue
+            # No graph writes until the whole read-only wave has finished.
+            futures = [choices.submit(speculate, g.writer, f) for _, f in items]
+            ready = [f.result() for f in futures]
+            for (job, _), (data, memo) in zip(items, ready, strict=True):
+                yield job, data, memo
+
+
 def build(g, docs, args, report):
     folder = args.folder
     jobs = []
@@ -160,38 +250,46 @@ def build(g, docs, args, report):
             pos += len(part)
     report["remaining"] = len(jobs)
     save(folder, report)
-    with ThreadPoolExecutor(args.workers) as pool:
-        pending = deque()
-        for j in range(len(jobs) + args.workers * 2):
-            if j < len(jobs):
-                part = jobs[j][0]
-                path = folder / "cache" / (hashlib.sha256(part.encode()).hexdigest() + ".json")
-                pending.append(pool.submit(extract, g.writer, part, path))
-            if j < args.workers * 2:
-                continue
-            part, doc, chunk, original, pos = jobs[j - args.workers * 2]
-            data = pending.popleft().result()
-            if data.get("rejected"):
-                folder.joinpath("quarantine").mkdir(exist_ok=True)
-                write(
-                    folder / "quarantine" / f"{original}-{chunk}.json",
-                    dict(doc=doc, chunk=chunk, rejected=data["rejected"]),
-                )
-            g.ingest(part, doc=doc, chunk=chunk, location=(original, pos), data=data)
-            report["remaining"] -= 1
-            report["last_doc"] = doc
-            report["last_chunk"] = chunk
-            report["usage"] = (
-                dict(g.writer.llm.counts)
-                if isinstance(g.writer.llm, CappedModel)
-                else read(folder / "usage.json")
+    width = getattr(args, "resolve_workers", 1)
+    if width > 1 and g.index.encoder:
+        missing = g.store.rows(
+            """SELECT j.obj FROM vector_jobs j JOIN nodes n ON n.id=j.obj
+            LEFT JOIN vectors v ON v.obj=j.obj AND v.model=? WHERE v.obj IS NULL""",
+            g.index.encoder.fingerprint,
+        )
+        g.index.prepare_centers([k for (k,) in missing])
+    for (part, doc, chunk, original, pos), data, memo in prepared(
+        g, jobs, folder, args.workers, width
+    ):
+        if data.get("rejected"):
+            folder.joinpath("quarantine").mkdir(exist_ok=True)
+            write(
+                folder / "quarantine" / f"{original}-{chunk}.json",
+                dict(doc=doc, chunk=chunk, rejected=data["rejected"]),
             )
-            if report["remaining"] % 10 == 0:
-                report["stored_chunks"] = g.store.rows("SELECT count(*) FROM documents")[0][0]
-                report["stored_articles"] = g.store.rows(
-                    "SELECT count(*) FROM (SELECT d.doc FROM documents d JOIN originals o ON d.doc=o.doc GROUP BY d.doc HAVING count(*)=json_array_length(o.lengths))"
-                )[0][0]
-            save(folder, report)
+        with g.writer.reuse_decisions(memo):
+            g.ingest(
+                part,
+                doc=doc,
+                chunk=chunk,
+                location=(original, pos),
+                data=data,
+                defer_neighborhoods=width > 1,
+            )
+        report["remaining"] -= 1
+        report["last_doc"] = doc
+        report["last_chunk"] = chunk
+        report["usage"] = (
+            dict(g.writer.llm.counts)
+            if isinstance(g.writer.llm, CappedModel)
+            else read(folder / "usage.json")
+        )
+        if report["remaining"] % 10 == 0:
+            report["stored_chunks"] = g.store.rows("SELECT count(*) FROM documents")[0][0]
+            report["stored_articles"] = g.store.rows(
+                "SELECT count(*) FROM (SELECT d.doc FROM documents d JOIN originals o ON d.doc=o.doc GROUP BY d.doc HAVING count(*)=json_array_length(o.lengths))"
+            )[0][0]
+        save(folder, report)
     for d in docs:
         body = "".join(
             r[0]
@@ -209,26 +307,37 @@ def build(g, docs, args, report):
             for item in read(path)["rejected"]
         )
     )
-    g.index.refresh(10000)
+    if width > 1 and g.index.encoder:
+        g.index.refresh(10000, batch_size=256)
+    else:
+        g.index.refresh(10000)
     if g.store.rows("SELECT 1 FROM vector_jobs LIMIT 1"):
         raise RuntimeError("Index not ready")
     report["graph"] = snapshot(g)
 
 
 def evaluate(agent, traces, questions, folder, report, model):
-    results = []
-    for q in questions:
+    import copy
+
+    width = report.get("query_workers", 1)
+
+    def answer(q):
         path = folder / "answers" / (q.query_id + ".json")
         if not path.exists():
-            traces.clear()
+            local = copy.copy(agent)
+            local_traces = []
+            local.on_trace = local_traces.append if width > 1 else traces.append
+            if width == 1:
+                traces.clear()
+                local_traces = traces
             start = time.perf_counter()
-            reply = agent.chat(
+            reply = local.chat(
                 q.query
                 + "\nVerify each relevant article by calling read_source on its original S source ID. Return only a short answer in English followed by [R#] citations. If the sources do not establish the answer, return Insufficient information."
             )
             if model.blocked:
                 raise BudgetError("Global budget or endpoint failure")
-            result = score(agent.memory, q, reply, traces[-1])
+            result = score(agent.memory, q, reply, local_traces[-1])
             result["seconds"] = time.perf_counter() - start
             ranks = chunk_baseline(agent.memory, q)
             result["gold_chunk_ranks_at_5"] = ranks
@@ -236,27 +345,32 @@ def evaluate(agent, traces, questions, folder, report, model):
                 mean(rank is not None for rank in ranks) if ranks else None
             )
             write(path, result)
-        results.append(read(path))
-        report.update(
-            answered=len(results),
-            usage=read(folder / "usage.json"),
-            terminations=dict(Counter(r["termination"] for r in results)),
-        )
-        report["metrics"] = {}
-        for t in ["all", *sorted(set(r["type"] for r in results))]:
-            group = [r for r in results if t == "all" or r["type"] == t]
-            stats = report["metrics"][t] = dict(n=len(group))
-            for key in (
-                "exact",
-                "cited_recall",
-                "cited_sentence_recall",
-                "gold_span_coverage",
-                "chunk_recall_at_5",
-                "seconds",
-            ):
-                values = [r[key] for r in group if r[key] is not None]
-                stats[key] = mean(values) if values else None
-        save(folder, report)
+        return read(path)
+
+    results = []
+    with ThreadPoolExecutor(width) as pool:
+        for result in pool.map(answer, questions):
+            results.append(result)
+            report.update(
+                answered=len(results),
+                usage=read(folder / "usage.json"),
+                terminations=dict(Counter(r["termination"] for r in results)),
+            )
+            report["metrics"] = {}
+            for t in ["all", *sorted(set(r["type"] for r in results))]:
+                group = [r for r in results if t == "all" or r["type"] == t]
+                stats = report["metrics"][t] = dict(n=len(group))
+                for key in (
+                    "exact",
+                    "cited_recall",
+                    "cited_sentence_recall",
+                    "gold_span_coverage",
+                    "chunk_recall_at_5",
+                    "seconds",
+                ):
+                    values = [r[key] for r in group if r[key] is not None]
+                    stats[key] = mean(values) if values else None
+            save(folder, report)
 
 
 def main():
@@ -265,6 +379,8 @@ def main():
     p.add_argument("--model", default=os.getenv("MCS_MODEL"))
     p.add_argument("--base-url", default=os.getenv("MCS_BASE_URL"))
     p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--resolve-workers", type=int, default=1)
+    p.add_argument("--query-workers", type=int, default=1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--count", type=int, default=200)
     p.add_argument("--chunk", type=int, default=1400)
@@ -275,7 +391,10 @@ def main():
         not args.model
         or not args.base_url
         or not os.getenv("MCS_API_KEY")
-        or min(args.workers, args.chunk, args.count, args.cap) < 1
+        or min(
+            args.workers, args.resolve_workers, args.query_workers, args.chunk, args.count, args.cap
+        )
+        < 1
     ):
         p.error("Set MCS_API_KEY, endpoint, model and positive limits")
     docs, queries = MultiHopDataLoader().load()
@@ -304,9 +423,12 @@ def main():
         seed=args.seed,
         model=args.model,
         cap=args.cap,
+        workers=args.workers,
+        resolve_workers=args.resolve_workers,
+        query_workers=args.query_workers,
     )
     model = CappedModel(args)
-    meter = Meter(Embedding(timeout=60))
+    meter = CachedMeter(Embedding(timeout=60))
     traces = []
     agent = create_agent(
         str(folder / "graph.db"),

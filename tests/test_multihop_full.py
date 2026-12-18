@@ -31,7 +31,7 @@ def test_full_budget_reservation(tmp_path, monkeypatch):
 
 
 def test_full_build_readback_and_no_repeat(tmp_path, monkeypatch):
-    args = SimpleNamespace(folder=tmp_path, chunk=1400, workers=2)
+    args = SimpleNamespace(folder=tmp_path, chunk=1400, workers=2, resolve_workers=2)
     (tmp_path / "cache").mkdir()
     (tmp_path / "answers").mkdir()
     write(tmp_path / "usage.json", {})
@@ -87,3 +87,79 @@ def test_transient_windows_reader_lock():
     tmp.replace.side_effect = [PermissionError(), None]
     replace_checkpoint(tmp, "report.json")
     assert tmp.replace.call_count == 2
+
+
+def test_recheck_changed_candidates(tmp_path):
+    with_graph = Graph(tmp_path / "choices.db")
+    try:
+        writer = with_graph.writer
+        writer.llm = Mock()
+        writer.ask = Mock(return_value={"matches": {"a": "k0"}})
+        memo = {}
+        groups = [{"id": "a", "item": "甲", "candidates": {"E1": ["甲"]}}]
+        with writer.reuse_decisions(memo):
+            assert writer.choose(groups) == {"a": "E1"}
+        with writer.reuse_decisions(memo):
+            assert writer.choose(groups) == {"a": "E1"}
+            assert writer.ask.call_count == 1
+            groups[0]["candidates"]["E2"] = ["甲"]
+            writer.choose(groups)
+            assert writer.ask.call_count == 2
+    finally:
+        with_graph.shutdown()
+
+
+def test_parallel_waves_keep_each_document_order():
+    from bench.multihop_rag.full_eval import batches
+
+    jobs = [(n, d) for d in "abcd" for n in range(4)]
+    waves = list(batches(jobs, 3))
+    assert all(len(wave) == len({doc for _, doc in wave}) for wave in waves)
+    for doc in "abcd":
+        assert [n for wave in waves for n, d in wave if d == doc] == list(range(4))
+
+
+def test_parallel_questions_are_isolated(tmp_path):
+    import threading
+
+    barrier = threading.Barrier(2)
+
+    class Agent:
+        memory = Mock()
+
+        def chat(self, prompt):
+            barrier.wait(timeout=5)
+            ans = prompt.splitlines()[0]
+            self.on_trace(
+                ChatTrace(prompt, ans, termination="budget" if ans == "A" else "implicit")
+            )
+            return ans
+
+    (tmp_path / "answers").mkdir()
+    write(tmp_path / "usage.json", {})
+    a = Agent()
+    a.memory.search.return_value = ""
+    questions = [MultiHopQuery(k, k, "null_query") for k in "AB"]
+    report = {"query_workers": 2}
+    evaluate(a, [], questions, tmp_path, report, SimpleNamespace(blocked=False))
+    assert report["metrics"]["all"]["exact"] == 0.5
+    assert report["terminations"] == {"budget": 1, "implicit": 1}
+    assert not hasattr(a, "on_trace")
+
+
+def test_bulk_centers_then_final_views(tmp_path):
+    np = pytest.importorskip("numpy")
+    encoder = SimpleNamespace(
+        dim=2, fingerprint="fixture", encode=lambda texts: np.ones((len(texts), 2), dtype="<f4")
+    )
+    graph = Graph(tmp_path / "two-step.db", embedding=encoder)
+    try:
+        text, data = company()
+        graph.ingest(text, data=data, defer_neighborhoods=True)
+        assert graph.store.rows("SELECT count(*) FROM vectors WHERE hop IS NULL")[0][0] == 18
+        assert graph.store.rows("SELECT count(*) FROM vector_jobs")[0][0] == 20
+        graph.index.refresh(50, batch_size=256)
+        assert graph.store.rows("SELECT count(*) FROM vectors WHERE hop IS NOT NULL")[0][0] == 18
+        assert not graph.store.rows("SELECT * FROM vector_jobs")
+    finally:
+        graph.shutdown()
