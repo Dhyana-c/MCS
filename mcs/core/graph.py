@@ -6,13 +6,16 @@ import json
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from threading import RLock
 
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
+from . import audit, provenance
 from .index import Index
 from .ingest import EXTRACT, Writer, ranges
+from .revisions import Revisions
 
 query_context = ContextVar("query_context", default=("", ""))
 
@@ -48,13 +51,27 @@ def query_scope(goal, focus):
 
 class Graph:
     def __init__(
-        self, path, *, llm=None, budget=None, embedding=None, view_bytes=12000, auto_split=False
+        self,
+        path,
+        *,
+        llm=None,
+        budget=None,
+        embedding=None,
+        view_bytes=12000,
+        auto_split=False,
+        auto_revise=False,
+        trace_path=None,
     ):
         if view_bytes < 256:
             raise ValueError("view_bytes must be >= 256")
+        if trace_path and Path(trace_path).resolve() == Path(path).resolve():
+            raise ValueError("Use a separate trace database")
         self.auto_split = auto_split
+        self.trace_path = trace_path
+        self.auto_revise = auto_revise
         self.view_bytes = view_bytes
         self.store = Store(path)
+        self.revisions = Revisions(self)
         self.index = Index(self.store, embedding)
         self.index.hop_bytes = min(self.index.hop_bytes, view_bytes)
         self.budget = budget or RequestBudget()
@@ -63,8 +80,19 @@ class Graph:
 
     query_scope = staticmethod(query_scope)
 
+    def resolve_id(self, key):
+        seen = set()
+        while key not in seen:
+            seen.add(key)
+            row = self.store.rows("SELECT current FROM redirects WHERE old=?", key)
+            if not row:
+                return key
+            key = row[0][0]
+        raise ValueError("Cyclic historical ID")
+
     def graph_view(self, node_id="__seed_root__"):
         """Expose the existing Web graph contract without reverse traversal."""
+        node_id = self.resolve_id(node_id)
         root = node_id == "__seed_root__"
 
         def render(row):
@@ -117,8 +145,9 @@ class Graph:
         self.store.close()
 
     def ingest(self, text, **kwargs):
-        with self.lock, request_scope(self.budget):
+        with audit.recording(self.trace_path, "ingest"), self.lock, request_scope(self.budget):
             result = self.writer.ingest(text, **kwargs)
+            audit.emit("ingested", result=result)
             if self.auto_split and self.writer.llm and not result.get("duplicate"):
                 changed = set(result["entities"].values()) | set(result["facts"])
                 try:
@@ -131,14 +160,22 @@ class Graph:
                 self.index.refresh(16)
             return result
 
-    def ingest_document(self, text, doc, universe=REALITY, chunk_chars=2400):
+    def ingest_document(self, text, doc, universe=REALITY, chunk_chars=2400, *, version=None):
         if chunk_chars < 1 or not text.strip():
             raise ValueError("Invalid document")
-        with request_scope(self.budget):
-            return [
-                self.ingest(part, doc=doc, chunk=str(i), universe=universe)
-                for i, part in enumerate(ranges(text, chunk_chars))
-            ]
+        with audit.recording(self.trace_path, "document"), self.lock, request_scope(self.budget):
+            parts = list(ranges(text, chunk_chars))
+            original, doc = provenance.manifest(self.store, text, doc, universe, version, parts)
+            result = []
+            pos = 0
+            for i, part in enumerate(parts):
+                result.append(
+                    self.ingest(
+                        part, doc=doc, chunk=str(i), universe=universe, location=(original, pos)
+                    )
+                )
+                pos += len(part)
+            return result
 
     def learn(self, text, work_id=None):
         return json.dumps(self.ingest_document(text, None, work_id or REALITY), ensure_ascii=False)
@@ -152,11 +189,20 @@ class Graph:
                 FROM evidence e JOIN nodes n ON e.obj=n.id WHERE source=? LIMIT 120""",
                 source,
             )
+            pending = [
+                dict(r)
+                for r in self.store.rows(
+                    "SELECT rowid,raw,reason FROM pending WHERE source=? ORDER BY rowid LIMIT 16",
+                    source,
+                )
+            ]
             request = json.dumps(
-                {"source": doc["body"], "known": [dict(r) for r in known]}, ensure_ascii=False
+                {"source": doc["body"], "known": [dict(r) for r in known], "pending": pending},
+                ensure_ascii=False,
             )
             data = self.writer.ask(
-                EXTRACT + "\n只补抽原文明示且已有图遗漏的共有实体和归属事实。"
+                EXTRACT
+                + "\n只补抽原文明示且已有图遗漏的共有实体和归属事实。优先修复 pending 中缺失的端点，保留原 text 和 quote，不得捏造。"
                 "已有实体沿用其 ID。新实体使用局部 ID。不要生成事件，events 必须为空。",
                 request,
             )
@@ -175,6 +221,7 @@ class Graph:
                 universe=doc["universe"],
                 data=data,
                 supplement=True,
+                repair_rows=pending,
             )
 
     def _identity(self, key):
@@ -237,7 +284,9 @@ class Graph:
                     k,
                 )
             else:
-                table, col = ("events", "content") if category == "event" else ("documents", "body")
+                table, col = (
+                    ("active_events", "content") if category == "event" else ("documents", "body")
+                )
                 rows = self.store.rows(
                     f"SELECT id FROM {table} WHERE universe=? AND instr(lower({col}),lower(?)) ORDER BY id LIMIT ?",
                     universe,
@@ -271,6 +320,9 @@ class Graph:
             for pos, r in enumerate(rows):
                 matches[r[0]] += 1 / (60 + pos)
         keys = sorted(matches, key=lambda key: (-matches[key], key))[offset:k]
+        audit.emit(
+            "candidates", query=query, mode=mode, kind=kind, ranked=[(k, matches[k]) for k in keys]
+        )
         lines = []
         for key in keys:
             if key.startswith("S"):
@@ -291,6 +343,7 @@ class Graph:
 
     def associate(self, seed_id, limit=None, offset=0, complete=False):
         goal, focus = query_context.get()
+        seed_id = self.resolve_id(seed_id)
         # The agent always receives a single indivisible center and its whole
         # neighborhood. Explicit paging remains available to non-agent callers.
         if goal or (limit is None and not offset):
@@ -321,6 +374,7 @@ class Graph:
         return "\n".join(lines) or "(无)"
 
     def find_path(self, source_id, target_id, max_hops=6):
+        source_id, target_id = self.resolve_id(source_id), self.resolve_id(target_id)
         a, b = self.store.node(source_id), self.store.node(target_id)
         if a["universe"] != b["universe"]:
             return "(无)"
@@ -328,7 +382,7 @@ class Graph:
         return " → ".join(display(self.store.node(k)) for k in path) if path else "(有界探索未找到)"
 
     def events_for(self, entity_id, limit=5):
-        rows = self.store.sample_events(entity_id, limit)
+        rows = self.store.sample_events(self.resolve_id(entity_id), limit)
         if not rows:
             return "(无)"
         return "[随机样本，不代表全部或最近事件]\n" + "\n".join(
@@ -347,6 +401,7 @@ class Graph:
         reverse=False,
     ):
         limit, offset = bounds(limit, offset)
+        refs = [self.resolve_id(k) for k in refs]
         rows = self.store.timeline(universe, refs, start, end, clock, limit + 1, offset, reverse)
         return page(
             [f"[id:{r['id']}] {r['raw']} {r['content']}" + self._identity(r["id"]) for r in rows],
@@ -362,8 +417,26 @@ class Graph:
         )
         return "\n".join(f"[id:{r[0]}] {r[1]} {r[2][:300]}" for r in rows) or "(无)"
 
-    def read_source(self, node_id, offset=0, limit=5):
+    def evidence(self, node_id, offset=0, limit=5):
         limit, offset = bounds(limit, offset)
+        if node_id.startswith(("E", "F")):
+            node_id = self.resolve_id(node_id)
+        return provenance.evidence(self.store, node_id, limit, offset)
+
+    def read_source(
+        self, node_id, offset=0, limit=5, *, scope=None, before=100, after=100, start=0
+    ):
+        limit, offset = bounds(limit, offset)
+        if scope != "lineage" and node_id.startswith(("E", "F")):
+            node_id = self.resolve_id(node_id)
+        if scope:
+            if scope == "lineage":
+                return json.dumps(
+                    self.revisions.history(node_id, limit, offset), ensure_ascii=False
+                )
+            return provenance.render(
+                self.store, node_id, scope, min(limit, 5), offset, before, after, start
+            )
         if node_id.startswith("S"):
             rows = self.store.rows("SELECT id,doc,chunk,body FROM documents WHERE id=?", node_id)
         else:

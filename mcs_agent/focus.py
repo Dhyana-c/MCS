@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import groupby
 
+from mcs.core import audit
 from mcs.core.request_budget import (
     BudgetError,
     RequestBudget,
@@ -120,6 +121,7 @@ class QueryState:
     presented: dict[str, int] = field(default_factory=dict)
     stalled: int = 0
     events: list[ContextEvent] = field(default_factory=list)
+    revisions: dict[str, str] = field(default_factory=dict)
     open_questions: dict[str, None] = field(default_factory=dict)
 
     def update(self, args):
@@ -201,11 +203,16 @@ class QueryState:
         return f"{ref or '目录'} offset={start} size={len(text)}\n" + text[start : start + 3000]
 
     def execute(self, agent, call, traces):
-        fn = call["function"]
-        name = fn["name"]
-        raw = fn.get("arguments") or "{}"
+        name, raw = "invalid", {}
         cache_key = None
         try:
+            if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                raise ValueError("请提供有效工具调用")
+            fn = call["function"]
+            if not isinstance(fn.get("name"), str):
+                raise ValueError("缺少工具名")
+            name = fn["name"]
+            raw = fn.get("arguments") or "{}"
             args = json.loads(raw) if isinstance(raw, str) else dict(raw)
             if not isinstance(args, dict):
                 raise ValueError("需要 JSON 对象")
@@ -218,6 +225,25 @@ class QueryState:
             if atomic and self.incoming:
                 raise ValueError("每轮只能展开一个节点，其他节点请下一轮读取")
             self.update(args)
+            if name == "revise" and name in agent.dispatch:
+                if len(self.revisions) >= 2:
+                    raise ValueError("本轮修正建议已满")
+                refs = args.pop("evidence", [])
+                if not isinstance(refs, list) or not 1 <= len(refs) <= 16:
+                    raise ValueError("需要 read_source 的 R 编号")
+                sources = []
+                for ref in refs:
+                    rec = self.records.get(ref)
+                    match = (
+                        re.match(r"\[id:(S[0-9a-f]+)\]", rec.text)
+                        if rec and rec.label.startswith("read_source ")
+                        else None
+                    )
+                    if not match:
+                        raise ValueError("请先读取对应原文并引用有效 R 编号")
+                    sources.append(match[1])
+                args["sources"] = sources
+                args["run_id"] = audit.run_id()
             if name == "read_source":
                 cache_key = json.dumps(args, ensure_ascii=False, sort_keys=True)
             if cache_key in self.cache:
@@ -251,6 +277,9 @@ class QueryState:
         ref = f"R{len(self.records) + 1}"
         rec = Record(self.focus, label, result)
         self.records[ref] = rec
+        audit.emit("tool", ref=ref, focus=self.focus, name=name, arguments=raw, result=result)
+        if name == "revise" and name in agent.dispatch and re.fullmatch("M[0-9a-f]{32}", result):
+            self.revisions[result] = "pending"
         if not result.startswith("[error]"):
             if atomic:
                 rec.atomic = True
@@ -498,12 +527,19 @@ def projections(state, tools, budget):
 
 
 def run_focus(agent, question: str, budget: RequestBudget) -> str:
+    with audit.recording(getattr(agent.memory, "trace_path", None), "query"):
+        return _run_focus(agent, question, budget)
+
+
+def _run_focus(agent, question, budget):
     start = time.perf_counter()
     state = QueryState(attention=Attention(question))
     llms = []
     traces = []
     schemas = focus_tools(agent.schemas)
     system = agent._build_system(agent._fetch_summary()) + POLICY
+    if "revise" in agent.dispatch:
+        system += "\n发现明确抽取错误或重复实体时，分别用 read_source 读取原文（每次 limit=1），以 R 编号调用 revise 提议纠错。原文冲突时保留分歧。提交后按原文回答，不要声称已完成永久修改。"
     reply = "（证据不足，无法完成本次查询。）"
     stop = "forced"
     followup = False
@@ -576,6 +612,23 @@ def run_focus(agent, question: str, budget: RequestBudget) -> str:
                             "auto_restore" if not omitted else "partial_restore", detail=ref
                         )
                     )
+                audit.emit(
+                    "round",
+                    turn=turn,
+                    messages=messages,
+                    tools=menu,
+                    visible=answer.content,
+                    calls=answer.tool_calls,
+                    spent=ledger.spent,
+                    focus=state.focus,
+                    projected_refs=dict(state.presented),
+                    incoming=state.incoming,
+                    usage=vars(answer.trace.token_usage)
+                    if answer.trace
+                    and answer.trace.token_usage
+                    and hasattr(answer.trace.token_usage, "__dict__")
+                    else None,
+                )
                 if answer.trace:
                     llms.append(answer.trace)
                 if not final and not answer.tool_calls:
@@ -619,6 +672,16 @@ def run_focus(agent, question: str, budget: RequestBudget) -> str:
         dict.fromkeys(ref for ref in re.findall(r"\[(R\d+)\]", reply) if ref in state.records)
     )
     reply = re.sub(r"\[(R\d+)\]", lambda m: m[0] if m[1] in state.records else "[无效引用]", reply)
+    if stop in ("implicit", "finalized"):
+        with request_scope(budget) as review_budget:
+            review_budget.spent = max(review_budget.spent, ledger.spent)
+            for key in state.revisions:
+                try:
+                    state.revisions[key] = agent.memory.revisions.review(key)
+                except Exception as exc:
+                    audit.emit("review_failed", revision=key, error=type(exc).__name__)
+                    logger.warning("Revision %s deferred: %s", key, type(exc).__name__)
+    audit.emit("answer", reply=reply, termination=stop, used=used, revisions=state.revisions)
     if agent.on_trace:
         try:
             trace = ChatTrace(
@@ -631,6 +694,8 @@ def run_focus(agent, question: str, budget: RequestBudget) -> str:
                 stop,
                 used,
             )
+            trace.run_id = audit.run_id()
+            trace.revisions = state.revisions
             trace.evidence = {ref: state.records[ref].text for ref in used}
             agent.on_trace(trace)
         except Exception:

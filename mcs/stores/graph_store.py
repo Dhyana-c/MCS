@@ -146,6 +146,24 @@ class Store:
                 raise ValueError(
                     "Expected a new or MCS graph database; use create_agent for plugin databases"
                 )
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS originals(
+                    id TEXT PRIMARY KEY, universe TEXT, name TEXT, version TEXT, doc TEXT,
+                    hash TEXT, body TEXT, lengths TEXT, UNIQUE(universe,doc));
+                CREATE TABLE IF NOT EXISTS source_locations(
+                    source TEXT PRIMARY KEY REFERENCES documents, original TEXT REFERENCES originals, pos INTEGER);
+                CREATE TABLE IF NOT EXISTS source_runs(
+                    source TEXT REFERENCES documents, run TEXT, PRIMARY KEY(source,run));
+                CREATE TABLE IF NOT EXISTS revisions(
+                    id TEXT PRIMARY KEY, target TEXT, operation TEXT, proposal TEXT, fingerprint TEXT,
+                    status TEXT, review TEXT, journal TEXT, run_id TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP);
+                CREATE TABLE IF NOT EXISTS revision_objects(revision TEXT REFERENCES revisions,obj TEXT,PRIMARY KEY(revision,obj));
+                CREATE INDEX IF NOT EXISTS revision_by_object ON revision_objects(obj);
+                CREATE INDEX IF NOT EXISTS revision_target ON revisions(target);
+                CREATE TABLE IF NOT EXISTS redirects(old TEXT PRIMARY KEY, current TEXT);
+                CREATE VIEW IF NOT EXISTS active_events AS
+                    SELECT * FROM events WHERE id NOT IN (SELECT old FROM redirects);
+            """)
             self.db.execute("CREATE INDEX IF NOT EXISTS aliases_by_entity ON aliases(entity)")
             if "hop" not in {r[1] for r in self.db.execute("PRAGMA table_info(vectors)")}:
                 with self.write() as db:
@@ -242,7 +260,7 @@ class Store:
             raise ValueError("Expected an entity ID")
         return self.rows(
             """SELECT e.* FROM (
-                 SELECT event FROM event_refs WHERE obj=? ORDER BY random() LIMIT ?
+                 SELECT event FROM event_refs WHERE obj=? AND event NOT IN (SELECT old FROM redirects) ORDER BY random() LIMIT ?
                ) sample JOIN events e ON e.id=sample.event
                WHERE e.universe=?""",
             entity_id,
@@ -261,7 +279,7 @@ class Store:
         offset=0,
         reverse=False,
     ):
-        sql = "SELECT * FROM events WHERE universe=? AND clock=?"
+        sql = "SELECT * FROM active_events WHERE universe=? AND clock=?"
         params = [universe, clock]
         for key in set(refs):
             sql += " AND id IN (SELECT event FROM event_refs WHERE obj=?)"

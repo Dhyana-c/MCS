@@ -109,6 +109,8 @@ class AgentConfig:
     embedding: Embedding | None = None
     view_bytes: int = 12000
     auto_split: bool = False
+    auto_revise: bool = False
+    trace_path: str | None = None
     allow_learn: bool = True
     storage: str | None = None
 
@@ -164,6 +166,8 @@ class AgentConfig:
             if data.get("embedding")
             else None,
             auto_split=data.get("auto_split", False),
+            auto_revise=data.get("auto_revise", False),
+            trace_path=data.get("trace_path"),
             allow_learn=data.get("allow_learn", True),
             request_budget=(
                 RequestBudget(**data["request_budget"])
@@ -236,6 +240,8 @@ class AgentBuilder:
                     budget=budget,
                     view_bytes=cfg.view_bytes,
                     auto_split=cfg.auto_split,
+                    trace_path=cfg.trace_path,
+                    auto_revise=cfg.auto_revise,
                 )
             else:
                 memory.set_embedding(cfg.embedding)
@@ -343,6 +349,8 @@ def create_agent(
     embedding: Embedding | None = None,
     thinking: str | None = None,
     auto_split: bool = False,
+    auto_revise: bool = False,
+    trace_path: str | None = None,
     view_bytes: int = 12000,
     allow_learn: bool | None = None,
     budget: RequestBudget | None = None,
@@ -388,6 +396,8 @@ def create_agent(
         embedding=embedding,
         thinking=thinking,
         auto_split=auto_split,
+        auto_revise=auto_revise,
+        trace_path=trace_path,
         allow_learn=writable,
         view_bytes=view_bytes,
         mcs_config=mcs_config,

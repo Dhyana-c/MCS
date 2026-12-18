@@ -75,11 +75,24 @@ def main():
             "maintain",
             "reindex",
             "supplement",
+            "history",
+            "undo",
+            "review",
+            "source",
+            "replay",
         ],
     )
     p.add_argument("value", nargs="?")
     p.add_argument("--db", default="memory.db")
     p.add_argument("--vectors", action="store_true")
+    p.add_argument(
+        "--auto-revise",
+        action="store_true",
+        help="Allow source-backed, independently reviewed edits",
+    )
+    p.add_argument("--trace-db", help="Opt in to local recording of query, source and model text")
+    p.add_argument("--version")
+    p.add_argument("--html", type=Path, help="Export replay or history to a new local HTML file")
     p.add_argument(
         "--auto-split", action="store_true", help="Review pressure after writes (extra model calls)"
     )
@@ -101,26 +114,62 @@ def main():
     )
     args = p.parse_args()
     encoder = Embedding() if args.vectors or args.action == "reindex" else None
+    if args.action == "replay":
+        from .core.audit import replay
+
+        if not args.trace_db or not Path(args.trace_db).is_file() or not args.value:
+            p.error("Specify a trace database and run ID")
+        if args.html:
+            from .core.inspection import timeline
+
+            html = timeline(args.value, replay(args.trace_db, args.value))
+            with args.html.open("x", encoding="utf-8") as out:
+                out.write(html)
+            return
+        for entry in replay(args.trace_db, args.value):
+            print(json.dumps(entry, ensure_ascii=False))
+        return
     if args.action == "demo":
         demo(encoder)
         return
     if args.limit < 1 or args.turns < 1 or args.split_rounds < 1:
         p.error("Positive limit and turns required")
-    if args.action in ("ingest", "query", "evaluate", "supplement") and not args.value:
+    if (
+        args.action
+        in ("ingest", "query", "evaluate", "supplement", "history", "undo", "review", "source")
+        and not args.value
+    ):
         p.error("Missing file, query or source ID")
     if args.action not in ("ingest", "evaluate") and not Path(args.db).is_file():
         p.error("Database not found")
     if storage_layout(args.db) == "plugin" and args.action in (
         "plan",
+        "history",
+        "undo",
+        "review",
+        "source",
         "reindex",
         "maintain",
         "supplement",
     ):
         p.error("插件库请使用其原生维护接口。查询和写入会自动识别存储。")
-    if args.action in ("plan", "reindex"):
+    if args.action in ("plan", "reindex", "history", "undo", "source"):
         graph = Graph(args.db, embedding=encoder)
         try:
-            if args.action == "plan":
+            if args.action == "history":
+                if args.html:
+                    from .core.inspection import lineage
+
+                    with args.html.open("x", encoding="utf-8") as out:
+                        out.write(lineage(graph, args.value))
+                else:
+                    print(json.dumps(graph.revisions.history(args.value), ensure_ascii=False))
+            elif args.action == "undo":
+                graph.revisions.undo(args.value)
+                print("undone", args.value)
+            elif args.action == "source":
+                print(graph.read_source(args.value, scope="context", limit=args.limit))
+            elif args.action == "plan":
                 print(json.dumps(graph.maintain(args.limit), ensure_ascii=False))
             else:
                 graph.index.rebuild()
@@ -151,6 +200,8 @@ def main():
         api_key=key,
         embedding=encoder,
         auto_split=args.auto_split,
+        auto_revise=args.auto_revise,
+        trace_path=args.trace_db,
         budget=budget,
         on_trace=traces.append,
         max_turns=args.turns,
@@ -158,10 +209,16 @@ def main():
     graph = agent.memory
     try:
         with request_scope(budget) as ledger:
-            if args.action == "ingest":
+            if args.action == "review":
+                print(graph.revisions.review(args.value))
+            elif args.action == "ingest":
                 file = Path(args.value)
                 print(
-                    json.dumps(graph.ingest_document(file.read_text(encoding="utf-8"), file.name))
+                    json.dumps(
+                        graph.ingest_document(
+                            file.read_bytes().decode("utf-8"), file.name, version=args.version
+                        )
+                    )
                 )
             elif args.action == "query":
                 print(agent.chat(args.value))
@@ -169,6 +226,8 @@ def main():
                     json.dumps(
                         {
                             "termination": traces[-1].termination,
+                            "run_id": traces[-1].run_id,
+                            "revisions": traces[-1].revisions,
                             "tokens": traces[-1].total_tokens,
                             "rounds": token_breakdown(traces[-1]),
                             "evidence": traces[-1].evidence,

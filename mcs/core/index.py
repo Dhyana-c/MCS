@@ -177,6 +177,11 @@ class Index:
                 for job, view, signature, size in pending:
                     obj = job["obj"]
                     # Recheck the snapshot after HTTP, without holding a DB lock during inference.
+                    if (
+                        view is not None
+                        and not db.execute("SELECT 1 FROM nodes WHERE id=?", (obj,)).fetchone()
+                    ):
+                        continue
                     if view is not None and (
                         self.neighborhood(obj) != view
                         or db.execute(
@@ -208,7 +213,9 @@ class Index:
         with self.store.write() as db:
             db.execute("UPDATE vectors SET model='', hop_hash=NULL")
             db.execute("INSERT OR IGNORE INTO vector_jobs SELECT id,universe,kind FROM nodes")
-            db.execute("INSERT OR IGNORE INTO vector_jobs SELECT id,universe,'event' FROM events")
+            db.execute(
+                "INSERT OR IGNORE INTO vector_jobs SELECT id,universe,'event' FROM active_events"
+            )
             db.execute(
                 "INSERT OR IGNORE INTO vector_jobs SELECT id,universe,'chunk' FROM documents"
             )
@@ -256,7 +263,7 @@ class Index:
                 """SELECT v.obj,v.vec,
                 CASE WHEN j.obj IS NULL THEN v.hop END FROM vectors v
                 LEFT JOIN vector_jobs j ON j.obj=v.obj
-                WHERE v.universe=? AND v.kind=? AND v.model=? ORDER BY v.obj""",
+                WHERE v.obj NOT IN (SELECT old FROM redirects) AND v.universe=? AND v.kind=? AND v.model=? ORDER BY v.obj""",
                 *key,
             )
             if not rows:
