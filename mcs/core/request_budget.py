@@ -19,17 +19,18 @@ class TooLarge(BudgetError):
 
 @dataclass(frozen=True)
 class RequestBudget:
-    window: int = 32768
+    window: int = 50000
     output: int = 4096
     margin: int = 1024
     total: int = 262144
     strict: bool = True
     counter: Callable[[dict], int] | None = None
+    working: int = 50000
 
     def __post_init__(self):
         if min(self.window, self.output, self.total) <= 0 or self.margin < 0:
             raise ValueError("Invalid request limits")
-        if self.window <= self.output + self.margin:
+        if min(self.window, self.working) <= self.output + self.margin:
             raise ValueError("No room for input")
 
     def cost(self, payload: dict) -> int:
@@ -60,11 +61,25 @@ class Ledger:
 
     def check(self, payload: dict, *, charge: bool = False) -> int:
         cost = self.config.cost(payload)
+        if _working.get() and cost + self.config.margin > self.config.working:
+            raise TooLarge("请求超出日常工作预算")
         if self.spent + cost > self.config.total:
             raise TooLarge("查询累计预算已用尽")
         if charge:
             self.spent += cost
         return cost
+
+
+_working = ContextVar("mcs_working", default=False)
+
+
+@contextmanager
+def working_scope(enabled=True):
+    token = _working.set(enabled)
+    try:
+        yield
+    finally:
+        _working.reset(token)
 
 
 _current: ContextVar[Ledger | None] = ContextVar("mcs_budget", default=None)

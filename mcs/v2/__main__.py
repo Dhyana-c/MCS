@@ -79,15 +79,20 @@ def main():
     p.add_argument("value", nargs="?")
     p.add_argument("--db", default="mcs-v2.db")
     p.add_argument("--vectors", action="store_true")
+    p.add_argument(
+        "--auto-split", action="store_true", help="Review pressure after writes (extra model calls)"
+    )
     p.add_argument("--model", default=os.getenv("MCS_MODEL"))
     p.add_argument("--provider", default="deepseek")
     p.add_argument("--thinking", choices=("enabled", "disabled"))
     p.add_argument("--base-url", default=os.getenv("MCS_BASE_URL"))
-    p.add_argument("--window", type=int, default=32768)
+    p.add_argument("--window", type=int, default=50000)
+    p.add_argument("--working", type=int, default=50000)
     p.add_argument("--output", type=int, default=4096)
     p.add_argument("--total", type=int, default=262144)
     p.add_argument("--turns", type=int, default=12)
     p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--split-rounds", type=int, default=1)
     p.add_argument(
         "--allow-estimate",
         action="store_true",
@@ -98,7 +103,7 @@ def main():
     if args.action == "demo":
         demo(encoder)
         return
-    if args.limit < 1 or args.turns < 1:
+    if args.limit < 1 or args.turns < 1 or args.split_rounds < 1:
         p.error("Positive limit and turns required")
     if args.action in ("ingest", "query", "evaluate", "supplement") and not args.value:
         p.error("Missing file, query or source ID")
@@ -125,7 +130,9 @@ def main():
     key = os.getenv("MCS_API_KEY", "")
     if not args.model or (not key and args.provider != "ollama"):
         p.error("Configure MCS_MODEL and MCS_API_KEY")
-    budget = RequestBudget(window=args.window, output=args.output, total=args.total, strict=False)
+    budget = RequestBudget(
+        window=args.window, working=args.working, output=args.output, total=args.total, strict=False
+    )
     traces = []
     agent = create_agent(
         args.db,
@@ -135,6 +142,7 @@ def main():
         base_url=args.base_url,
         api_key=key,
         embedding=encoder,
+        auto_split=args.auto_split,
         budget=budget,
         on_trace=traces.append,
         max_turns=args.turns,
@@ -163,7 +171,7 @@ def main():
             elif args.action == "evaluate":
                 evaluate(agent, Path(args.value), args.limit, traces)
             elif args.action == "maintain":
-                print(json.dumps(graph.maintain(args.limit, apply=True)))
+                print(json.dumps(graph.maintain(args.limit, apply=True, rounds=args.split_rounds)))
             else:
                 print(json.dumps(graph.supplement(args.value)))
             print(json.dumps({"task_tokens": ledger.spent, "write_calls": graph.writer.metrics}))

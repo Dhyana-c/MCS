@@ -55,6 +55,7 @@ class Attention:
     anchors: dict[str, str] = field(default_factory=dict)
     pending: dict[str, None] = field(default_factory=dict)
     reviewed: set[str] = field(default_factory=set)
+    pages: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
 
     def __post_init__(self):
         self.keywords = terms(self.question)
@@ -82,9 +83,19 @@ class Attention:
             keys = {(name, node) for node in ids}
         elif name == "restore":
             # Directory size changes on every call and does not indicate progress.
-            keys = {(name, args.get("ref"), int(args.get("offset", 0)))}
-            if args.get("ref"):
-                self.reviewed.add(args["ref"])
+            ref_id = args.get("ref")
+            offset = max(0, int(args.get("offset", 0)))
+            keys = {(name, ref_id, offset)}
+            if ref_id:
+                # Changing an offset inside an already returned page is not progress.
+                end = offset + len(result.partition("\n")[2])
+                covered = self.pages.setdefault(ref_id, [])
+                if any(a <= offset and end <= b for a, b in covered):
+                    keys.clear()
+                else:
+                    covered.append((offset, end))
+                if offset == 0:
+                    self.reviewed.add(ref_id)
         else:
             keys = {(name, result)}
         fresh = bool(keys - self.seen)

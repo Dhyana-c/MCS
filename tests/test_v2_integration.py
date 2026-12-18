@@ -358,3 +358,141 @@ def test_repeated_batches_offer_restore_before_forcing_answer():
         assert agent.chat("核实") == "已复核 [R1]"
     finally:
         agent.memory.shutdown()
+
+
+def test_one_hop_lifecycle_and_direction(tmp_path):
+    np = pytest.importorskip("numpy")
+
+    class Encoder:
+        dim = 2
+        fingerprint = "one-hop"
+
+        def encode(self, texts):
+            return np.array(
+                [[1, 0] if "员工0属于公司甲" in s or s == "query" else [0, 1] for s in texts],
+                dtype="<f4",
+            )
+
+    path = tmp_path / "hop.db"
+    g = Graph(path, embedding=Encoder())
+    try:
+        doc, data = company()
+        result = g.ingest(doc, data=data)
+        center = result["entities"]["C"]
+        employee = result["entities"]["0"]
+        universe = g.store.node(center)["universe"]
+
+        def scores(contextual):
+            return dict(
+                g.index.candidates(["query"], universe, "entity", 50, contextual=contextual)[0]
+            )
+
+        assert scores(False)[center] == 0
+        assert scores(True)[center] == pytest.approx(0.8)
+        assert "2024" not in g.index.neighborhood(employee)
+        assert g.store.rows("SELECT count(*) FROM vectors WHERE hop IS NOT NULL")[0][0] == 18
+        assert (
+            g.store.rows(
+                "SELECT count(*) FROM vectors WHERE kind IN ('chunk','event') AND hop IS NOT NULL"
+            )[0][0]
+            == 0
+        )
+        other = Graph(path)
+        try:
+            other.store.apply_cuts(other.propose(center))
+        finally:
+            other.shutdown()
+        assert [r[0] for r in g.store.rows("SELECT obj FROM vector_jobs")] == [center]
+        assert scores(True)[center] == 0
+        assert g.index.refresh() == 1
+        assert scores(True)[center] == 0 and scores(True)[employee] > 0
+        assert "员工0属于公司甲" not in g.associate(center)
+        assert "员工0属于公司甲" in g.associate(employee)
+        assert g.store.undo(center) == 5
+        assert g.index.refresh() == 1 and scores(True)[center] > 0
+        with g.store.write() as db:
+            db.execute("UPDATE nodes SET content='新描述' WHERE id=?", (employee,))
+        assert {r[0] for r in g.store.rows("SELECT obj FROM vector_jobs")} == {
+            employee,
+            *[r["id"] for r in g.store.outgoing(employee)],
+        }
+    finally:
+        g.shutdown()
+
+
+def test_embedding_snapshot_changed_during_request(graph):
+    np = pytest.importorskip("numpy")
+    doc, data = company()
+    center = graph.ingest(doc, data=data)["entities"]["C"]
+
+    class Changing:
+        dim = 2
+        fingerprint = "change"
+        changed = False
+
+        def encode(self, texts):
+            if not self.changed and any("entity 公司甲 " in t for t in texts):
+                self.changed = True
+                graph.store.apply_cuts(graph.propose(center))
+            return np.ones((len(texts), 2), dtype="<f4")
+
+    graph.index.encoder = Changing()
+    graph.index.refresh(1)
+    assert graph.store.rows("SELECT 1 FROM vector_jobs WHERE obj=?", center)
+    graph.index.refresh(5)
+    assert not graph.store.rows("SELECT 1 FROM vector_jobs")
+    assert "员工0属于公司甲" not in graph.index.neighborhood(center)
+
+
+def test_old_index_upgrade_is_idempotent(tmp_path):
+    import sqlite3
+
+    from mcs.v2.store import APP_ID, SCHEMA
+
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.executescript(f"PRAGMA application_id={APP_ID}; PRAGMA user_version=1;" + SCHEMA)
+    db.execute("INSERT INTO nodes VALUES('E1','u','entity','张三','描述','key')")
+    db.execute("INSERT INTO vectors VALUES('E1','u','entity','old',?)", (b"1234",))
+    db.commit()
+    db.close()
+    for _ in range(2):
+        g = Graph(path)
+        try:
+            assert tuple(g.store.rows("SELECT vec,hop FROM vectors")[0]) == (b"1234", None)
+            assert [r[0] for r in g.store.rows("SELECT obj FROM vector_jobs")] == ["E1"]
+        finally:
+            g.shutdown()
+
+
+def test_dense_corpus_title_beats_frequent_terms(graph):
+    from bench.v2_focus_trial import seed
+
+    ids = seed(graph, dense=True)
+    assert graph.store.rows("SELECT sum(length(body)) FROM documents")[0][0] > 250000
+    for name, source in zip(("苍松", "白鹭", "紫藤"), ids, strict=True):
+        result = graph.search(name + "档案 门位 核验编号", kind="chunk", limit=1)
+        assert source in result
+
+
+def test_auto_split_uses_reviewed_routes_and_preserves_events():
+    def review(p):
+        assert "approved" in p["messages"][0]["content"]
+        material = json.loads(p["messages"][-1]["content"])
+        return {"content": json.dumps({"approved": list(range(len(material)))})}
+
+    graph = Graph(
+        ":memory:",
+        llm=provider(review),
+        budget=RequestBudget(counter=counter),
+        auto_split=True,
+        view_bytes=550,
+    )
+    try:
+        doc, data = company(8)
+        r = graph.ingest(doc, data=data)
+        assert any(m["cuts"] for m in r["maintenance"].values())
+        assert len(graph.store.rows("SELECT id FROM events")) == 1
+        assert len(graph.store.outgoing(r["entities"]["C"], complete=True)) == 9
+    finally:
+        graph.shutdown()

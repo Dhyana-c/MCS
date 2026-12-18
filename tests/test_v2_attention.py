@@ -225,3 +225,117 @@ def test_old_exception_outranks_routine_results_within_focus():
     assert list(state.ranked_refs()) == ["R3", "R1", "R2"]
     state.keep["R2"] = None
     assert list(state.ranked_refs()) == ["R3", "R2", "R1"]
+
+
+def test_complete_new_node_displaces_history_and_can_be_restored():
+    from tests.v2_helpers import company
+
+    calls = []
+    traces = []
+
+    def respond(payload):
+        calls.append(payload)
+        i = len(calls)
+        if i == 1:
+            return action("search", query="旧焦点")
+        if i == 2:
+            return action("associate", seed_id=center, limit=1, focus_id="公司")
+        if i == 3:
+            return action("restore", ref="R2")
+        return {"content": "完成 [R2]"}
+
+    budget = RequestBudget(window=22000, working=9000, output=512, margin=256, counter=counter)
+    agent = create_agent(
+        ":memory:", llm=provider(respond), budget=budget, on_trace=traces.append, view_bytes=256
+    )
+    try:
+        doc, data = company(120)
+        center = agent.memory.ingest(doc, data=data)["entities"]["C"]
+        expected = agent.memory.associate(center)
+        assert len(expected) > 3000 and len(expected.splitlines()) == 122
+        agent.memory.search = lambda **kw: "旧焦点资料" * 800
+        assert agent.chat("公司人员") == "完成 [R2]"
+        for payload in calls[2:]:
+            message = payload["messages"][-1]["content"]
+            assert "旧焦点资料" not in message
+            node = json.loads(message.split("（JSON 数据）\n")[1])["node"]
+            assert node["text"] == expected and "next offset" not in expected
+        assert sum(e.kind == "node_admitted" for e in traces[0].context_events) == 2
+        assert any(e.kind == "reserve" for e in traces[0].context_events)
+        assert all(counter(p) + 768 <= 22000 for p in calls)
+    finally:
+        agent.memory.shutdown()
+
+
+def test_indivisible_node_larger_than_hard_window_never_sent():
+    calls = []
+
+    def respond(payload):
+        calls.append(payload)
+        return action("associate", seed_id="E1")
+
+    agent = create_agent(
+        ":memory:",
+        llm=provider(respond),
+        budget=RequestBudget(window=10000, output=512, margin=256, counter=counter),
+    )
+    agent.memory.associate = lambda **kw: "整组" * 6000
+    try:
+        assert "分裂节点" in agent.chat("读取")
+        assert len(calls) == 1
+    finally:
+        agent.memory.shutdown()
+
+
+def test_conclusion_switch_resolves_only_cited_topics():
+    state = QueryState()
+    state.attention.pending.update({"甲": None, "乙": None})
+    state.records["R1"] = Record("甲", "read_source {}", "甲仅在周三有效")
+    state.update(
+        {
+            "focus_id": "乙",
+            "conclude": {
+                "topic": "甲",
+                "answer": "甲有效",
+                "exception": "仅周三",
+                "evidence": ["R1"],
+            },
+        }
+    )
+    state.update({"conclude": {"topic": "乙", "answer": "乙有效", "evidence": ["R999"]}})
+    view = json.loads(state.project(2048))
+    assert view["focus"] == "乙" and view["pending"] == ["乙"]
+    assert view["conclusions"] == {
+        "甲": {"answer": "甲有效", "exception": "仅周三", "evidence": ["R1"]}
+    }
+    assert not state.ready_to_review()
+
+
+def test_multiple_nodes_cannot_replace_first_in_same_round():
+    def setup(g):
+        g.associate = lambda seed_id: seed_id + "完整邻域"
+
+    first = action("associate", seed_id="EA")
+    first["tool_calls"].extend(action("associate", seed_id="EB")["tool_calls"])
+    calls, _ = run_script([first, action("associate", seed_id="EB"), {"content": "完成"}], setup)
+    assert "EA完整邻域" in str(calls[1]) and "EB完整邻域" not in str(calls[1])
+    assert "EB完整邻域" in str(calls[2])
+
+
+def test_two_reads_of_one_source_do_not_close_other_topics():
+    def setup(graph):
+        graph.read_source = lambda **kw: "[id:S1] 第一份资料"
+        graph.search = lambda **kw: "第二份资料"
+
+    calls, trace = run_script(
+        [
+            action("read_source", node_id="S1"),
+            action("read_source", node_id="S1", limit=3),
+            action("read_source", node_id="S1", limit=4),
+            action("search", query="乙"),
+            {"content": "甲乙 [R1] [R4]"},
+        ],
+        setup,
+    )
+    assert "search" in [t["function"]["name"] for t in calls[3]["tools"]]
+    assert not any(e.kind == "auto_restore" for e in trace.context_events)
