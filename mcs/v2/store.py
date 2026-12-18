@@ -58,6 +58,31 @@ CREATE INDEX by_model ON vectors(model,universe,kind);
 """
 
 
+# A node has a single queue entry for both vector views. Edges affect only their
+# source, while editing a node also invalidates the views that refer to it.
+VECTOR_TRIGGERS = (
+    """
+CREATE TRIGGER IF NOT EXISTS vector_node AFTER INSERT ON nodes BEGIN
+ INSERT OR IGNORE INTO vector_jobs VALUES(NEW.id, NEW.universe, NEW.kind);
+END;""",
+    """
+CREATE TRIGGER IF NOT EXISTS vector_added AFTER INSERT ON adjacency BEGIN
+ INSERT OR IGNORE INTO vector_jobs SELECT id,universe,kind FROM nodes WHERE id=NEW.src;
+END;""",
+    """
+CREATE TRIGGER IF NOT EXISTS vector_removed AFTER DELETE ON adjacency BEGIN
+ INSERT OR IGNORE INTO vector_jobs SELECT id,universe,kind FROM nodes WHERE id=OLD.src;
+END;""",
+    """
+CREATE TRIGGER IF NOT EXISTS vector_content AFTER UPDATE OF name,content ON nodes BEGIN
+ INSERT OR IGNORE INTO vector_jobs SELECT id,universe,kind FROM nodes
+ WHERE id IN (SELECT src FROM adjacency WHERE dst=NEW.id);
+ DELETE FROM vectors WHERE obj=NEW.id;
+ INSERT OR IGNORE INTO vector_jobs VALUES(NEW.id, NEW.universe, NEW.kind);
+END;""",
+)
+
+
 def norm(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
@@ -94,6 +119,17 @@ class Store:
             elif app != APP_ID or self.db.execute("PRAGMA user_version").fetchone()[0] != 1:
                 raise ValueError("Expected a new or MCS v2 database; refusing migration in place")
             self.db.execute("CREATE INDEX IF NOT EXISTS aliases_by_entity ON aliases(entity)")
+            if "hop" not in {r[1] for r in self.db.execute("PRAGMA table_info(vectors)")}:
+                with self.write() as db:
+                    if "hop" not in {r[1] for r in db.execute("PRAGMA table_info(vectors)")}:
+                        db.execute("ALTER TABLE vectors ADD COLUMN hop BLOB")
+                        db.execute("ALTER TABLE vectors ADD COLUMN hop_hash TEXT")
+                        db.execute("ALTER TABLE vectors ADD COLUMN hop_bytes INTEGER")
+                        db.execute(
+                            "INSERT OR IGNORE INTO vector_jobs SELECT id,universe,kind FROM nodes"
+                        )
+                        for trigger in VECTOR_TRIGGERS:
+                            db.execute(trigger)
         except Exception:
             self.db.close()
             raise

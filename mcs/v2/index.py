@@ -6,7 +6,10 @@ import json
 import logging
 import time
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass
+
+from .store import digest
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +53,73 @@ class Index:
         self.encoder = encoder
         self.blocked_until = 0
         self.cache = {}
+        self.query_cache = OrderedDict()
+        self.revision = None
+        self.hop_bytes = 8000
+
+    def _sync(self):
+        revision = (self.store.db.total_changes, self.store.rows("PRAGMA data_version")[0][0])
+        if self.revision != revision:
+            self.cache.clear()
+            self.revision = revision
+
+    def query_vectors(self, texts):
+        if not self.encoder or not texts:
+            return None
+        model = self.encoder.fingerprint
+        unique = list(dict.fromkeys(texts))
+        result = {
+            s: self.query_cache[(model, digest(s))]
+            for s in unique
+            if (model, digest(s)) in self.query_cache
+        }
+        missing = [s for s in unique if s not in result]
+        if missing:
+            values = self._encode(missing)
+            if values is None:
+                return None
+            for text, vec in zip(missing, values, strict=True):
+                result[text] = vec
+                self.query_cache[(model, digest(text))] = vec.copy()
+                if len(self.query_cache) > 128:
+                    self.query_cache.popitem(last=False)
+        return [result[s] for s in texts]
+
+    def neighborhood(self, obj):
+        center = self.store.node(obj)
+        parts = [f"{center['kind']} {center['name']} {center['content']}"]
+        # Independent of pagination, UUID generation and insertion order.
+        for row in self.store.rows(
+            """SELECT n.kind,n.name,n.content FROM adjacency a
+                JOIN nodes n ON n.id=a.dst WHERE a.src=? ORDER BY n.kind,n.name,n.content""",
+            obj,
+        ):
+            parts.append(f"{row[0]} {row[1]} {row[2]}")
+        return "\n".join(parts)
+
+    def order_neighbors(self, rows, goal, focus):
+        """Rank only visible neighbors, before pagination. Never follow inbound arcs."""
+        if not rows or not self.encoder or not goal:
+            return rows
+        vectors = self.query_vectors([goal, focus or goal])
+        if vectors is None:
+            return rows
+        import numpy as np
+
+        original, current = vectors
+        weights = 0.4 * original + 0.6 * current
+        scores = {}
+        for i in range(0, len(rows), 500):
+            ids = [r["id"] for r in rows[i : i + 500]]
+            for key, blob in self.store.rows(
+                "SELECT obj,vec FROM vectors WHERE model=? AND obj IN ("
+                + ",".join("?" for _ in ids)
+                + ")",
+                self.encoder.fingerprint,
+                *ids,
+            ):
+                scores[key] = float(np.frombuffer(blob, dtype="<f4") @ weights)
+        return sorted(rows, key=lambda r: -scores.get(r["id"], -2))
 
     def _encode(self, texts):
         if not self.encoder or time.monotonic() < self.blocked_until:
@@ -64,32 +134,79 @@ class Index:
             return None
 
     def refresh(self, batches=1):
+        """One job per object. Edges never cause a second encoding of an unchanged V0."""
         if not self.encoder:
             return 0
         model = self.encoder.fingerprint
         count = 0
         for _ in range(batches):
-            jobs = self.store.rows("""SELECT j.*,coalesce(n.name||' '||n.content,e.content,d.body) AS text
+            jobs = self.store.rows(
+                """SELECT j.*,coalesce(n.name||' '||n.content,e.content,d.body) AS text,
+                v.vec,v.hop,v.hop_hash
                 FROM vector_jobs j LEFT JOIN nodes n ON j.obj=n.id LEFT JOIN events e ON j.obj=e.id
-                LEFT JOIN documents d ON j.obj=d.id LIMIT 16""")
+                LEFT JOIN documents d ON j.obj=d.id LEFT JOIN vectors v ON v.obj=j.obj AND v.model=?
+                ORDER BY j.rowid LIMIT 16""",
+                model,
+            )
             if not jobs:
                 break
-            vecs = self._encode([r["text"] for r in jobs])
-            if vecs is None:
-                break
+            inputs = {}
+            pending = []
+            for job in jobs:
+                obj = job["obj"]
+                if job["vec"] is None:
+                    inputs[obj, 0] = job["text"]
+                view = signature = size = None
+                if job["kind"] in ("entity", "fact"):
+                    view = self.neighborhood(obj)
+                    size = len(view.encode())
+                    if size <= self.hop_bytes:
+                        signature = digest("outgoing-v1", view)
+                        if not job["hop"] or signature != job["hop_hash"]:
+                            inputs[obj, 1] = view
+                pending.append((job, view, signature, size))
+            encoded = {}
+            keys = list(inputs)
+            for start in range(0, len(keys), 16):
+                group = keys[start : start + 16]
+                vectors = self._encode([inputs[k] for k in group])
+                if vectors is None:
+                    return count
+                encoded.update((k, v.tobytes()) for k, v in zip(group, vectors, strict=True))
             with self.store.write() as db:
-                for r, v in zip(jobs, vecs, strict=True):
+                for job, view, signature, size in pending:
+                    obj = job["obj"]
+                    # Recheck the snapshot after HTTP, without holding a DB lock during inference.
+                    if view is not None and (
+                        self.neighborhood(obj) != view
+                        or db.execute(
+                            "SELECT name||' '||content FROM nodes WHERE id=?", (obj,)
+                        ).fetchone()[0]
+                        != job["text"]
+                    ):
+                        continue
+                    if not db.execute("DELETE FROM vector_jobs WHERE obj=?", (obj,)).rowcount:
+                        continue
                     db.execute(
-                        "INSERT OR REPLACE INTO vectors VALUES(?,?,?,?,?)",
-                        (r["obj"], r["universe"], r["kind"], model, v.tobytes()),
+                        """INSERT OR REPLACE INTO vectors
+                        (obj,universe,kind,model,vec,hop,hop_hash,hop_bytes) VALUES(?,?,?,?,?,?,?,?)""",
+                        (
+                            obj,
+                            job["universe"],
+                            job["kind"],
+                            model,
+                            encoded.get((obj, 0), job["vec"]),
+                            encoded.get((obj, 1), job["hop"]) if signature else None,
+                            signature,
+                            size,
+                        ),
                     )
-                    db.execute("DELETE FROM vector_jobs WHERE obj=?", (r["obj"],))
-                    self.cache.pop((r["universe"], r["kind"], model), None)
                     count += 1
         return count
 
     def rebuild(self):
         with self.store.write() as db:
+            db.execute("UPDATE vectors SET model='', hop_hash=NULL")
             db.execute("INSERT OR IGNORE INTO vector_jobs SELECT id,universe,kind FROM nodes")
             db.execute("INSERT OR IGNORE INTO vector_jobs SELECT id,universe,'event' FROM events")
             db.execute(
@@ -97,13 +214,19 @@ class Index:
             )
         self.cache.clear()
 
-    def candidates(self, texts, universe, kind, k):
+    def candidates(self, texts, universe, kind, k, *, contextual=False, goal=None):
+        """Ingestion always uses V0. Querying blends V1 with the center's own V0."""
         if not texts or not self.encoder:
             return [[] for _ in texts]
+        self._sync()
         key = (universe, kind, self.encoder.fingerprint)
         if key not in self.cache:
             rows = self.store.rows(
-                "SELECT obj,vec FROM vectors WHERE universe=? AND kind=? AND model=?", *key
+                """SELECT v.obj,v.vec,
+                CASE WHEN j.obj IS NULL THEN v.hop END FROM vectors v
+                LEFT JOIN vector_jobs j ON j.obj=v.obj
+                WHERE v.universe=? AND v.kind=? AND v.model=? ORDER BY v.obj""",
+                *key,
             )
             if not rows:
                 return [[] for _ in texts]
@@ -111,18 +234,35 @@ class Index:
                 import numpy as np
             except ImportError:
                 return [[] for _ in texts]
-            matrix = np.frombuffer(b"".join(r["vec"] for r in rows), dtype="<f4").reshape(
+            matrix = np.frombuffer(b"".join(r[1] for r in rows), dtype="<f4").reshape(
                 len(rows), self.encoder.dim
             )
-            self.cache[key] = ([r["obj"] for r in rows], matrix)
-        ids, matrix = self.cache[key]
+            hop = None
+            if any(r[2] for r in rows):
+                hop = np.frombuffer(b"".join(r[2] or r[1] for r in rows), dtype="<f4").reshape(
+                    len(rows), self.encoder.dim
+                )
+            self.cache[key] = ([r[0] for r in rows], matrix, hop)
+        ids, matrix, hop = self.cache[key]
         output = []
         for begin in range(0, len(texts), 16):
             batch = texts[begin : begin + 16]
-            vectors = self._encode(batch)
+            vectors = self.query_vectors(batch) if contextual else self._encode(batch)
             if vectors is None:
                 output.extend([] for _ in batch)
                 continue
-            for scores in vectors @ matrix.T:
+            goal_vec = (
+                self.query_vectors([goal]) if contextual and goal and hop is not None else None
+            )
+            # The encoder can yield to a concurrent writer. Never serve the
+            # cached topology if it changed while waiting for the response.
+            self._sync()
+            if key not in self.cache:
+                return [[] for _ in texts]
+            for focus in vectors:
+                scores = matrix @ focus
+                if contextual and hop is not None:
+                    original = goal_vec[0] if goal_vec is not None else focus
+                    scores = 0.2 * scores + hop @ (0.5 * focus + 0.3 * original)
                 output.append([(ids[i], float(scores[i])) for i in (-scores).argsort()[:k]])
         return output

@@ -7,17 +7,27 @@ import json
 import logging
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import groupby
 
-from mcs.core.request_budget import BudgetError, RequestBudget, TooLarge, guard, request_scope
+from mcs.core.request_budget import (
+    BudgetError,
+    RequestBudget,
+    TooLarge,
+    guard,
+    request_scope,
+    working_scope,
+)
+from mcs_agent.attention import Attention, excerpt, terms
 from mcs_agent.llms import AnthropicAgentLLM, OpenAIAgentLLM
 from mcs_agent.trace import ChatTrace, ContextEvent, ToolCallTrace
 
 logger = logging.getLogger(__name__)
 
 POLICY = """
-工作材料是已执行工具的结果。read_sources 记录已读原文的焦点、引用和可选原文，复查用 restore(ref="R编号")，restored 是已复查编号。
+工作材料列出已执行的结果。切换搜索时可用 conclude 保存上一焦点结论及 R 引用。结论是待核笔记，不能替代原文。
+任务要求均满足且已完成必要复核时立即回答，不再重复工具。remaining_chars 是剩余长度，非偏移。复查从 offset=0 开始。search 可用 pending 列出待查焦点名，逐一用同名 focus_id 取证，完成时 done=true。跨焦点摘录仅供定位，省略处须查原文。read_sources 记录已读原文的焦点、引用和可选原文，复查用 restore(ref="R编号")，restored 是模型实际调用 restore 的编号。复核原文是程序提供的材料，不能声称自己已调用。若题目要求复查首份，按最早 read_source 的 R 编号调用 restore，offset=0。
 接着上轮继续，禁止重复已执行的相同搜索。原文预览中的 [id:S…] 要去掉 id: 和方括号作为 read_source 的 node_id。
 每轮只处理一个焦点，读完原文将结论和引用写入下一次调用的 note。可在工具参数中附 focus_id 切换子问题、note 保存简短进度、
 keep 保存要复核的已有证据编号，done=true 标记该焦点已解决。切换后旧材料会离开窗口。restore 可按 R 编号取回原文，
@@ -47,6 +57,18 @@ def focus_tools(schemas: list[dict]) -> list[dict]:
     )
     for tool in tools:
         props = tool["function"]["parameters"].setdefault("properties", {})
+        if tool["function"]["name"] == "search":
+            props["conclude"] = {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string"},
+                    "answer": {"type": "string"},
+                    "exception": {"type": "string"},
+                    "evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+                },
+                "required": ["topic", "answer", "evidence"],
+            }
+            props["pending"] = {"type": "array", "items": {"type": "string"}, "maxItems": 12}
         props.update(
             focus_id={"type": "string"},
             note={"type": "string"},
@@ -61,10 +83,14 @@ class Record:
     focus: str
     label: str
     text: str
+    display: str | None = None
+    atomic: bool = False
 
     def preview(self):
         # Only fold identical adjacent sentences in document views. restore offsets
         # always address the unmodified archive, including repeated sentences.
+        if self.display is not None:
+            return self.display
         if not self.label.startswith("read_source ") or '"node_id": "S' not in self.label:
             return self.text
         parts = re.split(r"(?<=[。！？.!?\n])", self.text)
@@ -82,24 +108,69 @@ class Record:
 class QueryState:
     focus: str = "main"
     notes: dict[str, str] = field(default_factory=dict)
+    queries: dict[str, str] = field(default_factory=dict)
+    conclusions: dict[str, dict] = field(default_factory=dict)
     records: dict[str, Record] = field(default_factory=dict)
     keep: dict[str, None] = field(default_factory=dict)
     recent: list[str] = field(default_factory=list)
-    seen: set[tuple] = field(default_factory=set)
+    incoming: str | None = None
+    attention: Attention = field(default_factory=Attention)
+    cache: dict[str, str] = field(default_factory=dict)
+    reviewing: list[str] = field(default_factory=list)
+    presented: dict[str, int] = field(default_factory=dict)
     stalled: int = 0
     events: list[ContextEvent] = field(default_factory=list)
     open_questions: dict[str, None] = field(default_factory=dict)
 
     def update(self, args):
+        conclusion = args.pop("conclude", None)
+        if isinstance(conclusion, dict):
+            topic = conclusion.get("topic", self.focus)
+            refs = conclusion.get("evidence")
+            answer = conclusion.get("answer")
+            if (
+                isinstance(topic, str)
+                and topic
+                and isinstance(answer, str)
+                and answer.strip()
+                and isinstance(refs, list)
+                and 0 < len(refs) <= 6
+                and all(
+                    isinstance(r, str)
+                    and r in self.records
+                    and self.records[r].text.strip() not in ("", "(无)")
+                    and not self.records[r].text.startswith("[error]")
+                    for r in refs
+                )
+            ):
+                topic = topic[:80]
+                self.conclusions.pop(topic, None)
+                self.conclusions[topic] = {
+                    "answer": answer[:240],
+                    "exception": str(conclusion.get("exception", ""))[:120],
+                    "evidence": refs,
+                }
+                self.attention.pending.pop(topic, None)
+                self.open_questions.pop(topic, None)
+                self.events.append(ContextEvent("conclude", detail=topic))
+            else:
+                self.events.append(ContextEvent("invalid_conclusion"))
         focus = str(args.pop("focus_id", "") or self.focus)[:80]
         if focus != self.focus:
             self.events.append(ContextEvent("focus", detail=focus))
             self.focus = focus
+        pending = args.pop("pending", [])
+        if isinstance(pending, list):
+            for item in pending[:12]:
+                if isinstance(item, str) and item.strip():
+                    self.attention.pending[item[:80]] = None
         note = args.pop("note", None)
         if args.pop("done", False) is True:
             self.open_questions.pop(focus, None)
+            self.attention.pending.pop(focus, None)
         else:
-            self.open_questions[focus] = None
+            if focus not in self.conclusions:
+                self.open_questions[focus] = None
         if isinstance(note, str):
             self.notes[focus] = note[:320]
         refs = args.pop("keep", [])
@@ -115,6 +186,15 @@ class QueryState:
             text = "\n".join(f"{r} {v.focus} {v.label}" for r, v in self.records.items())
         elif ref in self.records:
             text = self.records[ref].text
+            if text.startswith("[error]"):
+                return "[error] 该引用没有有效证据"
+            if self.records[ref].atomic:
+                if start:
+                    return "[error] 节点按整组恢复，不能使用字符偏移"
+                self.events.append(ContextEvent("restore", detail=ref))
+                return text
+            if start >= len(text):
+                return f"[error] 偏移超过记录长度 {len(text)}，复核首段用 offset=0"
             self.events.append(ContextEvent("restore", detail=ref))
         else:
             return "[error] 本次查询中没有该引用"
@@ -124,12 +204,28 @@ class QueryState:
         fn = call["function"]
         name = fn["name"]
         raw = fn.get("arguments") or "{}"
+        cache_key = None
         try:
             args = json.loads(raw) if isinstance(raw, str) else dict(raw)
             if not isinstance(args, dict):
                 raise ValueError("需要 JSON 对象")
+            atomic = (name == "associate" and hasattr(agent.memory, "query_scope")) or (
+                name == "restore"
+                and isinstance(args.get("ref"), str)
+                and args["ref"] in self.records
+                and self.records[args["ref"]].atomic
+            )
+            if atomic and self.incoming:
+                raise ValueError("每轮只能展开一个节点，其他节点请下一轮读取")
             self.update(args)
-            if name == "restore":
+            if name == "read_source":
+                cache_key = json.dumps(args, ensure_ascii=False, sort_keys=True)
+            if cache_key in self.cache:
+                original = self.cache[cache_key]
+                result = self.records[original].text
+                trace = ToolCallTrace(name, cache_key[:120], result[:120], 0, None)
+                self.events.append(ContextEvent("cache_hit", detail=original))
+            elif name == "restore":
                 result = self.restore(args)
                 trace = ToolCallTrace(name, str(args)[:120], result[:120], 0, None)
             else:
@@ -137,56 +233,201 @@ class QueryState:
                     **call,
                     "function": {**fn, "arguments": json.dumps(args, ensure_ascii=False)},
                 }
-                result, trace = agent._dispatch(cleaned)
+                if name == "search" and isinstance(args.get("query"), str):
+                    self.queries[self.focus] = args["query"]
+                scope = getattr(agent.memory, "query_scope", None)
+                with (
+                    scope(self.attention.question, self.queries.get(self.focus, self.focus))
+                    if scope
+                    else nullcontext()
+                ):
+                    result, trace = agent._dispatch(cleaned)
             if trace:
                 traces.append(trace)
             label = name + " " + json.dumps(args, ensure_ascii=False, sort_keys=True)[:160]
         except (KeyError, ValueError, TypeError, OverflowError) as exc:
             result = f"[error] {exc}"
             label = name
-        sig = (self.focus, label, result)
-        if sig not in self.seen and not result.startswith("[error]"):
-            self.stalled = 0
-        self.seen.add(sig)
         ref = f"R{len(self.records) + 1}"
-        self.records[ref] = Record(self.focus, label, result)
+        rec = Record(self.focus, label, result)
+        self.records[ref] = rec
+        if not result.startswith("[error]"):
+            if atomic:
+                rec.atomic = True
+                self.incoming = ref
+            if cache_key and result != "(无)":
+                canonical = next(
+                    (r for r in self.cache.values() if self.records[r].text == result), ref
+                )
+                self.cache.setdefault(cache_key, canonical)
+            if name == "learn":
+                self.cache.clear()
+            if name == "restore" and args.get("ref") and int(args.get("offset", 0)) == 0:
+                original = self.records[args["ref"]]
+                if original.label.startswith("read_source "):
+                    self.attention.reviewed.update(
+                        r for r in self.cache.values() if self.records[r].text == original.text
+                    )
+                if len(original.text) <= 3000 and original.label.startswith("read_source "):
+                    rec.display = result.partition("\n")[0] + "\n" + original.preview()
+            if name == "events_for":
+                rec.display = self.attention.sample(result)
+            if self.attention.observe(name, args, ref, rec, self.events):
+                self.stalled = 0
         self.recent.append(ref)
 
-    def project(self, limit):
+    def ready_to_review(self):
+        # An explicit review following multiple distinct source reads is a useful
+        # stopping point, not proof that every question has been answered.
+        return (
+            not self.attention.pending
+            and not self.incoming
+            and (
+                (
+                    len(self.attention.sources) >= 2
+                    and bool(self.attention.sources & self.attention.reviewed)
+                )
+                or (len(self.conclusions) >= 2 and not self.open_questions)
+            )
+        )
+
+    def chunk_results(self):
+        return bool(self.recent) and all(
+            self.records[r].label.startswith("search ") and "[id:S" in self.records[r].text
+            for r in self.recent
+        )
+
+    def prepare_review(self, *, final=False):
+        # Revisit earlier sources before combining distinct documents. Keep their
+        # original R handles so that citations still resolve to the entire text.
+        self.reviewing.clear()
+        refs = list(dict.fromkeys(self.cache.values()))
+        if len(refs) < 2:
+            return
+        candidates = [r for r in refs if final or r not in self.attention.reviewed]
+        self.reviewing = sorted(
+            candidates,
+            key=lambda r: (
+                r in self.keep,
+                r == refs[0],
+                self.attention.priority(r, self.records[r].focus, self.keep),
+            ),
+            reverse=True,
+        )[:4]
+
+    def ranked_refs(self):
         # Keep the latest observations, then explicitly protected evidence, then this focus.
-        keys = dict.fromkeys(
+        return dict.fromkeys(
             [
+                *self.reviewing,
                 *reversed(self.recent),
                 *reversed(self.keep),
-                *(key for key in reversed(self.records) if self.records[key].focus == self.focus),
+                *self.conclusions.get(self.focus, {}).get("evidence", []),
+                *sorted(
+                    (key for key, rec in self.records.items() if rec.focus == self.focus),
+                    key=lambda r: self.attention.priority(r, self.focus, self.keep),
+                    reverse=True,
+                ),
             ]
         )
+
+    def project(self, limit, keys=None):
+        self.presented.clear()
+        if keys is None:
+            keys = self.ranked_refs()
+        # Mandatory node data is outside the optional history cap. The adapter
+        # admits the complete serialized payload, including this data, or none.
+        node = {}
+        if self.incoming:
+            rec = self.records[self.incoming]
+            node = {"node": {"ref": self.incoming, "scope": rec.focus, "text": rec.text}}
         # A parallel search must leave a usable handle for each result.
         batch = []
         if len(self.recent) > 1 or limit == 0:
             for ref in self.recent:
                 rec = self.records[ref]
-                batch.append([ref, rec.focus, rec.text[:110]])
+                if not rec.atomic:
+                    batch.append([ref, rec.focus, rec.preview()[:110]])
         # A few short, complete source views can travel across focus changes.
         sources = {}
         for ref, rec in reversed(self.records.items()):
             if not rec.label.startswith("read_source ") or rec.focus in sources:
                 continue
             view = rec.preview() if limit >= 512 and ref not in self.recent else ""
-            sources[rec.focus] = [ref, view if len(view) <= 200 else ""]
+            sources[rec.focus] = [
+                ref,
+                view if len(view) <= 200 and ref not in self.reviewing else "",
+            ]
             if len(sources) == 4:
                 break
+        if limit == 0 and self.incoming:
+            return json.dumps(node, ensure_ascii=False)
+        if limit == 0:
+            return json.dumps(
+                {
+                    **node,
+                    "focus": self.focus,
+                    "latest_refs": [[r, s[:24], v[:60]] for r, s, v in batch],
+                    "pending": list(self.attention.pending)[:2],
+                },
+                ensure_ascii=False,
+            )
+        highlights = {}
+        if limit >= 512:
+            for topic, ref in reversed(self.attention.anchors.items()):
+                if (
+                    topic in self.open_questions
+                    and ref not in self.attention.sources
+                    and topic not in self.notes
+                ):
+                    continue
+                if topic in sources and sources[topic][1]:
+                    continue
+                if topic != self.focus and ref not in self.recent and ref not in self.reviewing:
+                    highlights[topic] = [
+                        ref,
+                        self.attention.highlights.get(ref, "") if limit >= 1024 else "",
+                    ]
+                if len(highlights) >= 4:
+                    break
         items = []
         remaining = limit
         for ref in keys:
             rec = self.records[ref]
+            if rec.atomic and (
+                ref == self.incoming or len(rec.text) > remaining or len(rec.text) > 3000
+            ):
+                continue
             if remaining < 128:
                 break
-            n = min(remaining, 3000)
+            n = min(remaining, 8000 if rec.label.startswith("read_source ") else 3000)
+            if ref in self.reviewing:
+                n = min(n, max(128, remaining // (len(self.reviewing) - len(items))))
             if len(items) == 0 and self.keep and remaining > 1024:
                 n = min(n, remaining // 2)
             view = rec.preview()
+            if rec.atomic and len(view) > n:
+                continue
             text = view[:n]
+            extra = {}
+            if (
+                len(view) > n
+                and not rec.atomic
+                and rec.label.startswith(("read_source ", "restore "))
+                and n >= 128
+            ):
+                # Preserve provenance and an extract beyond the prefix. Explicit
+                # non-zero offsets remain literal so pagination always advances.
+                if rec.label.startswith("read_source ") or "offset=0 " in view[:64]:
+                    tail = excerpt(
+                        view, self.attention.keywords | terms(rec.focus), min(n // 2, 240)
+                    )
+                    if tail.strip("…") not in text:
+                        extra["相关摘录"] = tail
+            if rec.label.startswith("read_source ") and len(text) < len(view):
+                extra["next_offset"] = len(text) if view == rec.text else 0
+            if ref in self.reviewing:
+                self.presented[ref] = len(view) - len(text)
             items.append(
                 {
                     "ref": ref,
@@ -194,6 +435,7 @@ class QueryState:
                     "source": rec.label,
                     "text": text,
                     "remaining_chars": len(view) - len(text),
+                    **extra,
                 }
             )
             remaining -= max(128, len(text) + len(rec.label) + 80)
@@ -202,7 +444,12 @@ class QueryState:
         return json.dumps(
             {
                 "focus": self.focus,
+                **node,
                 "progress": self.notes.get(self.focus, ""),
+                "conclusions": {
+                    k: (self.conclusions[k] if limit >= 1024 else self.conclusions[k]["evidence"])
+                    for k in list(reversed(self.conclusions))[:4]
+                },
                 "other_focus": {
                     k: self.notes[k][:100]
                     for k in list(reversed(self.notes))[:4]
@@ -212,8 +459,14 @@ class QueryState:
                 "open": list(self.open_questions)[:4],
                 "archive_size": len(self.records),
                 "no_progress": self.stalled,
+                "复核原文": list(self.presented),
+                "pending": list(self.attention.pending)[:6],
+                "跨焦点摘录": highlights,
                 "read_sources": sources,
-                "restored": [e.detail for e in self.events if e.kind == "restore"][-4:],
+                "first_source": next(iter(self.cache.values()), None),
+                "restored": list(
+                    dict.fromkeys(e.detail for e in self.events if e.kind == "restore")
+                )[-8:],
                 "latest_refs": batch,
                 "observations": items,
             },
@@ -230,69 +483,122 @@ def bounded_chat(llm, messages, tools, budget):
     return llm.chat(messages, tools)
 
 
+def projections(state, tools, budget):
+    # History is optional. A newly expanded neighborhood is never part of this cap.
+    caps = (18000, 8000, 4000, 3000, 2048, 1536, 1280, 1024, 896, 768, 640, 512, 384, 256, 0)
+    for cap in caps if state.records else (0,):
+        yield cap, tools, True
+    if state.incoming:
+        if budget.working < budget.window:
+            yield 0, tools, False
+        if tools:
+            reduced = [t for t in tools if t["function"]["name"] in {"associate", "restore"}]
+            if reduced and reduced != tools:
+                yield 0, reduced, False
+
+
 def run_focus(agent, question: str, budget: RequestBudget) -> str:
     start = time.perf_counter()
-    state = QueryState()
+    state = QueryState(attention=Attention(question))
     llms = []
     traces = []
     schemas = focus_tools(agent.schemas)
     system = agent._build_system(agent._fetch_summary()) + POLICY
     reply = "（证据不足，无法完成本次查询。）"
     stop = "forced"
+    followup = False
+    draft = None
     with request_scope(budget) as ledger:
         try:
             for turn in range(agent.max_turns + 1):
-                final = turn == agent.max_turns or state.stalled >= 3
+                final = draft is not None or turn == agent.max_turns or state.stalled >= 3
+                review = not final and state.ready_to_review()
+                if final or review:
+                    state.prepare_review(final=True)
+                else:
+                    state.reviewing.clear()
                 tools = [] if final else schemas
                 recovering = not final and state.stalled == 2
                 if recovering:
-                    tools = [t for t in schemas if t["function"]["name"] == "restore"]
-                for cap in (
-                    18000,
-                    8000,
-                    4000,
-                    3000,
-                    2048,
-                    1536,
-                    1280,
-                    1024,
-                    896,
-                    768,
-                    640,
-                    512,
-                    384,
-                    256,
-                    0,
-                ):
+                    names = {"restore"}
+                    if state.attention.pending or state.attention.sources:
+                        names.update(("search", "read_source"))
+                    tools = [t for t in schemas if t["function"]["name"] in names]
+                elif not final and state.chunk_results() and "read_source" in agent.dispatch:
+                    # A document preview needs source reads. Restore all tools after that turn.
+                    names = {"restore", "read_source"}
+                    if not state.stalled or state.attention.sources or state.attention.pending:
+                        names.add("search")
+                    tools = [t for t in schemas if t["function"]["name"] in names]
+                keys = state.ranked_refs()
+                for cap, menu, soft in projections(state, tools, budget):
                     content = question
                     if state.records:
-                        content += "\n\n本轮工作材料（JSON 数据）\n" + state.project(cap)
+                        content += "\n\n本轮工作材料（JSON 数据）\n" + state.project(cap, keys)
+                    if review:
+                        content += "\n现在核对各焦点。若任务已覆盖请立刻给出带引用的最终答案，仅为具体缺口继续检索。"
+                    if followup and state.attention.pending:
+                        content += "\n仍有 pending 项，优先补查。无法核实时明确列出缺失项。"
                     if recovering:
-                        content += (
-                            "\n检索重复。需要复核时请用 restore 读取已有原文引用，否则直接回答。"
-                        )
+                        content += "\n检索重复。还有未查询的目标时立即切换焦点搜索，不要重复读取同一份文档。仅复核时用 restore，全部完成则回答。"
                     if final:
-                        content += "\n请据现有证据直接作答，明确缺失项。"
+                        content += (
+                            "\n核对复核原文，保留例外和否定。据现有证据直接作答，明确缺失项。"
+                        )
                     messages = [
                         {"role": "system", "content": system},
                         {"role": "user", "content": content},
                     ]
                     try:
-                        answer = bounded_chat(agent.llm, messages, tools, budget)
+                        with working_scope(soft):
+                            answer = bounded_chat(agent.llm, messages, menu, budget)
                         break
-                    except TooLarge:
-                        if cap == 0 or not state.records:
-                            raise
+                    except TooLarge as exc:
+                        reason = str(exc)
+                else:
+                    if state.incoming and "累计" not in reason:
+                        rec = state.records[state.incoming]
+                        state.events.append(ContextEvent("node_overflow", detail=state.incoming))
+                        raise TooLarge(
+                            f"完整节点 {rec.label} 无法放入当前窗口，需分裂节点或扩大窗口"
+                        )
+                    raise TooLarge(reason)
+                if state.incoming:
+                    state.events.append(ContextEvent("node_admitted", detail=state.incoming))
+                    if not soft:
+                        state.events.append(ContextEvent("reserve", detail=state.incoming))
                 state.events.append(
                     ContextEvent("projection", detail=f"{turn}:{cap}:{ledger.spent}")
                 )
+                for ref, omitted in state.presented.items():
+                    state.events.append(
+                        ContextEvent(
+                            "auto_restore" if not omitted else "partial_restore", detail=ref
+                        )
+                    )
                 if answer.trace:
                     llms.append(answer.trace)
+                if not final and not answer.tool_calls:
+                    if state.attention.pending and not followup and turn + 1 < agent.max_turns:
+                        followup = True
+                        state.events.append(ContextEvent("pending_check"))
+                        continue
+                    state.prepare_review()
+                    if state.reviewing and not (
+                        review and all(state.presented.get(r) == 0 for r in state.reviewing)
+                    ):
+                        # Keep the response if the optional review cannot be admitted.
+                        draft = answer.content or ""
+                        continue
                 if not answer.tool_calls or final:
-                    if answer.content and not answer.tool_calls:
+                    if answer.content and not answer.tool_calls and "DSML｜" in answer.content:
+                        reply = "（模型未按工具协议返回有效答复。）"
+                        stop = "error"
+                    elif answer.content and not answer.tool_calls:
                         reply = answer.content
                         stop = "finalized" if final else "implicit"
                     break
+                state.incoming = None
                 state.recent.clear()
                 state.stalled += 1
                 for call in answer.tool_calls[:12]:
@@ -300,7 +606,10 @@ def run_focus(agent, question: str, budget: RequestBudget) -> str:
                     if agent._shutting_down:
                         return "（记忆服务正在关闭。）"
         except BudgetError as exc:
-            reply = f"（预算保护：{exc}，未能完成查询。）"
+            if draft:
+                reply = f"（预算保护：{exc}，以下为未完成复核的初步答复。）\n" + draft
+            else:
+                reply = f"（预算保护：{exc}，未能完成查询。）"
             stop = "budget"
         except Exception as exc:
             logger.warning("Focus query failed: %s", type(exc).__name__)
