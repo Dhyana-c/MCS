@@ -27,12 +27,16 @@ worker 线程触发 LLM 同一既定模式；material 经 ``free_args["material"
 from __future__ import annotations
 
 import logging
+import random
 import uuid
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
+from mcs.core.graph import query_context, query_scope
+from mcs.core.index import Index
 from mcs.core.plugin import PluginType
 from mcs.entities.decisions import IngestInput
 from mcs.entities.graph import (
@@ -176,7 +180,7 @@ def _edge_to_dict(edge: Edge) -> dict:
     }
 
 
-def _neighbor_ids(store: "StoreInterface", node_id: str) -> list[str]:
+def _neighbor_ids(store: StoreInterface, node_id: str) -> list[str]:
     """节点的无向邻居 id（用于路径搜索）：下钻成员 + 关系边端点。
 
     关联 / 互斥边两端邻接都索引到它（反查、双向可达），故路径搜索按无向图处理。
@@ -200,7 +204,7 @@ def _neighbor_ids(store: "StoreInterface", node_id: str) -> list[str]:
 
 
 def _bfs_path(
-    store: "StoreInterface", source_id: str, target_id: str, max_hops: int
+    store: StoreInterface, source_id: str, target_id: str, max_hops: int
 ) -> list[Node] | None:
     """无向 BFS 找 source→target 最短路径（边数 ≤ max_hops）。找不到返回 None。"""
     if source_id == target_id:
@@ -245,7 +249,8 @@ class MemoryStore:
             测试可传返回 fake mcs 的 callable。
     """
 
-    def __init__(self, build_fn: Callable[[], "MCS"]) -> None:
+    def __init__(self, build_fn: Callable[[], MCS]) -> None:
+        self.index=None
         self._closed = False  # B1：shutdown sentinel（_submit 据此拒绝新提交）
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="mcs-agent-worker"
@@ -323,7 +328,65 @@ class MemoryStore:
 
     # === search（种子搜索，阶段② 封装） ===
 
+    query_scope = staticmethod(query_scope)
+
+    def set_embedding(self, encoder):
+        self.index = Index(None, encoder) if encoder else None
+
+    def _views(self, universe):
+        store = self._mcs.store
+
+        def text(n):
+            return f"{n.node_class} {n.name} {n.content or ''}"
+
+        for n in store.get_all_nodes():
+            if (
+                n.universe != universe
+                or n.node_class not in (CLASS_CONCEPT, CLASS_FACT)
+                or n.id == _SEED_ROOT
+            ):
+                continue
+            center = text(n)
+            ids = {
+                e.target_id if e.source_id == n.id else e.source_id
+                for e in store.get_relations(n.id)
+                if e.type == EDGE_ASSOC
+            }
+            neighbors = sorted(
+                text(other)
+                for other in store.get_nodes(list(ids))
+                if other
+                and other.universe == universe
+                and other.node_class in (CLASS_CONCEPT, CLASS_FACT)
+            )
+            yield n.id, center, "\n".join([center, *neighbors])
+
+    def events_for(self, entity_id, limit=5):
+        def sample():
+            rows = list(self._mcs.store.get_related_events(entity_id))
+            selected = random.sample(rows, min(len(rows), max(1, min(100, int(limit)))))
+            return _render_nodes(selected, "随机事件样本，不能代表全部")
+
+        return self._submit(sample)
+
+    def ingest_document(self, text, doc, universe=REALITY_UNIVERSE):
+        return [self.learn(text, work_id=universe if universe != REALITY_UNIVERSE else None)]
+
     def _do_search(self, query: str, mode: str, universe: str) -> str:
+        if self.index and mode in {"hybrid", "vector"}:
+            keys = self.index.rank_views(self._views(universe), query, query_context.get()[0])
+            if keys:
+                if mode == "hybrid":
+                    lexical = [
+                        n.id for n in self._mcs.query_engine.locate_seeds(query, universe=universe)
+                    ]
+                    scores = {}
+                    for ranking in (keys, lexical):
+                        for pos, key in enumerate(ranking):
+                            scores[key] = scores.get(key, 0) + 1 / (60 + pos)
+                    keys = sorted(scores, key=scores.get, reverse=True)[:12]
+                return _render_nodes(self._mcs.store.get_nodes(keys), "种子节点（" + mode + "）")
+            mode = "keyword"
         mcs = self._mcs
         if mode == "keyword":
             nodes = mcs.query_engine.locate_seeds(query, universe=universe)
@@ -336,7 +399,7 @@ class MemoryStore:
         return f"[error] 未知 search 模式：{mode}"
 
     def search(self, query: str, mode: str = "keyword", universe: str = REALITY_UNIVERSE) -> str:
-        """种子搜索（限 ``universe`` 内，P7）：keyword / direct / vector（未实现）。"""
+        """种子搜索（限 ``universe`` 内，P7）：keyword / direct，可配向量或混合检索。"""
         return self._submit(self._do_search, query, mode, universe)
 
     # === associate（联想扩展，阶段③ 封装） ===
@@ -359,19 +422,20 @@ class MemoryStore:
             seen.add(other)
             (mutex_ids if e.type == EDGE_MUTEX else assoc_ids).append(other)
         total = len(mutex_ids) + len(assoc_ids)
+        if total == 0 and query_context.get()[0]:
+            return _render_nodes([node], "中心节点（无可见邻居）")
         if total == 0:
             return f"[id:{node.id}] {node.name or node.id} 没有关联/互斥邻居（孤立或仅层级挂靠）"
-        cap = max(1, limit)
+        whole = bool(query_context.get()[0])
+        cap = total if whole else max(1, limit)
         shown_mutex = mutex_ids[:cap]
         shown_assoc = assoc_ids[: cap - len(shown_mutex)]
         # F3 效率：合并两次 get_node 循环为单次 get_nodes 批量取，按 id 映射分派两组。
         # _render_nodes 自带 None 过滤；批量缺的 id 在 map 缺、被 `if i in map` 跳过。
         neighbor_map = {
-            n.id: n
-            for n in mcs.store.get_nodes(shown_mutex + shown_assoc)
-            if n is not None
+            n.id: n for n in mcs.store.get_nodes(shown_mutex + shown_assoc) if n is not None
         }
-        parts: list[str] = []
+        parts: list[str] = [_render_nodes([node], "中心节点")] if whole else []
         if shown_mutex:
             nodes = [neighbor_map[i] for i in shown_mutex if i in neighbor_map]
             parts.append(_render_nodes(nodes, f"与 [id:{node.id}] {node.name} 互斥的事实"))

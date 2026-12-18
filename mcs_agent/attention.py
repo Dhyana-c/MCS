@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from mcs_agent.trace import ContextEvent
 
-IDS = re.compile(r"^\[id:([^\]\s]+)\]", re.M)
+IDS = re.compile(r"^(?:\d+\. )?\[id:([^\]\s]+)\]", re.M)
 EXCEPTION = re.compile(
     r"否认|撤销|例外|取消|冲突|但|并非|不再|未曾|\b(?:except|never|not|cancelled)\b", re.I
 )

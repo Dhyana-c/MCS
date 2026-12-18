@@ -1,4 +1,4 @@
-"""Run an isolated v2 smoke test, ingestion, evaluation or query."""
+"""Run an MCS smoke test, ingestion, evaluation or query."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from mcs.core.request_budget import RequestBudget, request_scope
+from mcs.stores.graph_store import storage_layout
 
 from . import Embedding, Graph, create_agent
 
@@ -77,7 +78,7 @@ def main():
         ],
     )
     p.add_argument("value", nargs="?")
-    p.add_argument("--db", default="mcs-v2.db")
+    p.add_argument("--db", default="memory.db")
     p.add_argument("--vectors", action="store_true")
     p.add_argument(
         "--auto-split", action="store_true", help="Review pressure after writes (extra model calls)"
@@ -109,6 +110,13 @@ def main():
         p.error("Missing file, query or source ID")
     if args.action not in ("ingest", "evaluate") and not Path(args.db).is_file():
         p.error("Database not found")
+    if storage_layout(args.db) == "plugin" and args.action in (
+        "plan",
+        "reindex",
+        "maintain",
+        "supplement",
+    ):
+        p.error("插件库请使用其原生维护接口。查询和写入会自动识别存储。")
     if args.action in ("plan", "reindex"):
         graph = Graph(args.db, embedding=encoder)
         try:
@@ -174,7 +182,14 @@ def main():
                 print(json.dumps(graph.maintain(args.limit, apply=True, rounds=args.split_rounds)))
             else:
                 print(json.dumps(graph.supplement(args.value)))
-            print(json.dumps({"task_tokens": ledger.spent, "write_calls": graph.writer.metrics}))
+            print(
+                json.dumps(
+                    {
+                        "task_tokens": ledger.spent,
+                        "write_calls": graph.writer.metrics if isinstance(graph, Graph) else [],
+                    }
+                )
+            )
     finally:
         graph.shutdown()
 

@@ -1,4 +1,4 @@
-"""Public bounded read operations and maintenance for MCS v2."""
+"""Public bounded read operations and maintenance for MCS."""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ from contextvars import ContextVar
 from threading import RLock
 
 from mcs.core.request_budget import RequestBudget, request_scope
+from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
 from .index import Index
 from .ingest import EXTRACT, Writer, ranges
-from .store import REALITY, Cut, Store, norm
 
 query_context = ContextVar("query_context", default=("", ""))
 
@@ -37,6 +37,15 @@ def bounds(limit, offset):
     return max(1, min(int(limit), 100)), max(0, int(offset))
 
 
+@contextmanager
+def query_scope(goal, focus):
+    token = query_context.set((goal, focus))
+    try:
+        yield
+    finally:
+        query_context.reset(token)
+
+
 class Graph:
     def __init__(
         self, path, *, llm=None, budget=None, embedding=None, view_bytes=12000, auto_split=False
@@ -52,13 +61,57 @@ class Graph:
         self.writer = Writer(self.store, self.index, llm, self.budget)
         self.lock = RLock()
 
-    @contextmanager
-    def query_scope(self, goal, focus):
-        token = query_context.set((goal, focus))
-        try:
-            yield
-        finally:
-            query_context.reset(token)
+    query_scope = staticmethod(query_scope)
+
+    def graph_view(self, node_id="__seed_root__"):
+        """Expose the existing Web graph contract without reverse traversal."""
+        root = node_id == "__seed_root__"
+
+        def render(row):
+            return {
+                "id": row["id"],
+                "name": row["name"] or row["content"],
+                "content": row["content"],
+                "node_class": "概念" if row["kind"] == "entity" else "事实",
+                "hub": False,
+                "degree": row["degree"],
+            }
+
+        base = "SELECT n.*, (SELECT count(*) FROM adjacency WHERE src=n.id) AS degree FROM nodes n "
+        if root:
+            rows = self.store.rows(
+                base + "WHERE universe=? AND kind='entity' ORDER BY degree DESC,n.id LIMIT 60",
+                REALITY,
+            )
+            center = {
+                "id": node_id,
+                "name": "记忆",
+                "content": "",
+                "node_class": "概念",
+                "hub": True,
+                "degree": len(rows),
+            }
+        else:
+            node = self.store.rows(base + "WHERE n.id=?", node_id)
+            if not node:
+                return None
+            center = render(node[0])
+            rows = self.store.rows(
+                base + "JOIN adjacency a ON n.id=a.dst WHERE a.src=? ORDER BY n.id", node_id
+            )
+        return {
+            "node": center,
+            "nodes": [render(r) for r in rows],
+            "edges": [
+                {
+                    "id": node_id + "-" + r["id"],
+                    "source": node_id,
+                    "target": r["id"],
+                    "type": "关联",
+                }
+                for r in rows
+            ],
+        }
 
     def shutdown(self):
         self.store.close()

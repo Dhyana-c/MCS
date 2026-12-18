@@ -16,13 +16,22 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
+from mcs.core.graph import Graph
+from mcs.core.index import Embedding
 from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
 from mcs.presets import Phase1Builder, create_mcs
-from mcs_agent.llms import AGENT_LLM_REGISTRY, PROVIDER_TO_MCS_LLM, AgentLLMInterface
+from mcs.stores.graph_store import storage_layout
+from mcs_agent.graph_tools import PROMPT, configure_graph_tools
+from mcs_agent.llms import (
+    AGENT_LLM_REGISTRY,
+    PROVIDER_TO_MCS_LLM,
+    AgentLLMInterface,
+    OpenAIAgentLLM,
+)
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.memory import MemoryStore
 from mcs_agent.tools import ToolsetConfig
@@ -44,6 +53,7 @@ _PROVIDER_DEFAULT_BASE_URL: dict[str, str] = {
     "deepseek": "https://api.deepseek.com",
     "ollama": "http://localhost:11434/v1",
     "claude": "https://api.anthropic.com",
+    "openai": "https://api.openai.com/v1",
 }
 
 
@@ -94,9 +104,16 @@ class AgentConfig:
     on_trace: Callable[[ChatTrace], None] | None = None
     request_budget: RequestBudget | None = None
     context_budget: int | None = None
+    backend: AgentLLMInterface | None = None
+    thinking: str | None = None
+    embedding: Embedding | None = None
+    view_bytes: int = 12000
+    auto_split: bool = False
+    allow_learn: bool = True
+    storage: str | None = None
 
     @classmethod
-    def from_file(cls, path: str) -> "AgentConfig":
+    def from_file(cls, path: str) -> AgentConfig:
         """从 YAML 加载 AgentConfig。
 
         YAML 承载：统一 ``llm``（含可选 ``auth_token``）+ 可选 ``mcs_config``（**指向独立
@@ -139,8 +156,20 @@ class AgentConfig:
             mcs_config=mcs_config,
             db_path=data.get("db_path"),
             tools=tools,
-            request_budget=(RequestBudget(**data["request_budget"])
-                            if data.get("request_budget") is not None else None),
+            storage=data.get("storage"),
+            thinking=data.get("thinking"),
+            embedding=Embedding(
+                **(data["embedding"] if isinstance(data.get("embedding"), dict) else {})
+            )
+            if data.get("embedding")
+            else None,
+            auto_split=data.get("auto_split", False),
+            allow_learn=data.get("allow_learn", True),
+            request_budget=(
+                RequestBudget(**data["request_budget"])
+                if data.get("request_budget") is not None
+                else None
+            ),
             context_budget=data.get("context_budget"),
             max_turns=data.get("max_turns", 8),
             summary_budget=data.get("summary_budget", 1000),
@@ -163,45 +192,95 @@ class AgentBuilder:
                 "agent chat 无 LLM 后端：AgentConfig.llm 缺失"
                 "（mcs_config 的 LLM 无 tool-calling，不能作 agent chat 后端）"
             )
-        if cfg.llm.provider not in AGENT_LLM_REGISTRY:
+        if cfg.llm.provider not in AGENT_LLM_REGISTRY and not (
+            cfg.llm.provider == "openai" and (cfg.request_budget or cfg.storage == "graph")
+        ):
             raise ValueError(
-                f"未知 LLM provider: {cfg.llm.provider!r}；"
-                f"可用: {sorted(AGENT_LLM_REGISTRY)}"
+                f"未知 LLM provider: {cfg.llm.provider!r}；可用: {sorted(AGENT_LLM_REGISTRY)}"
             )
         if cfg.mcs_config is None and cfg.db_path is None:
             raise ValueError("无图谱来源：AgentConfig 需 db_path 或 mcs_config")
 
-        # 步骤 1：定 build_fn（决定 MCS 来源）
-        build_fn = self._build_fn(cfg)
-
-        # 步骤 2：memory（build_fn 在单 worker 线程内执行，SQLite 线程亲和不破）
-        memory = MemoryStore(build_fn)
+        path = cfg.db_path
+        if path is None and cfg.mcs_config:
+            path = cfg.mcs_config.plugin_configs.get("sqlite_storage", {}).get("path")
+        if cfg.storage not in (None, "graph", "plugin"):
+            raise ValueError("Unknown storage layout")
+        existing = storage_layout(path)
+        if existing and cfg.storage and existing != cfg.storage:
+            raise ValueError("Database layout does not match storage configuration")
+        graph_layout = (existing or cfg.storage or "plugin") == "graph"
+        llm = cfg.llm
+        endpoint = llm.base_url or _PROVIDER_DEFAULT_BASE_URL.get(llm.provider)
+        adapter = AGENT_LLM_REGISTRY.get(llm.provider, OpenAIAgentLLM)
+        if cfg.thinking and (llm.provider == "claude" or cfg.backend is not None):
+            raise ValueError("thinking requires a built-in OpenAI-compatible adapter")
+        memory = None if graph_layout else MemoryStore(self._build_fn(cfg))
         try:
-            # 步骤 3：llm_backend（llm 已校验非 None；callable 适配不在 builder，在 MemoryAgent.__init__）
-            llm = cfg.llm
-            base_url = llm.base_url or _PROVIDER_DEFAULT_BASE_URL.get(llm.provider)
-            backend_cls = AGENT_LLM_REGISTRY[llm.provider]
-            llm_backend: AgentLLMInterface = backend_cls(
-                llm.model, api_key=llm.api_key, base_url=base_url, auth_token=llm.auth_token
+            backend = cfg.backend or adapter(
+                llm.model,
+                api_key=llm.api_key or ("local" if llm.provider == "ollama" else ""),
+                base_url=endpoint,
+                auth_token=llm.auth_token,
+                **({"thinking": cfg.thinking} if cfg.thinking else {}),
             )
-
-            # 步骤 4：return MemoryAgent
-            return MemoryAgent(
+            budget = cfg.request_budget
+            if graph_layout:
+                if not path:
+                    raise ValueError("Graph storage requires a database path")
+                budget = budget or RequestBudget(strict=cfg.storage == "graph")
+                memory = Graph(
+                    path,
+                    llm=backend,
+                    embedding=cfg.embedding,
+                    budget=budget,
+                    view_bytes=cfg.view_bytes,
+                    auto_split=cfg.auto_split,
+                )
+            else:
+                memory.set_embedding(cfg.embedding)
+            tools = cfg.tools
+            if graph_layout:
+                enabled = ["search", "associate", "reason", "timeline", "recall", "read_source"]
+                if cfg.allow_learn:
+                    enabled.append("learn")
+                tools = ToolsetConfig(enabled=enabled, params=cfg.tools.params)
+            elif not cfg.allow_learn:
+                allowed = [
+                    "search",
+                    "associate",
+                    "reason",
+                    "timeline",
+                    "recall",
+                    "read_source",
+                    "get_cross_universe_edges",
+                ]
+                tools = ToolsetConfig(
+                    enabled=[
+                        k for k in allowed if cfg.tools.enabled is None or k in cfg.tools.enabled
+                    ],
+                    params=cfg.tools.params,
+                )
+            agent = MemoryAgent(
                 memory,
-                llm_backend,
-                tools=cfg.tools,
+                backend,
+                tools=tools,
                 context_budget=cfg.context_budget,
-                request_budget=cfg.request_budget,
-                system_prompt=cfg.system_prompt,
+                request_budget=budget,
+                system_prompt=cfg.system_prompt or (PROMPT if graph_layout else None),
                 max_turns=cfg.max_turns,
                 summary_budget=cfg.summary_budget,
                 on_trace=cfg.on_trace,
             )
+            if graph_layout or budget or cfg.embedding:
+                configure_graph_tools(agent, cfg.tools, plugin=not graph_layout)
+            return agent
         except Exception:
             # 兜底：步骤 3/4 失败时关已建的 MemoryStore（持 MCS+worker+SQLite），防 GC 泄漏
             # （核心代码绝对正确，见 mcp-via-agent design D6）。
             try:
-                memory.shutdown()
+                if memory is not None:
+                    memory.shutdown()
             except Exception:
                 logger.warning("memory shutdown during failed build raised", exc_info=True)
             raise
@@ -233,7 +312,7 @@ class AgentBuilder:
         # 统一 llm 走 create_mcs（llm 已校验非 None，mcs_config is None ⇒ db_path 非 None）
         llm = cfg.llm
         assert llm is not None  # 步骤 0 已保证（type checker 收窄）
-        provider_short = PROVIDER_TO_MCS_LLM[llm.provider]
+        provider_short = PROVIDER_TO_MCS_LLM.get(llm.provider, "deepseek")
         plugin_key = f"{provider_short}_llm"  # ⚠️ 完整插件名，非 provider 键（design D6 警告）
         base_url = llm.base_url or _PROVIDER_DEFAULT_BASE_URL.get(llm.provider)
         seed: dict = {"model": llm.model, "api_key": llm.api_key, "base_url": base_url}
@@ -254,8 +333,20 @@ class AgentBuilder:
 
 
 def create_agent(
-    *,
     db_path: str | None = None,
+    *,
+    model: str | None = None,
+    api_key: str = "",
+    provider: str | None = None,
+    base_url: str | None = None,
+    llm: AgentLLMInterface | None = None,
+    embedding: Embedding | None = None,
+    thinking: str | None = None,
+    auto_split: bool = False,
+    view_bytes: int = 12000,
+    allow_learn: bool | None = None,
+    budget: RequestBudget | None = None,
+    storage: str | None = None,
     llm_provider: str | None = None,
     llm_api_key: str = "",
     llm_model: str | None = None,
@@ -263,39 +354,50 @@ def create_agent(
     llm_auth_token: str | None = None,
     mcs_config: MCSConfig | None = None,
     tools: ToolsetConfig | None = None,
-    max_turns: int = 8,
+    max_turns: int | None = None,
     summary_budget: int = 1000,
     system_prompt: str | None = None,
     request_budget: RequestBudget | None = None,
     context_budget: int | None = None,
     on_trace: Callable[[ChatTrace], None] | None = None,
 ) -> MemoryAgent:
-    """工厂：编程式构造 ``MemoryAgent``（单一 LLM 配置喂 agent + MCS）。
-
-    见 design D7。``llm_provider=None`` ⇒ ``llm=None`` ⇒ ``build()`` 报错（除非另给
-    ``mcs_config``，但 agent chat 仍需 ``llm``）。
-    """
-    llm = (
-        LLMConfig(
-            provider=llm_provider,
-            model=llm_model or "",
-            api_key=llm_api_key,
-            base_url=llm_base_url,
-            auth_token=llm_auth_token,
+    """Unified agent entry point. Existing files determine their storage layout."""
+    if budget is not None and request_budget is not None and budget != request_budget:
+        raise ValueError("Pass only one request budget")
+    if provider and llm_provider and provider != llm_provider:
+        raise ValueError("Conflicting providers")
+    integrated = llm is not None or model is not None or provider is not None or storage == "graph"
+    selected = provider or llm_provider or ("deepseek" if integrated else None)
+    if integrated and llm is None and not (model or llm_model):
+        raise ValueError("model is required")
+    if not storage and integrated and not mcs_config and not storage_layout(db_path):
+        storage = "graph"
+    writable = allow_learn if allow_learn is not None else not integrated
+    cfg = AgentConfig(
+        llm=LLMConfig(
+            selected,
+            model or llm_model or "",
+            api_key or llm_api_key,
+            base_url or llm_base_url,
+            llm_auth_token,
         )
-        if llm_provider is not None
-        else None
-    )
-    config = AgentConfig(
-        llm=llm,
+        if selected
+        else None,
+        backend=llm,
+        storage=storage,
+        embedding=embedding,
+        thinking=thinking,
+        auto_split=auto_split,
+        allow_learn=writable,
+        view_bytes=view_bytes,
         mcs_config=mcs_config,
         db_path=db_path,
         tools=tools or ToolsetConfig(),
-        request_budget=request_budget,
+        request_budget=budget or request_budget or (RequestBudget() if integrated else None),
         context_budget=context_budget,
-        max_turns=max_turns,
+        max_turns=max_turns if max_turns is not None else (12 if integrated else 8),
         summary_budget=summary_budget,
         system_prompt=system_prompt or None,
         on_trace=on_trace,
     )
-    return AgentBuilder(config).build()
+    return AgentBuilder(cfg).build()

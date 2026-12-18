@@ -2,9 +2,9 @@
 
 import json
 
-from mcs.v2 import RequestBudget, create_agent
+from mcs import RequestBudget, create_agent
 from mcs_agent.focus import QueryState, Record
-from tests.v2_helpers import action, counter, provider
+from tests.graph_helpers import action, counter, provider
 
 
 def run_script(responses, setup, question="核实例外", **limits):
@@ -228,7 +228,7 @@ def test_old_exception_outranks_routine_results_within_focus():
 
 
 def test_complete_new_node_displaces_history_and_can_be_restored():
-    from tests.v2_helpers import company
+    from tests.graph_helpers import company
 
     calls = []
     traces = []

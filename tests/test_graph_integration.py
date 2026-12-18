@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from mcs.v2 import Graph, RequestBudget, create_agent
+from mcs import Graph, RequestBudget, create_agent
 from mcs_agent.llms import AnthropicAgentLLM
-from tests.v2_helpers import action, company, counter, provider
+from tests.graph_helpers import action, company, counter, provider
 
 
 @pytest.fixture
@@ -192,7 +192,7 @@ def test_sdk_eval_replay(tmp_path, monkeypatch, capsys):
     import httpx
     import openai
 
-    from mcs.v2.__main__ import main
+    from mcs.__main__ import main
     from mcs_agent.llms import OpenAIAgentLLM
 
     raw, data = company()
@@ -255,7 +255,7 @@ def test_sdk_eval_replay(tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(
             "sys.argv",
             [
-                "mcs.v2",
+                "mcs",
                 "evaluate",
                 str(sample),
                 "--model",
@@ -447,7 +447,7 @@ def test_embedding_snapshot_changed_during_request(graph):
 def test_old_index_upgrade_is_idempotent(tmp_path):
     import sqlite3
 
-    from mcs.v2.store import APP_ID, SCHEMA
+    from mcs.stores.graph_store import APP_ID, SCHEMA
 
     path = tmp_path / "old.db"
     db = sqlite3.connect(path)
@@ -466,7 +466,7 @@ def test_old_index_upgrade_is_idempotent(tmp_path):
 
 
 def test_dense_corpus_title_beats_frequent_terms(graph):
-    from bench.v2_focus_trial import seed
+    from bench.focus_trial import seed
 
     ids = seed(graph, dense=True)
     assert graph.store.rows("SELECT sum(length(body)) FROM documents")[0][0] > 250000
@@ -496,3 +496,94 @@ def test_auto_split_uses_reviewed_routes_and_preserves_events():
         assert len(graph.store.outgoing(r["entities"]["C"], complete=True)) == 9
     finally:
         graph.shutdown()
+
+
+def test_shared_factory_plugin_database_preserves_schema_and_complete_context(tmp_path):
+    import sqlite3
+
+    import mcs_agent
+    from mcs import create_mcs
+    from mcs.entities.graph import CLASS_FACT, Node
+
+    np = pytest.importorskip("numpy")
+    path = tmp_path / "plugin.db"
+    plugin = create_mcs(
+        llm="deepseek",
+        db_path=str(path),
+        plugin_configs={"deepseek_llm": {"api_key": "local-test"}},
+    )
+    try:
+        plugin.store.add_node(Node("person", "小周", "员工"))
+        for i in range(65):
+            key = f"f{i}"
+            plugin.store.add_node(Node(key, "岗位", f"卫星通信任务{i}", node_class=CLASS_FACT))
+            plugin.store.add_edge("person", key)
+        plugin.store.save()
+    finally:
+        plugin.shutdown()
+
+    class Encoder:
+        fingerprint = "local"
+        dim = 2
+
+        def encode(self, texts):
+            return np.asarray([[1, 0] if "卫星" in s else [0, 1] for s in texts], dtype="<f4")
+
+    calls = []
+
+    def respond(payload):
+        calls.append(payload)
+        if len(calls) == 1:
+            return action("associate", seed_id="person")
+        return {"content": "员工 [R1]"}
+
+    assert create_agent is mcs_agent.create_agent
+    agent = create_agent(
+        path, llm=provider(respond), budget=RequestBudget(counter=counter), embedding=Encoder()
+    )
+    try:
+        assert "卫星通信" in agent.memory.search("卫星", mode="vector")
+        assert agent.chat("核实岗位") == "员工 [R1]"
+        text = calls[-1]["messages"][-1]["content"]
+        assert all(f"[id:f{i}]" in text for i in range(65))
+        assert "learn" not in agent.dispatch
+        assert "events_for" in agent.dispatch
+    finally:
+        agent.memory.shutdown()
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM nodes WHERE id='person'").fetchone()[0] == 1
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='adjacency'").fetchone()
+
+
+def test_agent_builder_opens_graph_and_web_view(tmp_path):
+    from mcs_agent.builder import AgentBuilder, AgentConfig, LLMConfig
+
+    path = tmp_path / "memory.db"
+    graph = Graph(path)
+    doc, data = company(2)
+    center = graph.ingest(doc, data=data)["entities"]["C"]
+    graph.shutdown()
+    agent = AgentBuilder(
+        AgentConfig(db_path=str(path), llm=LLMConfig("deepseek", "demo", "local-test"))
+    ).build()
+    try:
+        view = agent.memory.graph_view(center)
+        assert view["node"]["name"] == "公司甲"
+        assert len(view["edges"]) == 3
+        assert agent.memory.graph_view("__seed_root__")["nodes"]
+        assert agent.memory.graph_view("nonsense") is None
+        assert "events_for" in agent.dispatch
+    finally:
+        agent.memory.shutdown()
+
+
+def test_unknown_layout_is_not_modified(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "unrelated.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE other(id TEXT)")
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="Unrecognized"):
+        create_agent(path, model="demo")
+    assert path.read_bytes() == before

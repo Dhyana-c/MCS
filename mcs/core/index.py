@@ -9,7 +9,7 @@ import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from .store import digest
+from mcs.stores.graph_store import digest
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +214,37 @@ class Index:
             )
         self.cache.clear()
 
+    @staticmethod
+    def scores(matrix, hop, focus, original):
+        base = matrix @ focus
+        return base if hop is None else 0.2 * base + hop @ (0.5 * focus + 0.3 * original)
+
+    def rank_views(self, views, query, goal, limit=12):
+        """Score plugin-provided views without writing to plugin-owned tables."""
+        vectors = self.query_vectors([query, goal or query])
+        if vectors is None:
+            return []
+        focus, original = vectors
+        ranked = []
+        from itertools import islice
+
+        import numpy as np
+
+        views = iter(views)
+        while batch := list(islice(views, 8)):
+            texts = []
+            for _, center, view in batch:
+                texts.extend([center, view if len(view.encode()) <= self.hop_bytes else center])
+            values = self.query_vectors(texts)
+            if values is None:
+                return []
+            scores = self.scores(np.asarray(values[::2]), np.asarray(values[1::2]), focus, original)
+            ranked.extend(
+                (float(score), item[0]) for item, score in zip(batch, scores, strict=True)
+            )
+            ranked = sorted(ranked, reverse=True)[:limit]
+        return [key for _, key in ranked]
+
     def candidates(self, texts, universe, kind, k, *, contextual=False, goal=None):
         """Ingestion always uses V0. Querying blends V1 with the center's own V0."""
         if not texts or not self.encoder:
@@ -260,9 +291,7 @@ class Index:
             if key not in self.cache:
                 return [[] for _ in texts]
             for focus in vectors:
-                scores = matrix @ focus
-                if contextual and hop is not None:
-                    original = goal_vec[0] if goal_vec is not None else focus
-                    scores = 0.2 * scores + hop @ (0.5 * focus + 0.3 * original)
+                original = goal_vec[0] if goal_vec is not None else focus
+                scores = self.scores(matrix, hop if contextual else None, focus, original)
                 output.append([(ids[i], float(scores[i])) for i in (-scores).argsort()[:k]])
         return output

@@ -1,4 +1,4 @@
-"""Synthetic v2 data and fake provider."""
+"""Synthetic graph data and fake provider."""
 
 import json
 from types import SimpleNamespace

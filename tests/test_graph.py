@@ -7,11 +7,11 @@ import sqlite3
 
 import pytest
 
+from mcs import Cut, Graph, create_agent
+from mcs.core.ingest import interval
 from mcs.core.request_budget import BudgetError, RequestBudget, TooLarge, guard, request_scope
-from mcs.v2 import Cut, Graph, create_agent
-from mcs.v2.ingest import interval
-from mcs.v2.store import REALITY
-from tests.v2_helpers import action, company, counter, provider
+from mcs.stores.graph_store import REALITY
+from tests.graph_helpers import action, company, counter, provider
 
 
 @pytest.fixture
@@ -142,7 +142,7 @@ def test_atomic_rejection_and_legacy_protection(graph, tmp_path):
     from mcs.stores.sqlite_store import SQLiteStore
 
     store = SQLiteStore({"path": str(tmp_path / "test.db")})
-    with pytest.raises(ValueError, match="v2"):
+    with pytest.raises(ValueError, match="graph"):
         store.initialize()
 
 

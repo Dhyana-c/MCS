@@ -1,6 +1,6 @@
-# MCS v2 · Moyu 小样本记录
+# MCS · Moyu 小样本记录
 
-2026-12-17，使用 `https://www.moyu.cn/v1/chat/completions`。请求模型 `DeepSeek-V4.1-Flash-1017`，返回标识 `deepseek-v4-1-flash-261017`。使用本地 BGE-M3 和 [3 条合成语料](v2_smoke.jsonl)。未发送用户的真实记忆库。
+2026-12-17，使用 `https://www.moyu.cn/v1/chat/completions`。请求模型 `DeepSeek-V4.1-Flash-1017`，返回标识 `deepseek-v4-1-flash-261017`。使用本地 BGE-M3 和 [3 条合成语料](graph_smoke.jsonl)。未发送用户的真实记忆库。
 
 ## 请求窗口
 
@@ -22,7 +22,7 @@
 新建独立库，运行以下命令，密钥由进程环境提供。
 
 ```powershell
-.venv\Scripts\python.exe -m mcs.v2 evaluate bench/v2_smoke.jsonl --db trial-moyu.db --model DeepSeek-V4.1-Flash-1017 --base-url https://www.moyu.cn/v1 --thinking disabled --vectors --turns 6 --allow-estimate
+.venv\Scripts\python.exe -m mcs evaluate bench/graph_smoke.jsonl --db trial-moyu.db --model DeepSeek-V4.1-Flash-1017 --base-url https://www.moyu.cn/v1 --thinking disabled --vectors --turns 6 --allow-estimate
 ```
 
 5 次写入侧调用及 15 次查询侧调用均报告 0 推理。输入合计 49,371，输出 3,743，单次最大输入 4,516。3 题关键词检查均命中。人工核对发现第一题把公司乙的同名员工当作公司甲张三下半年的去向。增加同名 ID 提示和时间边界规则后，在同库仅复测第一题，模型明确区分两人并指出下半年资料不足。3 轮输入为 1,951 / 3,512 / 3,747，输出为 148 / 277 / 286，推理均为 0。
@@ -33,7 +33,7 @@
 
 12 月 18 日用同一模型关闭推理。另一次三文档建图使用局部候选编号和 JSON 示例，5 次模型调用后得到 8 个实体、5 个事实、2 个事件。公司甲只有一个节点，两位同名张三分开，pending 为 0。样本不足以估计误合并率。
 
-运行 `.venv\Scripts\python.exe -m bench.v2_focus_trial` 前在进程中设置 MCS_MODEL、MCS_BASE_URL、MCS_API_KEY。实验直接写入三份合成文档，每份约 2400 字，核验编号位于预览以外。问题明确要求切换焦点和回查首份原文。窗口设为 12,288，输出预留 1,536，余量 512，以请求 JSON 字节数估算。这是本地施加的约束，未测端点的最大上下文。
+运行 `.venv\Scripts\python.exe -m bench.focus_trial` 前在进程中设置 MCS_MODEL、MCS_BASE_URL、MCS_API_KEY。实验直接写入三份合成文档，每份约 2400 字，核验编号位于预览以外。问题明确要求切换焦点和回查首份原文。窗口设为 12,288，输出预留 1,536，余量 512，以请求 JSON 字节数估算。这是本地施加的约束，未测端点的最大上下文。
 
 早期试跑在 12K 和 16K 下都有重复搜索或漏项。增加并行结果引用、短原文保留和连续重复句折叠后，最后两次 12K 试跑均答对苍松西门 AX73、白鹭东门 BQ26、紫藤南门 CZ59，正确排除已撤销的北门。最后一次达到 12 轮工具上限，加收尾共 13 次请求，单次最大输入 2,855，推理均为 0。两次都未按要求在读完三份后用 restore 复核第一份。重复调用 read_source 不能算通过该项。脚本分别报告 all_terms 和 restored_first_after_all，前者只检查词项，仍须核对配对和否定。
 
@@ -56,7 +56,7 @@
 
 本地 BGE-M3 int8 服务对 5 位职员、5 个业务领域和 5 条职责事实建索引。实体和事实各有一份自身向量和一份可见一跳向量，文档无一跳向量。直接在实体候选上查找卫星通信、会计审计、市政工程的负责人，使用 V0 时正确员工分别排第 5、第 4、前 5 以外。启用一跳融合后，三个领域实体仍居首，对应员工均排第 2。该样本用于验证关联语义可被召回，未覆盖业务量级的同名实体。
 
-命令 python -m bench.v2_focus_trial --dense --window 50000 用 3 份目标档案和 100 份干扰档案测试多轮检索。使用关键词检索及原文工具，不启用向量，避免把不同实验混为一项。模型沿用 DeepSeek-V4.1-Flash-1017，关闭推理，采用 UTF-8 字节估算。
+命令 python -m bench.focus_trial --dense --window 50000 用 3 份目标档案和 100 份干扰档案测试多轮检索。使用关键词检索及原文工具，不启用向量，避免把不同实验混为一项。模型沿用 DeepSeek-V4.1-Flash-1017，关闭推理，采用 UTF-8 字节估算。
 
 较早的 265,243 字试跑中通用检索词淹没了文档名，另一次出现错误偏移和工具协议异常，均未交付完整答案。修正文档名排序、密集数据生成及恢复页说明后，一共用 266,036 字版本做了三次迭代。
 

@@ -66,7 +66,7 @@ _ROLE_PROMPT = (
 )
 
 _TOOL_HINTS = {
-    "search": "- search：搜索入口种子（默认在现实世界 __reality__ 内；查作品世界时显式传 universe）。mode=keyword 按用户输入字面匹配（主力，已实现）；mode=direct 返回顶层 hub（无明确关键词时用，已实现）；mode=vector 未实现。",
+    "search": "- search：搜索入口种子（默认在现实世界 __reality__ 内；查作品世界时显式传 universe）。mode=keyword 按用户输入字面匹配（主力，已实现）；mode=direct 返回顶层 hub（无明确关键词时用，已实现）；仅在工具声明支持时使用向量检索。",
     "associate": "- associate：从种子联想扩展——一跳邻居（关联/互斥端点，含 id），零成本、即时；多跳靠对邻居 id 继续 associate。",
     "read_source": "- read_source：回溯某节点的来源 chunk 原文（只读）。归纳事实 content 精简、可能丢原文措辞；核对精确细节（原话/数字/确切措辞）时取回原文 chunk。仅归纳 content 不够精确时调，普通作答不必。",
     "reason": "- reason：在两个已知节点间找连通路径（允许失败）。",

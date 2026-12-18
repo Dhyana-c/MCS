@@ -30,15 +30,36 @@ from __future__ import annotations
 __version__ = "0.1.0"
 
 from mcs.core.builder import MCSBuilder
+from mcs.core.graph import Graph
+from mcs.core.index import Embedding
 from mcs.core.mcs import MCS
 from mcs.core.plugin import Plugin, PluginType
+from mcs.core.request_budget import RequestBudget
 from mcs.core.store import StoreInterface
 from mcs.entities.config import MCSConfig
 from mcs.presets import Phase1Builder, create_mcs, get_phase1_plugin_registry
+from mcs.stores.graph_store import Cut, Store
 from mcs.stores.in_memory import InMemoryStore
 from mcs.stores.sqlite_store import SQLiteStore
 
+
+def __getattr__(name):
+    if name == "create_agent":
+        from mcs_agent.builder import create_agent
+
+        return create_agent
+    raise AttributeError(name)
+
+
 __all__ = [
+    "Graph",
+    "Embedding",
+    "RequestBudget",
+    "Store",
+    "Cut",
+    "create_agent",
+    "Plugin",
+    "PluginType",
     "MCS",
     "MCSConfig",
     "MCSBuilder",

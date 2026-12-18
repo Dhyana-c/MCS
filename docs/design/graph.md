@@ -1,4 +1,4 @@
-# MCS v2 实现提案
+# MCS 实现提案
 
 评审稿 · 基于 main 613b7ba · 2026-12-17
 
@@ -208,7 +208,7 @@ I <= 输入限制，R <= 输出限制，I + R + S <= 总窗口 W
 
 ### 规模演算
 
-[离线脚本](mcs_v2_check.py)用 1,000 名员工和 20 个部门构造有向图，验证所有员工到公司仍有两跳路径，公司回原事实为五跳。
+[离线脚本](graph_check.py)用 1,000 名员工和 20 个部门构造有向图，验证所有员工到公司仍有两跳路径，公司回原事实为五跳。
 
 | 场景 | 节点 | 有向邻接 | 公司出度 |
 |---|---:|---:|---:|
@@ -257,11 +257,11 @@ I <= 输入限制，R <= 输出限制，I + R + S <= 总窗口 W
 
 ```powershell
 # 在仓库根目录运行。无参数只做合成图和成本计算，不访问网络
-.venv\Scripts\python.exe docs/design/mcs_v2_check.py
+.venv\Scripts\python.exe docs/design/graph_check.py
 # 示例单价仅用于验证计算
-.venv\Scripts\python.exe docs/design/mcs_v2_check.py --ambiguous 8000 --input-price 1 --output-price 4
+.venv\Scripts\python.exe docs/design/graph_check.py --ambiguous 8000 --input-price 1 --output-price 4
 # 指定旧库时以只读方式复算本地统计
-.venv\Scripts\python.exe docs/design/mcs_v2_check.py --db bench/multihop_rag/outputs/agent_build/graph.db --corpus bench/multihop_rag/data/multihoprag_corpus.json
+.venv\Scripts\python.exe docs/design/graph_check.py --db bench/multihop_rag/outputs/agent_build/graph.db --corpus bench/multihop_rag/data/multihoprag_corpus.json
 ```
 
 ## 9. 切换路线与验收
@@ -281,11 +281,11 @@ I <= 输入限制，R <= 输出限制，I + R + S <= 总窗口 W
 - [mcs_agent/context.py](../../mcs_agent/context.py)、[loop.py](../../mcs_agent/loop.py)、[builder.py](../../mcs_agent/builder.py) 分别负责有界投影、探索循环与策略配置。新增 query_state.py 和共享 request_budget.py。保留原始自定义提示和工具调用协议。
 - [mcs_agent/memory.py](../../mcs_agent/memory.py) 的 _neighbor_ids 和 _bfs_path 当前按无向查找。默认 associate、reason、核心遍历、种子入口、渲染与容量计数统一改用 visible_out。维护、合并、删除才读反向索引。图可视化显式区分原始与可见模式。MCP、只读工具集和跨世界工具同测。
 - [write_pipeline.py](../../mcs/core/write_pipeline.py) 当前在压缩和落盘前通知索引，同名兜底扫描全图。改为事务内写任务、提交后消费。替换按名称回挂为局部 ID。更新 [extract_concepts](../../mcs/prompts/extract_concepts.py) 的固定历史时间与去时间化规则，避免新旧两套事件重复写。
-- [fanout_reducer.py](../../mcs/plugins/maintenance/fanout_reducer.py) 的全图 snapshot、hub 重挂和同义合并不直接套给 v2。新增只读 planner 和局部 validator。旧实现保留到迁移完成。[SQLiteStore](../../mcs/stores/sqlite_store.py) 通过独立 schema 版本入口读写，拒绝旧程序误开新库。
+- [fanout_reducer.py](../../mcs/plugins/maintenance/fanout_reducer.py) 的全图 snapshot、hub 重挂和同义合并不直接用于有向图存储。新增只读 planner 和局部 validator。旧实现保留到迁移完成。[SQLiteStore](../../mcs/stores/sqlite_store.py) 通过独立 schema 版本入口读写，拒绝旧程序误开新库。
 
 ### 数据保护
 
-1. 原库只读，先验证完整性、原文覆盖、扩展字段、节点类型、边端点和时间语义。建立独立 v2 文件及 old_id → new_ids 清单，允许一对多、待确认和不可恢复。保留旧来源 ID、别名、互斥和扩展原值。
+1. 原库只读，先验证完整性、原文覆盖、扩展字段、节点类型、边端点和时间语义。建立独立目标文件及 old_id → new_ids 清单，允许一对多、待确认和不可恢复。保留旧来源 ID、别名、互斥和扩展原值。
 2. 可核对原文的按版本重建。无原文的同类旧边只进入隔离清单，禁止从两个名字猜关系。无完整证据时保留旧版查询入口并列出缺口。不得静默丢掉旧数据。
 3. 先跑 20 篇覆盖高密度和长文的样本，再扩大到 100 和 609 篇。只选证据在子集内的问题，并加入不可回答对照。LoCoMo 检查时间、会话和原句，Golden Cage 检查同名人物与作品内隔离，MultiHop 检查多跳与证据排名。
 4. 并行读比较，禁止影子结果反写旧库。切换前短暂停写，回放带版本的新增原始输入，核对计数、哈希和查询。切换后保留可重放写入日志，回滚先暂停写入并将增量按旧版入口幂等回放，核对后再切回。无法回放的变更保持只读至人工解决。

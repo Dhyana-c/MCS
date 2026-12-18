@@ -115,7 +115,7 @@ class SQLiteStore(StoreInterface):
         if self.conn.execute("PRAGMA application_id").fetchone()[0] == 0x4D435332:
             if conn is None:
                 self.conn.close()
-            raise ValueError("MCS v2 database requires the v2 store")
+            raise ValueError("MCS graph database requires Graph or create_agent")
         self._schema_extensions = schema_extensions or []
         self._node_extensions = node_extensions or {}
         self._edge_extensions = edge_extensions or {}

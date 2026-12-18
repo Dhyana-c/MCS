@@ -1,4 +1,4 @@
-"""Offline design checks for MCS v2. No MCS imports, writes or model calls."""
+"""Offline design checks for MCS. No MCS imports, writes or model calls."""
 
 import argparse
 import hashlib

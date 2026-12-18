@@ -11,6 +11,7 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 APP_ID = 0x4D435332
 REALITY = "__reality__"
@@ -83,6 +84,31 @@ END;""",
 )
 
 
+def storage_layout(path):
+    """Inspect without creating files or modifying an existing plugin store."""
+    if (
+        not path
+        or str(path) == ":memory:"
+        or not Path(path).is_file()
+        or not Path(path).stat().st_size
+    ):
+        return None
+    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        if db.execute("PRAGMA application_id").fetchone()[0] == APP_ID:
+            return "graph"
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not tables:
+            return None
+        if {"nodes", "edges"} <= tables and "node_class" in {
+            r[1] for r in db.execute("PRAGMA table_info(nodes)")
+        }:
+            return "plugin"
+        raise ValueError("Unrecognized SQLite schema, refusing to modify database")
+    finally:
+        db.close()
+
+
 def norm(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
@@ -117,7 +143,9 @@ class Store:
                     + "COMMIT;"
                 )
             elif app != APP_ID or self.db.execute("PRAGMA user_version").fetchone()[0] != 1:
-                raise ValueError("Expected a new or MCS v2 database; refusing migration in place")
+                raise ValueError(
+                    "Expected a new or MCS graph database; use create_agent for plugin databases"
+                )
             self.db.execute("CREATE INDEX IF NOT EXISTS aliases_by_entity ON aliases(entity)")
             if "hop" not in {r[1] for r in self.db.execute("PRAGMA table_info(vectors)")}:
                 with self.write() as db:
