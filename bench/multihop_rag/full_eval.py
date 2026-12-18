@@ -307,6 +307,8 @@ def build(g, docs, args, report):
         )
         if body != f"{d.title}\n{d.source} | {d.published_at}\n{d.body}":
             raise ValueError("Article reconstruction failed")
+    report["stored_chunks"] = g.store.rows("SELECT count(*) FROM documents")[0][0]
+    report["stored_articles"] = len(docs)
     report["verified_articles"] = len(docs)
     report["quarantined"] = dict(
         Counter(
@@ -323,6 +325,8 @@ def build(g, docs, args, report):
         g.index.refresh(10000)
     if g.store.rows("SELECT 1 FROM vector_jobs LIMIT 1"):
         raise RuntimeError("Index not ready")
+    report["status"] = "checking"
+    save(folder, report)
     report["graph"] = snapshot(g)
 
 

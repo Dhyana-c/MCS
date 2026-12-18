@@ -231,6 +231,8 @@ class Graph:
 
     def _identity(self, key):
         """Bind ambiguous names to the actual original participants, even after cuts."""
+        # Start from this entity's handful of aliases. SQLite may otherwise
+        # scan all aliases in the universe once for every displayed neighbor.
         matches = self.store.rows(
             """
             SELECT n.name,n.id FROM nodes n WHERE n.id IN (
@@ -238,7 +240,8 @@ class Graph:
                 UNION SELECT obj FROM event_refs WHERE event=?
                 UNION SELECT ?
             ) AND n.kind='entity' AND EXISTS (
-                SELECT 1 FROM aliases a JOIN aliases b ON a.name=b.name AND a.universe=b.universe
+                SELECT 1 FROM aliases a INDEXED BY aliases_by_entity CROSS JOIN aliases b
+                ON a.name=b.name AND a.universe=b.universe
                 WHERE a.entity=n.id AND a.universe=n.universe AND b.entity<>a.entity
             ) ORDER BY n.id LIMIT 5""",
             key,
