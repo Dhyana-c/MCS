@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcs-core"
-version = "0.2.0"
+version = "0.2.1"
 description = "MCS (Maximum-Context Subgraph) — An LLM-native memory engine for exploring growing knowledge graphs within a bounded context window"
 requires-python = ">=3.10"
 readme = "README.md"

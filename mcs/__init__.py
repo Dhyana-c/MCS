@@ -10,7 +10,7 @@ The ``mcs`` package has zero dependency on ``mcs_agent`` or ``mcs_mcp``. Use
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from mcs.core.builder import MCSBuilder
 from mcs.core.graph import Graph

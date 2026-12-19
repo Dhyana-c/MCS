@@ -2,6 +2,12 @@
 
 > 所有归档 change 的按时间倒序索引。每个条目链接到对应的 `openspec/changes/archive/` 目录。
 
+## 0.2.1 — 2026-12-19
+
+### Fixed
+- Pinned `mcp>=1.0,<2.0` in `[project.optional-dependencies].mcp` to stay compatible with `mcp.server.fastmcp` (`mcp 2.x` removed `FastMCP`).
+- Added `pythonpath = ["."]` under `[tool.pytest.ini_options]` and switched CI test commands to `python -m pytest` so bare `pytest` resolves `tests` and `bench` cleanly.
+
 ## 0.2.0 — 2026-12-19
 
 ### Major Architecture & Onboarding Release
