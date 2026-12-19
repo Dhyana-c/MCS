@@ -1,4 +1,4 @@
-"""Checkpointed full-corpus run. Shared graph ingest, optional endpoint repair, answer and grading."""
+"""Checkpointed full-corpus run. Document retrieval with optional answer grading."""
 
 import argparse
 import hashlib
@@ -223,16 +223,21 @@ def evaluate(agent, traces, questions, folder, report, model):
                 report[name] = aggregate_metrics(
                     [dict(row, ranked=row[name]) for row in results], [2, 4, 10]
                 )
+        if "ranked_used" in report:
+            report["retrieval_summary"] = dict(
+                ranking="ranked_used", **report["ranked_used"].get("overall", {"n": 0})
+            )
         save(folder, report)
 
 
-def retry_output(folder, questions, window):
+def retry_output(folder, questions, window, *, grade_answers=False):
     """Keep the first report immutable. Select retries by termination alone."""
     first = read(folder / "report.json")
     if first.get("status") != "complete" or first.get("answered") != len(questions):
         raise ValueError("Only completed evaluations can retry failures")
     out = folder / "retry"
-    for name in ("answers", "grades"):
+    groups = ("answers", "grades") if grade_answers else ("answers",)
+    for name in groups:
         (out / name).mkdir(parents=True, exist_ok=True)
     ids = []
     for q in questions:
@@ -246,7 +251,7 @@ def retry_output(folder, questions, window):
     write(out / "config.json", settings)
     for q in questions:
         if q.query_id not in ids:
-            for group in ("answers", "grades"):
+            for group in groups:
                 path = folder / group / (q.query_id + ".json")
                 if path.exists():
                     write(out / group / path.name, read(path))
@@ -269,9 +274,13 @@ def main():
     p.add_argument(
         "--repair-from",
         type=Path,
-        help="Copy a full run, recover pending relations, evaluate and grade",
+        help="Copy a full run, recover pending relations and evaluate retrieval",
     )
-    p.add_argument("--grade", action="store_true")
+    p.add_argument(
+        "--grade",
+        action="store_true",
+        help="Also grade answers with extra model calls (off by default)",
+    )
     p.add_argument("--retry-failed", action="store_true")
     p.add_argument("--window", type=int, default=50000)
     args = p.parse_args()
@@ -301,7 +310,6 @@ def main():
         questions=hashlib.sha256(repr(questions).encode()).hexdigest(),
     )
     if args.repair_from:
-        args.grade = True
         baseline = read(args.repair_from / "config.json")
         if any(baseline[k] != v for k, v in config.items()) or read(
             args.repair_from / "report.json"
@@ -344,9 +352,11 @@ def main():
     )
     output = folder
     if args.retry_failed:
-        output, first, ids = retry_output(folder, questions, args.window)
+        output, first, ids = retry_output(folder, questions, args.window, grade_answers=args.grade)
         report = {**first, **report, "retried_ids": ids, "first_pass_usage": first["usage"]}
-    report.update(window=args.window, working=50000)
+    report.update(window=args.window, working=50000, answer_grading=args.grade)
+    for key in ("metrics", "ranked_used", "ranked_docs", "evidence_retrieval", "retrieval_summary"):
+        report.pop(key, None)
     model = CappedModel(args)
     meter = CachedMeter(Embedding(timeout=60))
     traces = []

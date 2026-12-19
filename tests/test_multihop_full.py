@@ -177,3 +177,70 @@ def test_unparseable_chunk_retains_text_without_claims(tmp_path):
     assert result["rejected"][0]["section"] == "unparsed_chunk"
     assert not any(result[k] for k in ("events", "facts", "entities"))
     assert read(path) == result
+
+
+@pytest.mark.parametrize("grading", [False, True])
+def test_repair_does_not_force_grading(tmp_path, monkeypatch, grading):
+    import sys
+
+    from bench.multihop_rag import full_eval as runner
+
+    question = MultiHopQuery("question", "answer", "comparison_query")
+    monkeypatch.setenv("MCS_API_KEY", "mock")
+    monkeypatch.setattr(
+        runner, "MultiHopDataLoader", lambda: SimpleNamespace(load=lambda: ([], [question]))
+    )
+    agent = Mock()
+    monkeypatch.setattr(runner, "create_agent", Mock(return_value=agent))
+    monkeypatch.setattr(runner, "CappedModel", lambda args: SimpleNamespace(counts={}))
+    for name in ("repair", "build", "evaluate", "grade"):
+        monkeypatch.setattr(runner, name, Mock())
+    baseline = tmp_path / "base"
+    folder = tmp_path / "repair"
+    opts = ["--model", "mock", "--base-url", "http://localhost", "--count", "1"]
+    monkeypatch.setattr(sys, "argv", ["full_eval", str(baseline), *opts])
+    runner.main()
+    runner.grade.assert_not_called()
+    (baseline / "graph.db").touch()
+    write(baseline / "report.json", dict(verified_articles=0))
+    write(baseline / "usage.json", dict(charged=0))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["full_eval", str(folder), *opts, "--repair-from", str(baseline)]
+        + (["--grade"] if grading else []),
+    )
+    runner.main()
+    runner.repair.assert_called_once()
+    assert runner.grade.call_count == int(grading)
+    assert read(folder / "report.json")["answer_grading"] is grading
+
+
+def test_cached_retrieval_distinguishes_partial_and_complete_hits(tmp_path):
+    (tmp_path / "answers").mkdir()
+    write(tmp_path / "usage.json", {})
+    queries = []
+    for i, rank in enumerate([["A", "B"], ["A", "C", "B"], ["A"]]):
+        q = MultiHopQuery(str(i), "answer", "comparison_query")
+        queries.append(q)
+        write(
+            tmp_path / "answers" / (q.query_id + ".json"),
+            dict(
+                type=q.question_type,
+                termination="implicit",
+                gold=["A", "B"],
+                ranked=[],
+                ranked_docs=[],
+                ranked_used=rank,
+                exact=False,
+                gold_span_coverage=None,
+                chunk_recall_at_5=None,
+                seconds=0,
+            ),
+        )
+    report = {}
+    evaluate(None, [], queries, tmp_path, report, None)
+    summary = report["retrieval_summary"]
+    assert summary["hit@2"] == 1
+    assert summary["all_hit@2"] == pytest.approx(1 / 3)
+    assert summary["all_hit@10"] == pytest.approx(2 / 3)

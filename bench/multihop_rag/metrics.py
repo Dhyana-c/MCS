@@ -18,13 +18,13 @@ def retrieved_docs(nodes: list[Any]) -> list[str]:
     ranked: list[str] = []
     for node in nodes:
         sources = (
-            (getattr(node, "extensions", {}) or {})
-            .get("source_tracking", {})
-            .get("sources", [])
+            (getattr(node, "extensions", {}) or {}).get("source_tracking", {}).get("sources", [])
         )
         for s in sources:
-            doc = s.doc_id if hasattr(s, "doc_id") else (
-                s.get("doc_id") if isinstance(s, dict) else None
+            doc = (
+                s.doc_id
+                if hasattr(s, "doc_id")
+                else (s.get("doc_id") if isinstance(s, dict) else None)
             )
             if doc and doc not in seen:
                 seen.add(doc)
@@ -68,9 +68,7 @@ def _mean(xs: list[float]) -> float:
     return statistics.fmean(xs) if xs else 0.0
 
 
-def aggregate_metrics(
-    results: list[dict], k_values: list[int]
-) -> dict[str, dict]:
+def aggregate_metrics(results: list[dict], k_values: list[int]) -> dict[str, dict]:
     """按 question_type 与总体聚合检索指标；null_query 单独诊断。"""
     buckets: dict[str, list[dict]] = {}
     null_docs: list[int] = []
@@ -87,12 +85,15 @@ def aggregate_metrics(
         for k in k_values:
             golds = [set(r["gold"]) for r in rs]
             ranks = [r["ranked"] for r in rs]
-            m[f"hit@{k}"] = _mean([hit_at_k(rk, g, k) for rk, g in zip(ranks, golds)])
+            m[f"hit@{k}"] = _mean([hit_at_k(rk, g, k) for rk, g in zip(ranks, golds, strict=True)])
             m[f"recall@{k}"] = _mean(
-                [recall_at_k(rk, g, k) for rk, g in zip(ranks, golds)]
+                [recall_at_k(rk, g, k) for rk, g in zip(ranks, golds, strict=True)]
             )
-            m[f"map@{k}"] = _mean([map_at_k(rk, g, k) for rk, g in zip(ranks, golds)])
-            m[f"mrr@{k}"] = _mean([mrr_at_k(rk, g, k) for rk, g in zip(ranks, golds)])
+            m[f"all_hit@{k}"] = _mean(
+                [float(bool(g) and g.issubset(rk[:k])) for rk, g in zip(ranks, golds, strict=True)]
+            )
+            m[f"map@{k}"] = _mean([map_at_k(rk, g, k) for rk, g in zip(ranks, golds, strict=True)])
+            m[f"mrr@{k}"] = _mean([mrr_at_k(rk, g, k) for rk, g in zip(ranks, golds, strict=True)])
         out[name] = m
     out["null_query"] = {
         "n": len(null_docs),
