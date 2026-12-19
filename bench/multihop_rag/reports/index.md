@@ -14,6 +14,8 @@
 | [agent_vs_framework_investigation.md](agent_vs_framework_investigation.md) | 2026-06-24 | 上者的**完整调查报告**：召回/排序拆分、建图非瓶颈审计、闭卷泄漏探针、null 诚实性、差因、成本、两条可移植杠杆 |
 | [agent_build_20260715.md](agent_build_20260715.md) | 2026-07-15 | 纯 agent 建图（609 篇）+ 三方对照：agent图+agent查 hit@10=0.795；健壮性收益 + alias 毒化修复 |
 | [agent_context_autonomy_20260718.md](agent_context_autonomy_20260718.md) | 2026-07-18 | **agent-context-autonomy 三臂总报告**（基线 / ctx32k / USED 契约 · 200 query）：ctx token **-33%** reached +5pt；**USED 契约臂全面最优 hit@10=0.855、reached=0.975、token -12%**；收尾轮治 forced 丢答案；配套 [agent_context_autonomy_ab.md](agent_context_autonomy_ab.md)、[agent_context_used_ab.md](agent_context_used_ab.md) |
+| [graph_multihop_609.md](graph_multihop_609.md) | 2026-12-19 | 609 篇全库建图、200 题问答与异常重试，首轮判对 132 题，重试后判对 144 题 |
+| [retrieval_comparison_20261219.md](retrieval_comparison_20261219.md) | 2026-12-19 | 文档检索排名与 13 题、69 题同题对照。本轮 169 道有答案题的 USED 优先 Hit@10 为 100%，Recall@10 为 87.28% |
 
 ## 指标口径
 
