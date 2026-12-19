@@ -199,7 +199,7 @@ class AgentBuilder:
             raise ValueError("Graph storage requires a database path")
         if storage_layout(path) == "plugin":
             raise ValueError(
-                "Legacy database detected; run `python -m mcs migrate --source OLD --target NEW`"
+                "Legacy database detected; run `python -m mcs migrate --allow-estimate --source OLD --target NEW`"
             )
 
         llm = cfg.llm
@@ -334,6 +334,8 @@ def create_agent(
         raise ValueError("provider or a directly injected llm is required")
     if llm is None and not (model or llm_model):
         raise ValueError("model is required")
+    if storage not in (None, "graph"):
+        raise ValueError("Only graph storage is supported. Migrate plugin databases first.")
     storage = "graph"
     writable = allow_learn if allow_learn is not None else not native_options
     cfg = AgentConfig(

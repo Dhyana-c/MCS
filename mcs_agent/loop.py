@@ -25,6 +25,7 @@ from typing import Any
 
 from mcs.core.errors import MemoryShuttingDown
 from mcs.core.graph import Graph
+from mcs.core.mcs import MCS
 from mcs.core.ranking import rank_observations
 from mcs.core.request_budget import BudgetError, RequestBudget
 from mcs_agent.attention import IDS
@@ -163,13 +164,17 @@ class MemoryAgent:
         pin_cap_ratio: float = 0.7,
         token_counter: Callable[[str], int] | None = None,
     ) -> None:
+        if isinstance(memory, MCS):
+            memory = memory.graph
         self.memory = memory
         self._shutting_down = False  # B1：记忆关闭中（_dispatch 捕 MemoryShuttingDown 置位）
         # 裸 callable 自动包 CallableAgentLLM（保既有注入式测试零改动）；AgentLLMInterface 直用
         self.llm: AgentLLMInterface = (
             llm if isinstance(llm, AgentLLMInterface) else CallableAgentLLM(llm)
         )
-        self.request_budget = request_budget
+        self.request_budget = request_budget or (
+            memory.budget if isinstance(memory, Graph) else None
+        )
         self.schemas, self.dispatch = build_toolset(BUILTIN_TOOLS, tools)
 
         if isinstance(memory, Graph):

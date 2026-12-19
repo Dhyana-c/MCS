@@ -371,6 +371,7 @@ class Writer:
             db.execute("INSERT INTO vector_jobs VALUES(?,?,'chunk')", (source, universe))
             if run_id():
                 db.execute("INSERT OR IGNORE INTO source_runs VALUES(?,?)", (source, run_id()))
+            db.execute("INSERT INTO unextracted VALUES(?)", (source,))
             result.append(source)
         return result
 
@@ -398,14 +399,18 @@ class Writer:
         skip_collapsed=False,
         structured_timestamp=None,
         structured_anchor="structured",
+        manifest_record=None,
     ):
+        from .provenance import save_manifest
+
         if not body.strip():
             raise ValueError("Empty document")
         sha = hashlib.sha256(body.encode()).hexdigest()
         doc = doc or sha
         with self.lock, request_scope(self.budget):
             existing = self.store.rows(
-                "SELECT id,hash FROM documents WHERE universe=? AND doc=? AND chunk=?",
+                """SELECT id,hash,EXISTS(SELECT 1 FROM unextracted WHERE source=documents.id)
+                FROM documents WHERE universe=? AND doc=? AND chunk=?""",
                 universe,
                 doc,
                 chunk,
@@ -413,8 +418,10 @@ class Writer:
             if existing:
                 if existing[0][1] != sha:
                     raise ValueError("Changed chunk requires a new document version")
-                if not supplement:
+                if not supplement and not existing[0][2]:
                     with self.store.write() as db:
+                        if manifest_record:
+                            save_manifest(db, manifest_record)
                         if location:
                             db.execute(
                                 "INSERT OR IGNORE INTO source_locations VALUES(?,?,?)",
@@ -493,18 +500,25 @@ class Writer:
                 matched, facts = self.resolve(data, universe, anchored)
             else:
                 matched, facts = bindings, {}
-            source = existing[0][0] if supplement else uid("S")
+            source = existing[0][0] if existing else uid("S")
             refs = {}
             written = []
             pending = 0
             endorsement_sources = []
             with self.store.write() as db:
-                if not supplement:
+                if manifest_record:
+                    save_manifest(db, manifest_record)
+                if not existing:
                     db.execute(
                         "INSERT INTO documents(id,universe,doc,chunk,hash,body) VALUES(?,?,?,?,?,?)",
                         (source, universe, doc, chunk, sha, body),
                     )
                     db.execute("INSERT INTO vector_jobs VALUES(?,?,'chunk')", (source, universe))
+                if not supplement:
+                    if existing:
+                        promoted = db.execute("DELETE FROM unextracted WHERE source=?", (source,))
+                        if not promoted.rowcount:
+                            raise ValueError("Source was concurrently extracted. Retry ingest.")
                     endorsement_sources = self._endorsement_documents(
                         db, universe, endorsements
                     )

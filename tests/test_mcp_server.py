@@ -310,7 +310,7 @@ def test_query_implicit_termination_via_real_loop():
     """B 类：脚本化 LLM 首轮无 tool_calls → 真实 MemoryAgent 直接答复 → run_query 透传。
 
     验证 mcs_mcp 走真实 agent loop（``CallableAgentLLM`` 注入、非 mock 掉 agent）。
-    memory 用最小 fake（implicit termination 不调 search/learn 等原语，仅需 graph_summary）。
+    使用内存 Graph 和显式估算预算，裸 callable 无法提供严格请求计数。
     """
     from mcs import Graph
     from mcs_agent.loop import MemoryAgent
@@ -318,7 +318,9 @@ def test_query_implicit_termination_via_real_loop():
     def llm_call(messages, tools):
         return {"content": "real-agent final answer", "tool_calls": []}
 
-    memory = Graph(":memory:")
+    from mcs.core.request_budget import RequestBudget
+
+    memory = Graph(":memory:", budget=RequestBudget(strict=False))
     try:
         agent = MemoryAgent(memory, llm_call, max_turns=4)
         server = MCPServer.from_agent(agent)

@@ -2,7 +2,7 @@
 
 MCS 将文本组织成带原文溯源的**实体、事实与事件**图，通过单一原生 `Graph` 内核统一存储、写入、检索、修订与维护。查询由 `mcs_agent` 的 ReAct 循环驱动：围绕当前焦点展开完整节点和可见一跳，按需回读并核验原文，在有限上下文窗口内交付带引用的回答。
 
-> **架构已统一到单一 `Graph` 内核**：`create_mcs`、`Phase1Builder` 和 `MCS` 保留为兼容门面，但底层不再装配旧插件管线、旧存储或第二套查询引擎。已有旧插件 SQLite 库必须先运行只读重建迁移命令 `python -m mcs migrate --source OLD.db --target NEW.db`，详见 [迁移与兼容边界](docs/migration.md)。
+> **架构已统一到单一 `Graph` 内核**：`create_mcs`、`Phase1Builder` 和 `MCS` 保留为兼容门面，但底层不再装配旧插件管线、旧存储或第二套查询引擎。已有旧插件 SQLite 库必须先运行只读重建迁移命令 `python -m mcs migrate --allow-estimate --source OLD.db --target NEW.db`，详见 [迁移与兼容边界](docs/migration.md)。
 
 ## 快速开始
 
@@ -101,7 +101,7 @@ python -m mcs reindex --db memory.db
 python -m mcs source <节点ID> --db memory.db
 python -m mcs history <节点ID> --db memory.db --html history.html
 python -m mcs replay <run_id> --trace-db trace.db --html replay.html
-python -m mcs migrate --source old.db --target new.db --checkpoint ./jobs/migrate
+python -m mcs migrate --allow-estimate --source old.db --target new.db --checkpoint ./jobs/migrate
 ```
 
 ## 作为 Agent 服务与 MCP Server

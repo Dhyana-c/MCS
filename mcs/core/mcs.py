@@ -35,7 +35,7 @@ class MCS:
         No legacy Node objects are manufactured. Native source/entity/fact/event
         identifiers live in ``ctx.native_result`` and ``metadata['native_result']``.
         """
-        from mcs.core.provenance import manifest
+        from mcs.core.provenance import prepare_manifest
 
         if isinstance(data, str):
             data = IngestInput(content=data)
@@ -48,10 +48,8 @@ class MCS:
         version = merged.get("version")
         kwargs = {"doc": doc, "chunk": chunk}
         if version is not None:
-            original, versioned_doc = manifest(
-                self._graph.store, data.content, doc, universe, version, [data.content]
-            )
-            kwargs.update(doc=versioned_doc, location=(original, 0))
+            record = prepare_manifest(data.content, doc, universe, version, [data.content])
+            kwargs.update(doc=record.doc, location=(record.key, 0), manifest_record=record)
 
         endorsements = []
         if data.source is not None:

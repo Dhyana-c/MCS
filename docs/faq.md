@@ -44,7 +44,7 @@ MCS（Maximum-Context Subgraph）是一个基于原生 `Graph` 内核、带原�
 
 ### 旧插件数据库能直接打开吗？
 
-不能。原生 `Graph` 使用 `APP_ID = 0x4D435332` 区分布局，检测到旧插件库会拒绝打开写入。请先用 `python -m mcs migrate --source OLD.db --target NEW.db` 做只读重建迁移，详见[迁移与兼容边界](migration.md)。
+不能。原生 `Graph` 使用 `APP_ID = 0x4D435332` 区分布局，检测到旧插件库会拒绝打开写入。请先用 `python -m mcs migrate --allow-estimate --source OLD.db --target NEW.db` 做只读重建迁移，详见[迁移与兼容边界](migration.md)。
 
 ### 数据如何持久化？
 

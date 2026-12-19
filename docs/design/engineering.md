@@ -81,7 +81,7 @@ Graph 公共查询原语包括：
 命令：
 
 ```bash
-python -m mcs migrate --source OLD.db --target NEW.db
+python -m mcs migrate --allow-estimate --source OLD.db --target NEW.db
 ```
 
 迁移原则：

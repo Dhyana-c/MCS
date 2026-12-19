@@ -51,6 +51,7 @@
 
 ```powershell
 .venv\Scripts\python.exe -m mcs migrate `
+  --allow-estimate `
   --source path/to/old_plugin.db `
   --target path/to/new_native.db `
   --checkpoint path/to/migrate_checkpoint `
@@ -58,7 +59,7 @@
   --model deepseek-chat
 ```
 
-也可以在 Python 中直接调用 `from mcs.core.migrate import migrate`（可显式传入带 `counter` 或 `total` 的 `Graph` 实例控制预算）。
+CLI 需要显式指定 `--allow-estimate`。Python 的 `mcs.core.migrate.migrate` 默认严格计数，传入 `budget=RequestBudget(counter=...)` 或使用已配置预算的 Graph。
 
 ### 是否调用 LLM 与消耗 token？
 
@@ -72,7 +73,8 @@
 
 ## 4. 校验、续跑与回滚
 
-- **校验产物**：完成后在 `checkpoint/report.json` 输出 `source_sha256`、`source_wal_sha256`、`source_unchanged`、`chunks_migrated`、`chunks_replayed`、`chunks_skipped`、`source_samples_verified`、`target_integrity` 和 `legacy_nodes_not_converted`；同时执行目标库 `integrity_check`、`foreign_key_check`、源库（含存在时的 `-wal` 侧车文件）迁移前后 SHA-256 比对以及跨页完整分块抽样。
+- **断点恢复**：新检查点绑定目标库身份。恢复时逐块核对已完成记录的来源、哈希和正文，旧检查点通过校验后升级。目标库丢失、被替换或数据回退时停止。请恢复对应的库和检查点，或指定全新目标和检查点重新迁移。
+- **校验产物**：完成后在 `checkpoint/report.json` 输出 `source_sha256`、`source_wal_sha256`、`source_unchanged`、`chunks_verified`、`chunks_migrated`、`chunks_replayed`、`chunks_skipped`、`source_samples_verified`、`target_integrity` 和 `legacy_nodes_not_converted`；同时执行目标库 `integrity_check`、`foreign_key_check`、源库（含存在时的 `-wal` 侧车文件）迁移前后 SHA-256 比对以及跨页完整分块抽样。
 - **断点续跑**：中断后使用相同的 `--source`、`--target` 和 `--checkpoint` 重跑，已完成的块会被跳过并保留累计 `migrated` / `replayed` 计数；纯续跑同样会从目标库抽样核验原文；已完成但尚未更新 checkpoint 的重复块计入 `chunks_replayed`。
 - **禁止混写**：目标库若已存在且非空，必须存在匹配的 `checkpoint/state.json`，否则拒绝合并写入。
 - **回滚方式**：旧库全程以只读方式打开，切流前可随时退回旧库。一旦新库产生新的写入，不能简单丢弃新库回到旧库，应先停写并单独导出新提交数据。

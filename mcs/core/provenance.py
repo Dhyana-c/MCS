@@ -5,6 +5,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from mcs.stores.graph_store import digest
 
@@ -91,29 +92,51 @@ def verified_span(store, span):
     return span["source"], url, body, coords, text, pos, text[pos:end]
 
 
-def manifest(store, text, name, universe, version, parts):
+class Manifest(NamedTuple):
+    key: str
+    universe: str
+    name: str
+    version: str
+    doc: str
+    sha: str
+    text: str
+    lengths: str
+    parts: list[str]
+
+
+def prepare_manifest(text, name, universe, version, parts):
     sha = hashlib.sha256(text.encode()).hexdigest()
     name = name or sha
     version = version or ""
     key = digest(universe, name, version)
     doc = name if not version else f"{name}#mcs-version={key}"
     lengths = json.dumps([len(p) for p in parts])
+    return Manifest(key, universe, name, version, doc, sha, text, lengths, parts)
+
+
+def save_manifest(db, record):
+    key, universe, name, version, doc, sha, text, lengths, parts = record
+    old = db.execute("SELECT hash,lengths FROM originals WHERE id=?", (key,)).fetchone()
+    if old and tuple(old) != (sha, lengths):
+        raise ValueError("Changed document or chunk layout requires a new version")
+    if not old:
+        existing = db.execute(
+            "SELECT chunk,body FROM documents WHERE universe=? AND doc=?", (universe, doc)
+        ).fetchall()
+        expected = {str(i): p for i, p in enumerate(parts)}
+        if any(expected.get(c) != b for c, b in existing):
+            raise ValueError("Existing chunks differ from supplied document")
+        db.execute(
+            "INSERT INTO originals VALUES(?,?,?,?,?,?,?,?)",
+            (key, universe, name, version, doc, sha, text, lengths),
+        )
+
+
+def manifest(store, text, name, universe, version, parts):
+    record = prepare_manifest(text, name, universe, version, parts)
     with store.write() as db:
-        old = db.execute("SELECT hash,lengths FROM originals WHERE id=?", (key,)).fetchone()
-        if old and tuple(old) != (sha, lengths):
-            raise ValueError("Changed document or chunk layout requires a new version")
-        if not old:
-            existing = db.execute(
-                "SELECT chunk,body FROM documents WHERE universe=? AND doc=?", (universe, doc)
-            ).fetchall()
-            expected = {str(i): p for i, p in enumerate(parts)}
-            if any(expected.get(c) != b for c, b in existing):
-                raise ValueError("Existing chunks differ from supplied document")
-            db.execute(
-                "INSERT INTO originals VALUES(?,?,?,?,?,?,?,?)",
-                (key, universe, name, version, doc, sha, text, lengths),
-            )
-    return key, doc
+        save_manifest(db, record)
+    return record.key, record.doc
 
 
 def evidence(store, node_id, limit=5, offset=0):

@@ -126,14 +126,18 @@ def migrate(
     if target.exists() and storage_layout(target) not in (None, "graph"):
         raise ValueError("Target is not a native Graph database")
     checkpoint = (
-        Path(checkpoint).resolve() if checkpoint else target.with_suffix(target.suffix + ".migration")
+        Path(checkpoint).resolve()
+        if checkpoint
+        else target.with_suffix(target.suffix + ".migration")
     )
     state_path = checkpoint / "state.json"
     report_path = checkpoint / "report.json"
     checkpoint.mkdir(parents=True, exist_ok=True)
     source_hash, source_wal_hash = _snapshot_hashes(source)
     if target.exists() and target.stat().st_size and not state_path.exists():
-        raise ValueError("Refusing to merge into an existing Graph without its migration checkpoint")
+        raise ValueError(
+            "Refusing to merge into an existing Graph without its migration checkpoint"
+        )
     state = read(state_path) if state_path.exists() else {}
     if state and (state.get("source") != str(source) or state.get("source_hash") != source_hash):
         raise ValueError("Migration checkpoint belongs to a different source snapshot")
@@ -141,12 +145,16 @@ def migrate(
         raise ValueError("Migration checkpoint belongs to a different target database")
     if state and state.get("source_wal_hash") != source_wal_hash:
         raise ValueError("Migration checkpoint belongs to a different source WAL snapshot")
+    if state.get("database_id") and (not target.exists() or not target.stat().st_size):
+        raise ValueError("Migration target is missing or empty")
+    database_id = state.get("database_id")
     completed = set(state.get("completed", []))
     skipped = list(state.get("skipped", []))
     migrated = state.get("migrated", 0)
     replayed = state.get("replayed", 0)
     state = {
-        "schema": 1,
+        "schema": 2,
+        "database_id": database_id,
         "source": str(source),
         "source_hash": source_hash,
         "source_wal_hash": source_wal_hash,
@@ -162,13 +170,28 @@ def migrate(
         target,
         llm=llm,
         embedding=embedding,
-        budget=budget or RequestBudget(strict=False),
+        budget=budget or RequestBudget(),
     )
     samples = []
     try:
         database_path = native.store.rows("PRAGMA database_list")[0][2]
         if not database_path or Path(database_path).resolve() != target:
             raise ValueError("Migration graph must be the target database")
+        with native.store.write() as target_db:
+            target_db.execute(
+                "CREATE TABLE IF NOT EXISTS migration_identity("
+                "singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL)"
+            )
+            identity = target_db.execute("SELECT id FROM migration_identity").fetchone()
+            if database_id and (not identity or identity[0] != database_id):
+                raise ValueError("Migration target database identity changed")
+            if not identity:
+                target_db.execute(
+                    "INSERT INTO migration_identity VALUES(1,lower(hex(randomblob(16))))"
+                )
+            state["database_id"] = target_db.execute(
+                "SELECT id FROM migration_identity"
+            ).fetchone()[0]
         uri = source.as_uri() + "?mode=ro"
         db = sqlite3.connect(uri, uri=True)
         try:
@@ -177,10 +200,13 @@ def migrate(
                 raise ValueError("Legacy SQLite integrity check failed: " + integrity)
             universes, legacy_nodes = _universe_map(db)
             rows = _chunk_rows(db)
+            # Checkpoint progress is only a hint. Verify against the read-only
+            # snapshot before any paid work, including for pre-identity checkpoints.
+            verified = {}
+            pending = []
+            checked_skips = []
             for doc, chunk, expected, content in rows:
                 key = digest(doc, chunk, expected)
-                if key in completed:
-                    continue
                 reasons = []
                 if not isinstance(content, str) or not content.strip():
                     reasons.append("missing_content")
@@ -190,17 +216,39 @@ def migrate(
                 if len(owners) != 1:
                     reasons.append("ambiguous_universe")
                 if reasons:
-                    skipped.append({"doc": doc, "chunk": chunk, "reasons": reasons})
-                    completed.add(key)
-                    state.update(completed=sorted(completed), skipped=skipped)
-                    write(state_path, state)
+                    checked_skips.append({"doc": doc, "chunk": chunk, "reasons": reasons})
                     continue
                 universe = next(iter(owners))
+                if key not in completed:
+                    pending.append((key, doc, chunk, content, universe))
+                    continue
+                found = native.store.rows(
+                    """SELECT id,hash,body FROM documents
+                    WHERE universe=? AND doc=? AND chunk=?
+                    AND NOT EXISTS (SELECT 1 FROM unextracted WHERE source=documents.id)""",
+                    universe,
+                    doc,
+                    str(chunk),
+                )
+                if not found or found[0][1] != expected or found[0][2] != content:
+                    raise ValueError("Migration target missing or changed completed chunk")
+                verified[key] = found[0][0]
+                if len(samples) < 10:
+                    samples.append((found[0][0], content))
+            if len(verified) != migrated + replayed:
+                raise ValueError("Migration target counts disagree with checkpoint")
+            skipped = checked_skips
+            completed = {digest(doc, chunk, expected) for doc, chunk, expected, _ in rows}
+            completed.difference_update(item[0] for item in pending)
+            state.update(completed=sorted(completed), skipped=skipped)
+            write(state_path, state)
+            for key, doc, chunk, content, universe in pending:
                 result = native.ingest(content, doc=doc, chunk=str(chunk), universe=universe)
                 if result.get("duplicate"):
                     replayed += 1
                 else:
                     migrated += 1
+                verified[key] = result["source"]
                 if len(samples) < 10:
                     samples.append((result["source"], content))
                 completed.add(key)
@@ -215,15 +263,11 @@ def migrate(
                     progress({"doc": doc, "chunk": chunk, "universe": universe})
         finally:
             db.close()
-        if len(samples) < 10:
-            seen_ids = {sid for sid, _ in samples}
-            for sid, body in native.store.rows(
-                "SELECT id, body FROM documents ORDER BY id LIMIT ?", 10
-            ):
-                if sid not in seen_ids:
-                    samples.append((sid, body))
-                    if len(samples) >= 10:
-                        break
+        if (
+            len(verified) + len(skipped) != len(rows)
+            or len(set(verified.values())) != migrated + replayed
+        ):
+            raise ValueError("Migration target coverage mismatch")
         for source_id, content in samples:
             if _read_full_chunk(native, source_id) != content:
                 raise ValueError("Migrated source sampling failed")
@@ -247,7 +291,9 @@ def migrate(
             "chunks_skipped": skipped,
             "source_samples_verified": len(samples),
             "target_integrity": target_integrity,
-            "derived_data_rebuilt": ["concepts", "relations", "events", "vectors"],
+            "chunks_verified": len(verified),
+            "derived_data_rebuilt": ["concepts", "relations", "events"]
+            + (["vectors"] if native.index.encoder else []),
         }
         write(report_path, report)
         return report

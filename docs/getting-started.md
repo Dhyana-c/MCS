@@ -125,7 +125,7 @@ mcs.shutdown()
 如果手里有旧插件 SQLite 库，**不要直接用 `Graph` / `create_mcs` / `create_agent` 打开写入**，先做一次性只读重建迁移：
 
 ```powershell
-.venv\Scripts\python.exe -m mcs migrate --source old.db --target new.db --checkpoint ./jobs/migrate
+.venv\Scripts\python.exe -m mcs migrate --allow-estimate --source old.db --target new.db --checkpoint ./jobs/migrate
 ```
 
 详见[迁移与兼容边界](migration.md)。

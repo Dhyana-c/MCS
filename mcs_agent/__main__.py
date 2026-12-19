@@ -105,7 +105,7 @@ def _run_cli(argv: list[str]) -> None:
     if args.action == "query" and not Path(args.db).is_file():
         p.error("Database not found")
     if storage_layout(args.db) == "plugin":
-        p.error("旧库请先运行 python -m mcs migrate --source OLD --target NEW")
+        p.error("旧库请先运行 python -m mcs migrate --allow-estimate --source OLD --target NEW")
     if not args.allow_estimate:
         p.error(
             "Use Python RequestBudget(counter=...) for strict mode, or opt in with --allow-estimate"

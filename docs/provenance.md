@@ -45,3 +45,11 @@ python -m mcs undo <修正ID> --db memory.db
 ## 可重复的故障注入
 
 `python -m bench.multihop_rag.revision_eval bench/multihop_rag/outputs/native02/graph.db bench/multihop_rag/outputs/new-repair` 需要配置 MCS_MODEL、MCS_BASE_URL 和 MCS_API_KEY。测试使用包含指定 Spotify 英文事实的图，先对源库创建 SQLite 备份，再在副本中注入否定错误。核对回答、修正后的文本、证据一致性与撤销结果。复核后测试副本会撤销修正以验证恢复，报告保留撤销前的结果。这是指定事实核查，不能据此推算自然问答的错误发现率。
+
+## 背书与正式抽取
+
+`SourceData` 保存的背书原文可以先用于溯源。之后按同一 universe、文档名、分块 ID 和正文正式摄入时，系统复用来源 ID 并执行抽取。成功后重复提交会跳过抽取，即使第一次抽取返回了空结果。失败时可重试。
+
+旧 Graph 库首次打开时，系统把存在背书关联且没有直接抽取证据的原文标记为待抽取。旧库没有记录抽取状态，因此曾经抽取为空的这类原文可能在下次正式摄入时多抽取一次。没有留下背书关联的旧原文无法自动识别。
+
+`MCS.ingest(..., version=...)` 的单块版本记录与知识写入共同提交。多块文档保留原有的逐块提交和续写机制。

@@ -130,6 +130,8 @@ def main():
 
         if not args.source or not args.target:
             p.error("migrate requires --source and --target")
+        if not args.allow_estimate:
+            p.error("Use Python RequestBudget(counter=...) or opt in with --allow-estimate")
         key = os.getenv("MCS_API_KEY", "")
         if not args.model or (not key and args.provider != "ollama"):
             p.error("Configure MCS_MODEL and MCS_API_KEY for source-grounded rebuild")
@@ -204,7 +206,7 @@ def main():
         "maintain",
         "supplement",
     ):
-        p.error("旧库请先运行 python -m mcs migrate --source OLD --target NEW")
+        p.error("旧库请先运行 python -m mcs migrate --allow-estimate --source OLD --target NEW")
     if args.action in ("plan", "reindex", "history", "undo", "source"):
         graph = Graph(args.db, embedding=encoder)
         try:

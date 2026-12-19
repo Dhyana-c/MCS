@@ -170,6 +170,17 @@ class Store:
                 CREATE VIEW IF NOT EXISTS active_events AS
                     SELECT * FROM events WHERE id NOT IN (SELECT old FROM redirects);
             """)
+            # Only source-only documents need a marker. Upgrade known historical
+            # endorsements once without reclassifying successful empty extractions on reopen.
+            with self.write() as db:
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='unextracted'"
+                ).fetchone():
+                    db.execute(
+                        "CREATE TABLE unextracted(source TEXT PRIMARY KEY REFERENCES documents ON DELETE CASCADE)"
+                    )
+                    db.execute("""INSERT INTO unextracted
+                        SELECT DISTINCT source FROM endorsements EXCEPT SELECT source FROM evidence""")
             self.db.execute("CREATE INDEX IF NOT EXISTS aliases_by_entity ON aliases(entity)")
             if "hop" not in {r[1] for r in self.db.execute("PRAGMA table_info(vectors)")}:
                 with self.write() as db:

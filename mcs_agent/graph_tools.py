@@ -28,7 +28,7 @@ def graph_prompt(enabled):
     return "\n".join(parts)
 
 
-def configure_graph_tools(agent, tools, *, plugin=False):
+def configure_graph_tools(agent, tools):
     from copy import deepcopy
 
     agent.schemas = deepcopy(agent.schemas)
@@ -50,26 +50,6 @@ def configure_graph_tools(agent, tools, *, plugin=False):
         }
     )
     agent.dispatch["events_for"] = (lambda m, a: m.events_for(**a), {})
-    specs = {s["function"]["name"]: s["function"] for s in agent.schemas}
-    if plugin:
-        if tools.enabled is not None and "events_for" not in tools.enabled:
-            del agent.dispatch["events_for"]
-            agent.schemas.pop()
-        if "search" in specs and agent.memory.index:
-            specs["search"]["description"] = "按关键词、向量或顶层入口查找候选。"
-            specs["search"]["parameters"]["properties"]["mode"]["enum"].append("hybrid")
-            agent.dispatch["search"] = (
-                lambda m, a: m.search(**{"mode": "hybrid", **a}),
-                tools.params.get("search", {}),
-            )
-        if "associate" in specs and agent.request_budget:
-            specs["associate"]["parameters"]["properties"].pop("limit", None)
-        if "events_for" in agent.dispatch:
-            agent.dispatch["events_for"] = (
-                agent.dispatch["events_for"][0],
-                tools.params.get("events_for", {}),
-            )
-        return
     unsupported = {"split", "merge", "get_cross_universe_edges", "link_cross_universe"}
     agent.schemas = [
         schema for schema in agent.schemas if schema["function"]["name"] not in unsupported

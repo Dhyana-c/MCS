@@ -9,8 +9,9 @@ import pytest
 from mcs.core.checkpoint import read, write
 from mcs.core.graph import Graph
 from mcs.core.migrate import migrate
+from mcs.core.request_budget import BudgetError, RequestBudget
 from mcs.stores.graph_store import storage_layout
-from tests.graph_helpers import provider
+from tests.graph_helpers import counter, provider
 
 
 def _legacy(path):
@@ -40,7 +41,10 @@ def _legacy(path):
             (doc, "0", hashlib.sha256(content.encode()).hexdigest(), content),
         )
     db.execute("INSERT INTO document_chunks VALUES('bad','0','wrong','哈希不符')")
-    db.execute("INSERT INTO document_chunks VALUES('unknown','0',?,'世界不明')", (hashlib.sha256("世界不明".encode()).hexdigest(),))
+    db.execute(
+        "INSERT INTO document_chunks VALUES('unknown','0',?,'世界不明')",
+        (hashlib.sha256("世界不明".encode()).hexdigest(),),
+    )
     db.execute("INSERT INTO document_chunks VALUES('missing','0','x',NULL)")
     db.commit()
     db.close()
@@ -55,7 +59,9 @@ def test_migrate_is_read_only_validated_and_replayable(tmp_path):
     empty = json.dumps({"entities": [], "facts": [], "events": []})
     llm = provider(lambda _: {"content": empty})
 
-    report = migrate(source, target, llm=llm, checkpoint=checkpoint)
+    report = migrate(
+        source, target, llm=llm, budget=RequestBudget(counter=counter), checkpoint=checkpoint
+    )
     assert source.read_bytes() == before
     assert report["chunks_migrated"] == 2
     assert report["source_samples_verified"] == 2
@@ -80,7 +86,9 @@ def test_migrate_is_read_only_validated_and_replayable(tmp_path):
     state["completed"] = []
     state["migrated"] = 0
     write(state_path, state)
-    replay = migrate(source, target, llm=llm, checkpoint=checkpoint)
+    replay = migrate(
+        source, target, llm=llm, budget=RequestBudget(counter=counter), checkpoint=checkpoint
+    )
     assert replay["chunks_migrated"] == 0
     assert replay["chunks_replayed"] == 2
     assert source.read_bytes() == before
@@ -95,10 +103,12 @@ def test_migration_checkpoint_rejects_a_different_target(tmp_path):
     _legacy(source)
     empty = json.dumps({"entities": [], "facts": [], "events": []})
     llm = provider(lambda _: {"content": empty})
-    migrate(source, first, llm=llm, checkpoint=checkpoint)
+    migrate(source, first, llm=llm, budget=RequestBudget(counter=counter), checkpoint=checkpoint)
 
     with pytest.raises(ValueError, match="different target database"):
-        migrate(source, second, llm=llm, checkpoint=checkpoint)
+        migrate(
+            source, second, llm=llm, budget=RequestBudget(counter=counter), checkpoint=checkpoint
+        )
     assert not second.exists()
 
 
@@ -109,7 +119,13 @@ def test_migration_rejects_a_graph_for_another_target(tmp_path):
     _legacy(source)
     empty = json.dumps({"entities": [], "facts": [], "events": []})
     llm = provider(lambda _: {"content": empty})
-    migrate(source, first, llm=llm, checkpoint=tmp_path / "first-checkpoint")
+    migrate(
+        source,
+        first,
+        llm=llm,
+        budget=RequestBudget(counter=counter),
+        checkpoint=tmp_path / "first-checkpoint",
+    )
     graph = Graph(first)
     try:
         with pytest.raises(ValueError, match="must be the target database"):
@@ -135,9 +151,7 @@ def test_migrate_long_chunk_and_pure_resume_preserves_counts_and_samples(tmp_pat
         """
     )
     ext = {"source_tracking": {"sources": [{"doc_id": "big", "chunk_id": "0"}]}}
-    db.execute(
-        "INSERT INTO nodes VALUES('e1','概念','__reality__',?)", (json.dumps(ext),)
-    )
+    db.execute("INSERT INTO nodes VALUES('e1','概念','__reality__',?)", (json.dumps(ext),))
     db.execute(
         "INSERT INTO document_chunks VALUES('big','0',?,?)",
         (hashlib.sha256(long_text.encode()).hexdigest(), long_text),
@@ -147,11 +161,15 @@ def test_migrate_long_chunk_and_pure_resume_preserves_counts_and_samples(tmp_pat
 
     empty = json.dumps({"entities": [], "facts": [], "events": []})
     llm = provider(lambda _: {"content": empty})
-    first = migrate(source, target, llm=llm, checkpoint=checkpoint)
+    first = migrate(
+        source, target, llm=llm, budget=RequestBudget(counter=counter), checkpoint=checkpoint
+    )
     assert first["chunks_migrated"] == 1
     assert first["source_samples_verified"] == 1
 
-    resumed = migrate(source, target, llm=llm, checkpoint=checkpoint)
+    resumed = migrate(
+        source, target, llm=llm, budget=RequestBudget(counter=counter), checkpoint=checkpoint
+    )
     assert resumed["chunks_migrated"] == 1
     assert resumed["chunks_replayed"] == 0
     assert resumed["source_samples_verified"] == 1
@@ -179,7 +197,9 @@ def test_migrate_skipped_only_persists_state_and_tracks_wal_hash(tmp_path):
 
     empty = json.dumps({"entities": [], "facts": [], "events": []})
     llm = provider(lambda _: {"content": empty})
-    report = migrate(source, target, llm=llm, checkpoint=checkpoint)
+    report = migrate(
+        source, target, llm=llm, budget=RequestBudget(counter=counter), checkpoint=checkpoint
+    )
     assert report["source_wal_sha256"] == hashlib.sha256(b"").hexdigest()
     state = read(checkpoint / "state.json")
     assert len(state["completed"]) == 1
@@ -187,7 +207,9 @@ def test_migrate_skipped_only_persists_state_and_tracks_wal_hash(tmp_path):
 
     wal.write_bytes(b"changed")
     with pytest.raises(ValueError, match="WAL snapshot"):
-        migrate(source, target, llm=llm, checkpoint=checkpoint)
+        migrate(
+            source, target, llm=llm, budget=RequestBudget(counter=counter), checkpoint=checkpoint
+        )
 
 
 def test_cli_migrate_supports_openai_and_rejects_legacy_db_early(monkeypatch, tmp_path):
@@ -224,6 +246,10 @@ def test_cli_migrate_supports_openai_and_rejects_legacy_db_early(monkeypatch, tm
             "openai",
         ],
     )
+    with pytest.raises(SystemExit):
+        cli_mod.main()
+    assert not captured
+    sys.argv.append("--allow-estimate")
     cli_mod.main()
     assert isinstance(captured["llm"], OpenAIAgentLLM)
     assert captured["llm"].base_url == "https://api.openai.com/v1"
@@ -241,3 +267,35 @@ def test_cli_migrate_supports_openai_and_rejects_legacy_db_early(monkeypatch, tm
         with pytest.raises(SystemExit) as exc:
             agent_cli_mod.main([action, arg, "--db", str(source)])
         assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("failure", ["missing", "replaced", "rollback", "corrupt"])
+def test_resume_checks_target_contents(tmp_path, failure):
+    source, target = tmp_path / "old.db", tmp_path / "new.db"
+    _legacy(source)
+    llm = provider(lambda _: {"content": '{"entities":[],"facts":[],"events":[]}'})
+    opts = dict(llm=llm, budget=RequestBudget(counter=counter))
+    migrate(source, target, **opts)
+    if failure in ("missing", "replaced"):
+        target.rename(tmp_path / "backup.db")
+        if failure == "replaced":
+            Graph(target).shutdown()
+    else:
+        db = sqlite3.connect(target)
+        try:
+            if failure == "rollback":
+                db.execute("DELETE FROM documents WHERE doc='d2'")
+            else:
+                db.execute("UPDATE documents SET body='wrong' WHERE doc='d2'")
+            db.commit()
+        finally:
+            db.close()
+    with pytest.raises(ValueError, match="target"):
+        migrate(source, target, **opts)
+
+
+def test_migration_default_strict(tmp_path):
+    source = tmp_path / "old.db"
+    _legacy(source)
+    with pytest.raises(BudgetError):
+        migrate(source, tmp_path / "new.db", llm=provider(lambda _: pytest.fail("sent")))

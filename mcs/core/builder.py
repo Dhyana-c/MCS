@@ -76,7 +76,7 @@ class MCSBuilder:
             if storage_layout(path) == "plugin":
                 raise ValueError(
                     "Legacy database detected. It will not be opened for writing; "
-                    "run `python -m mcs migrate --source OLD --target NEW` first"
+                    "run `python -m mcs migrate --allow-estimate --source OLD --target NEW` first"
                 )
         return path
 

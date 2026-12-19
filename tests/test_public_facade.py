@@ -81,9 +81,7 @@ def test_legacy_source_endorses_entities_and_facts():
             {"id": "a", "name": "张三", "quote": "张三"},
             {"id": "b", "name": "甲", "quote": "甲"},
         ],
-        "facts": [
-            {"text": "张三在甲工作", "refs": ["a", "b"], "quote": "张三在甲工作"}
-        ],
+        "facts": [{"text": "张三在甲工作", "refs": ["a", "b"], "quote": "张三在甲工作"}],
         "events": [],
     }
     try:
@@ -202,10 +200,16 @@ def test_package_dependency_boundaries_are_clean():
     for py in sorted(agent_root.rglob("*.py")):
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] == "mcs":
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and node.module.split(".")[0] == "mcs"
+            ):
                 for alias in node.names:
                     if alias.name.startswith("_"):
-                        private_imports.append(f"{py}:{node.lineno} from {node.module} import {alias.name}")
+                        private_imports.append(
+                            f"{py}:{node.lineno} from {node.module} import {alias.name}"
+                        )
     assert private_imports == [], f"Private mcs imports in mcs_agent/: {private_imports}"
 
 
@@ -232,3 +236,85 @@ def test_mcs_builder_accepts_graph_overrides_without_mutation(tmp_path):
         assert mcs_obj.graph.writer.budget is mcs_obj.graph.budget
     finally:
         mcs_obj.shutdown()
+
+
+def test_native_agent_budget_and_storage(tmp_path):
+    from mcs_agent.loop import MemoryAgent
+
+    llm = provider(lambda _: pytest.fail("sent"))
+    graph = Graph(tmp_path / "test.db", llm=llm)
+    try:
+        agent = MemoryAgent(graph, llm)
+        assert agent.request_budget is graph.budget
+        assert "预算保护" in agent.chat("query")
+        wrapped = MemoryAgent(MCS(graph), llm)
+        assert wrapped.memory is graph and wrapped.request_budget is graph.budget
+        with pytest.raises(ValueError, match="storage"):
+            create_agent(":memory:", llm=llm, storage="plugin")
+    finally:
+        graph.shutdown()
+
+
+def test_endorsement_promotion(tmp_path):
+    calls = []
+    llm = provider(
+        lambda _: calls.append(1) or {"content": '{"entities":[],"facts":[],"events":[]}'}
+    )
+    graph = Graph(tmp_path / "test.db", llm=llm, budget=RequestBudget(strict=False))
+    try:
+        first = graph.ingest("summary", endorsements=[dict(doc="d", content="raw")])
+        calls.clear()
+        result = graph.ingest("raw", doc="d")
+        assert calls == [1]
+        assert result["source"] == first["endorsement_sources"][0]
+        assert graph.ingest("raw", doc="d")["duplicate"]
+        assert calls == [1]
+    finally:
+        graph.shutdown()
+
+
+def test_atomic_manifest(tmp_path):
+    graph = Graph(tmp_path / "test.db")
+    graph.writer.ask = lambda *_: {"entities": [], "facts": [], "events": []}
+    try:
+        facade = MCS(graph)
+        with pytest.raises(ValueError):
+            facade.ingest(IngestInput(content="bad", timestamp="invalid"), doc="v", version="1")
+        assert not graph.store.rows("SELECT id FROM originals")
+        assert facade.ingest("fixed", doc="v", version="1").persisted
+    finally:
+        graph.shutdown()
+
+
+def test_old_endorsement_upgrade_and_failed_promotion(tmp_path):
+    path = tmp_path / "old.db"
+    graph = Graph(path)
+    try:
+        result = graph.ingest(
+            "Alice",
+            data={
+                "entities": [{"id": "a", "name": "Alice", "quote": "Alice"}],
+                "facts": [],
+                "events": [],
+            },
+            endorsements=[dict(doc="d", content="raw")],
+        )
+        source = result["endorsement_sources"][0]
+        with graph.store.write() as db:
+            db.execute("DROP TABLE unextracted")
+    finally:
+        graph.shutdown()
+    empty = {"entities": [], "facts": [], "events": []}
+    graph = Graph(path)
+    try:
+        with pytest.raises(ValueError):
+            graph.ingest("raw", doc="d", data=empty, structured_timestamp="invalid")
+        assert graph.store.rows("SELECT source FROM unextracted WHERE source=?", source)
+        assert graph.ingest("raw", doc="d", data=empty)["source"] == source
+    finally:
+        graph.shutdown()
+    graph = Graph(path)
+    try:
+        assert graph.ingest("raw", doc="d")["duplicate"]
+    finally:
+        graph.shutdown()

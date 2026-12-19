@@ -31,7 +31,7 @@ plugin_configs:
     path: /data/mcs.db
 ```
 
-> 请勿使用指向旧插件库的 `db_path`；旧库须先经 `python -m mcs migrate --source OLD.db --target NEW.db` 迁移。另外，`mcs_mcp` 会透传 `mcs_config` 给 `MCSBuilder._validate()`，因此 `write_llm` 不能指向 `MCSBuilder` 不支持的自定义 LLM 名。
+> 请勿使用指向旧插件库的 `db_path`；旧库须先经 `python -m mcs migrate --allow-estimate --source OLD.db --target NEW.db` 迁移。另外，`mcs_mcp` 会透传 `mcs_config` 给 `MCSBuilder._validate()`，因此 `write_llm` 不能指向 `MCSBuilder` 不支持的自定义 LLM 名。
 
 ## 3. 运行与客户端接入
 
