@@ -4,61 +4,45 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 
+from mcs.core.config_env import resolve_settings
 from mcs.core.llms import build_llm
+from mcs.core.quickstart import get_quickstart_story, load_quickstart_demo
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import storage_layout
 
 from . import Embedding, Graph
 
 
-def demo(encoder):
+def demo(encoder, lang: str = "en"):
     graph = Graph(":memory:", embedding=encoder)
     try:
-        names = {"c": "公司甲", "d": "研发部", "a": "张三", "b": "李四", "x": "王五"}
-        facts = [("d", "c", "研发部隶属于公司甲")]
-        for role in ("a", "b", "x"):
-            facts.extend(
-                [
-                    (role, "c", names[role] + "是公司甲员工"),
-                    (role, "d", names[role] + "在研发部工作"),
-                ]
-            )
-        event = "张三于2024年1月加入公司甲"
-        body = "。".join([f[2] for f in facts] + [event])
-        result = graph.ingest(
-            body,
-            data={
-                "entities": [
-                    {"name": name, "quote": name, "id": key} for key, name in names.items()
-                ],
-                "facts": [{"text": text, "quote": text, "refs": [a, b]} for a, b, text in facts],
-                "events": [
-                    {
-                        "text": event,
-                        "quote": event,
-                        "refs": ["a", "c"],
-                        "time": "2024年1月",
-                        "date": "2024-01",
-                    }
-                ],
-            },
-        )
-        c, a = result["entities"]["c"], result["entities"]["a"]
-        plans = graph.propose(c)
-        print("公司直接邻居（压缩前）", len(graph.store.outgoing(c)))
-        graph.store.apply_cuts(plans)
-        print("公司直接邻居（压缩后）", len(graph.store.outgoing(c)))
-        print(graph.find_path(c, a))
-        print(graph.find_path(a, c))
-        print(graph.timeline(refs=[a]))
+        story = get_quickstart_story(lang)
+        loaded = load_quickstart_demo(graph, lang=lang)
+        print(f"=== MCS Offline Demo ({lang}) ===")
+        print(loaded["summary"])
+        seed = "Alice" if lang == "en" else "张三"
+        dept = "Platform Group" if lang == "en" else "智能平台组"
+        print("\n[search]", seed)
+        print(graph.search(seed, mode="keyword"))
+        print("\n[timeline]")
+        print(graph.timeline())
+        target_hits = graph.store.rows("SELECT id FROM nodes WHERE kind='entity' AND name=?", dept)
+        seed_hits = graph.store.rows("SELECT id FROM nodes WHERE kind='entity' AND name=?", seed)
+        if seed_hits and target_hits:
+            print(f"\n[path] {seed} -> {dept}")
+            print(graph.find_path(seed_hits[0][0], target_hits[0][0]))
+        print("\n[multi-hop question]", story.question)
+        print("[unanswerable check]", story.unanswerable_question)
         if encoder:
             graph.index.refresh(100)
             if graph.store.rows("SELECT 1 FROM vector_jobs"):
                 raise RuntimeError("Embedding smoke test failed")
-            print(graph.search("research department", mode="vector", kind="entity", limit=1))
+            print(
+                "\n[vector search]",
+                graph.search("research department", mode="vector", kind="entity", limit=1),
+            )
     finally:
         graph.shutdown()
 
@@ -85,7 +69,10 @@ def main():
         ],
     )
     p.add_argument("value", nargs="?")
-    p.add_argument("--db", default="memory.db")
+    p.add_argument("--db")
+    p.add_argument(
+        "--lang", choices=("en", "zh"), default="en", help="Language for demo sample data"
+    )
     p.add_argument("--source", type=Path, help="Read-only legacy plugin database for migrate")
     p.add_argument("--target", type=Path, help="New native Graph database for migrate")
     p.add_argument("--vectors", action="store_true")
@@ -103,10 +90,10 @@ def main():
     p.add_argument(
         "--auto-split", action="store_true", help="Review pressure after writes (extra model calls)"
     )
-    p.add_argument("--model", default=os.getenv("MCS_MODEL"))
-    p.add_argument("--provider", default="deepseek")
+    p.add_argument("--model")
+    p.add_argument("--provider")
     p.add_argument("--thinking", choices=("enabled", "disabled"))
-    p.add_argument("--base-url", default=os.getenv("MCS_BASE_URL"))
+    p.add_argument("--base-url")
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--working", type=int, default=50000)
     p.add_argument("--output", type=int, default=4096)
@@ -124,7 +111,21 @@ def main():
             f"Agent CLI '{args.action}' has moved to `python -m mcs_agent {args.action}` "
             "to keep `mcs` free of `mcs_agent` dependencies."
         )
-    encoder = Embedding() if args.vectors or args.action == "reindex" else None
+    settings = resolve_settings(
+        provider=args.provider,
+        model=args.model,
+        base_url=args.base_url,
+        db_path=args.db,
+        allow_estimate=True if args.allow_estimate else None,
+    )
+    args.db = settings.db_path
+    args.provider = settings.provider
+    args.model = settings.model
+    args.base_url = settings.base_url
+    args.allow_estimate = settings.allow_estimate
+    encoder = (
+        Embedding(url=settings.embedding_url) if args.vectors or args.action == "reindex" else None
+    )
     if args.action == "migrate":
         from .core.migrate import migrate
 
@@ -132,15 +133,14 @@ def main():
             p.error("migrate requires --source and --target")
         if not args.allow_estimate:
             p.error("Use Python RequestBudget(counter=...) or opt in with --allow-estimate")
-        key = os.getenv("MCS_API_KEY", "")
-        if not args.model or (not key and args.provider != "ollama"):
+        if not args.model or not settings.has_credentials:
             p.error("Configure MCS_MODEL and MCS_API_KEY for source-grounded rebuild")
         backend = build_llm(
             args.provider,
             args.model,
-            api_key=key,
+            api_key=settings.api_key,
             base_url=args.base_url,
-            auth_token=os.getenv("MCS_AUTH_TOKEN") if args.provider == "claude" else None,
+            auth_token=settings.auth_token if args.provider == "claude" else None,
             thinking=args.thinking,
         )
         budget = RequestBudget(
@@ -176,7 +176,7 @@ def main():
             print(json.dumps(entry, ensure_ascii=False))
         return
     if args.action == "demo":
-        demo(encoder)
+        demo(encoder, lang=args.lang)
         return
     if args.limit < 1 or args.split_rounds < 1:
         p.error("Positive limit and split-rounds required")
@@ -238,15 +238,14 @@ def main():
         p.error(
             "Use Python RequestBudget(counter=...) for strict mode, or opt in with --allow-estimate"
         )
-    key = os.getenv("MCS_API_KEY", "")
-    if not args.model or (not key and args.provider != "ollama"):
+    if not args.model or not settings.has_credentials:
         p.error("Configure MCS_MODEL and MCS_API_KEY")
     backend = build_llm(
         args.provider,
         args.model,
-        api_key=key,
+        api_key=settings.api_key,
         base_url=args.base_url,
-        auth_token=os.getenv("MCS_AUTH_TOKEN") if args.provider == "claude" else None,
+        auth_token=settings.auth_token if args.provider == "claude" else None,
         thinking=args.thinking,
     )
     budget = RequestBudget(

@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a reproducible bug in MCS
+labels: [bug]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command, Python snippet, or Web UI steps (no secrets or private documents).
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment (`mcs doctor` output)
+      placeholder: Paste redacted output of `mcs doctor`
+    validations:
+      required: false

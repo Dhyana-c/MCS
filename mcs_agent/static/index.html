@@ -1,108 +1,502 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MCS 记忆助手</title>
+<title>MCS — Maximum-Context Subgraph</title>
 <style>
+  :root {
+    --bg: #f3f5f9;
+    --panel: #ffffff;
+    --border: #dfe4ec;
+    --text: #162032;
+    --muted: #607089;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --fact: #0f766e;
+    --entity: #1d4ed8;
+    --event: #b45309;
+    --ok: #15803d;
+    --err: #b91c1c;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
   * { box-sizing: border-box; }
   body {
-    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-    margin: 0; background: #f0f2f5; color: #1a1a1a;
-  }
-  #app {
-    max-width: 760px; margin: 0 auto;
-    display: flex; flex-direction: column; height: 100vh;
+    margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column;
   }
   header {
-    padding: 14px 18px; background: #fff;
-    border-bottom: 1px solid #e4e6eb;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 10px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   }
-  header h1 { margin: 0; font-size: 17px; font-weight: 600; }
-  header span { font-size: 12px; color: #888; }
-  #messages { flex: 1; overflow-y: auto; padding: 18px; }
+  header .title { display: flex; align-items: center; gap: 10px; }
+  header h1 { margin: 0; font-size: 16px; font-weight: 700; }
+  .badge {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
+    background: var(--accent-soft); color: var(--accent); border: 1px solid #bfdbfe;
+  }
+  .badge.demo { background: #fef3c7; color: #92400e; border-color: #fde68a; }
+  #summary { font-size: 12px; color: var(--muted); }
+  main {
+    flex: 1; min-height: 0; padding: 12px;
+    display: grid; grid-template-columns: 310px 1fr 370px; grid-template-rows: 1fr 1fr; gap: 12px;
+  }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .panel-head {
+    padding: 9px 12px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted);
+  }
+  .panel-body { padding: 10px 12px; flex: 1; overflow-y: auto; min-height: 0; }
+  #import-panel { grid-column: 1; grid-row: 1; }
+  #events-panel { grid-column: 1; grid-row: 2; }
+  #chat-panel { grid-column: 2; grid-row: 1 / 3; }
+  #graph-panel { grid-column: 3; grid-row: 1; }
+  #trace-panel { grid-column: 3; grid-row: 2; }
+  input[type="text"], textarea {
+    width: 100%; border: 1px solid #cbd5e1; border-radius: 7px; padding: 7px 9px;
+    font-size: 13px; font-family: inherit; outline: none;
+  }
+  input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; min-height: 92px; }
+  button {
+    border: none; border-radius: 7px; padding: 7px 11px; font-size: 12px; font-weight: 600;
+    cursor: pointer; background: var(--accent); color: #fff;
+  }
+  button.secondary { background: #e2e8f0; color: var(--text); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+  .chip {
+    background: var(--accent-soft); color: var(--accent); border: 1px solid #bfdbfe;
+    font-weight: 500; font-size: 11px; padding: 4px 8px; border-radius: 999px;
+  }
+  .status { font-size: 12px; margin-top: 6px; color: var(--muted); white-space: pre-wrap; }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+  #messages { display: flex; flex-direction: column; gap: 10px; }
   .msg {
-    margin-bottom: 12px; max-width: 78%; padding: 10px 14px;
-    border-radius: 14px; line-height: 1.55; white-space: pre-wrap;
-    word-break: break-word;
+    max-width: 88%; padding: 9px 12px; border-radius: 10px; font-size: 13px;
+    line-height: 1.5; white-space: pre-wrap; word-break: break-word;
   }
-  .user { background: #2563eb; color: #fff; margin-left: auto; }
-  .agent { background: #fff; border: 1px solid #e4e6eb; }
-  .sys { color: #999; font-size: 12px; text-align: center; max-width: 100%; }
-  #input-bar {
-    display: flex; gap: 8px; padding: 12px;
-    background: #fff; border-top: 1px solid #e4e6eb;
+  .msg.user { background: var(--accent); color: #fff; align-self: flex-end; }
+  .msg.agent { background: #f8fafc; border: 1px solid var(--border); align-self: flex-start; }
+  .msg.sys { color: var(--muted); font-size: 12px; align-self: center; }
+  .chat-footer { padding: 10px 12px; border-top: 1px solid var(--border); }
+  .chat-input-row { display: flex; gap: 8px; margin-top: 8px; }
+  .item {
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; margin-bottom: 7px;
+    font-size: 12px; background: #fafcff;
   }
-  #input {
-    flex: 1; padding: 10px 12px; border: 1px solid #d1d5db;
-    border-radius: 8px; font-size: 14px; outline: none;
+  .item.clickable { cursor: pointer; }
+  .item.clickable:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .tag {
+    display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 4px;
+    font-weight: 700; margin-right: 5px; font-family: var(--mono);
   }
-  #input:focus { border-color: #2563eb; }
-  #send {
-    padding: 10px 22px; background: #2563eb; color: #fff;
-    border: none; border-radius: 8px; cursor: pointer; font-size: 14px;
+  .tag.entity { background: #dbeafe; color: var(--entity); }
+  .tag.fact { background: #ccfbf1; color: var(--fact); }
+  .tag.event { background: #fef3c7; color: var(--event); }
+  .mono { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  pre.source-box {
+    background: #0f172a; color: #e2e8f0; border-radius: 7px; padding: 8px;
+    font-size: 11px; font-family: var(--mono); white-space: pre-wrap; word-break: break-word;
+    margin: 6px 0 0; max-height: 160px; overflow-y: auto;
   }
-  #send:disabled { background: #9ca3af; cursor: not-allowed; }
+  .kv { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-bottom: 8px; }
+  .kv strong { color: var(--text); }
+  @media (max-width: 1050px) {
+    main { grid-template-columns: 1fr; grid-template-rows: auto; overflow-y: auto; }
+    #import-panel, #events-panel, #chat-panel, #graph-panel, #trace-panel { grid-column: 1; grid-row: auto; min-height: 240px; }
+  }
 </style>
 </head>
 <body>
-<div id="app">
-  <header>
-    <h1>🧠 MCS 记忆助手</h1>
-    <span>基于记忆图谱的对话 agent</span>
-  </header>
-  <div id="messages"></div>
-  <div id="input-bar">
-    <input id="input" placeholder="输入消息，回车发送……" autocomplete="off">
-    <button id="send">发送</button>
+<header>
+  <div class="title">
+    <h1>MCS — Maximum-Context Subgraph</h1>
+    <span id="mode-badge" class="badge">loading</span>
   </div>
-</div>
+  <div id="summary">Connecting...</div>
+</header>
+
+<main>
+  <section id="import-panel" class="panel">
+    <div class="panel-head">
+      <span>1. Import</span>
+      <button id="load-demo-en" class="secondary" type="button">Load EN Sample</button>
+    </div>
+    <div class="panel-body">
+      <input id="doc-title" type="text" placeholder="Document name (e.g. policy.md)">
+      <textarea id="doc-text" style="margin-top:6px" placeholder="Paste text here, or upload a .txt / .md file below..."></textarea>
+      <div class="row">
+        <button id="ingest-btn" type="button">Ingest</button>
+        <label style="font-size:11px;color:var(--muted);cursor:pointer;">
+          <input id="file-input" type="file" accept=".txt,.md,text/plain,text/markdown" style="display:none">
+          <span style="padding:6px 9px;background:#e2e8f0;color:var(--text);border-radius:7px;font-weight:600;display:inline-block">Upload TXT/MD</span>
+        </label>
+        <button id="load-demo-zh" class="secondary" type="button">中文样例</button>
+      </div>
+      <div id="import-status" class="status"></div>
+    </div>
+  </section>
+
+  <section id="events-panel" class="panel">
+    <div class="panel-head">
+      <span>Events &amp; Source</span>
+      <button id="refresh-events" class="secondary" type="button">Refresh</button>
+    </div>
+    <div class="panel-body" id="events-body">
+      <div class="status">No events yet.</div>
+    </div>
+  </section>
+
+  <section id="chat-panel" class="panel">
+    <div class="panel-head">
+      <span>2. Memory Chat</span>
+      <span class="mono">POST /chat</span>
+    </div>
+    <div class="panel-body" id="messages"></div>
+    <div class="chat-footer">
+      <div id="sample-chips" class="row" style="margin-top:0"></div>
+      <div class="chat-input-row">
+        <input id="chat-input" type="text" placeholder="Ask a cross-document question..." autocomplete="off">
+        <button id="send-btn" type="button">Send</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="graph-panel" class="panel">
+    <div class="panel-head">
+      <span>3. Graph Explorer</span>
+      <button id="graph-root-btn" class="secondary" type="button">Root</button>
+    </div>
+    <div class="panel-body" id="graph-body">
+      <div class="status">No nodes yet.</div>
+    </div>
+  </section>
+
+  <section id="trace-panel" class="panel">
+    <div class="panel-head">
+      <span>4. Execution Trace</span>
+      <span class="mono">GET /trace/latest</span>
+    </div>
+    <div class="panel-body" id="trace-body">
+      <div class="status">Ask a question to inspect searches, hops, focus switches, evidence, and tokens.</div>
+    </div>
+  </section>
+</main>
+
 <script>
-const messagesEl = document.getElementById("messages");
-const inputEl = document.getElementById("input");
-const sendBtn = document.getElementById("send");
+const el = (id) => document.getElementById(id);
+
+function setStatus(target, text, cls = "") {
+  target.textContent = text;
+  target.className = "status" + (cls ? " " + cls : "");
+}
 
 function addMsg(text, role) {
   const div = document.createElement("div");
   div.className = "msg " + role;
   div.textContent = text;
-  messagesEl.appendChild(div);
-  messagesEl.scrollTop = messagesEl.scrollHeight;
+  const box = el("messages");
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
   return div;
 }
 
-async function sendMsg() {
-  const text = inputEl.value.trim();
-  if (!text || sendBtn.disabled) return;
-  inputEl.value = "";
-  sendBtn.disabled = true;
-  addMsg(text, "user");
-  const thinking = addMsg("思考中……", "sys");
+async function fetchJson(url, opts) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) {}
+  if (!res.ok) {
+    const detail = (data && (data.detail || data.message)) || text || res.statusText;
+    throw new Error(`${res.status}: ${detail}`);
+  }
+  return data;
+}
+
+async function refreshMeta() {
   try {
-    const r = await fetch("/chat", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({message: text}),
+    const m = await fetchJson("/meta");
+    const badge = el("mode-badge");
+    el("load-demo-en").hidden = el("load-demo-zh").hidden = m.mode !== "demo";
+    const demo = m.mode === "demo";
+    for (const id of ["ingest-btn", "doc-text", "doc-title", "file-input"]) el(id).disabled = demo;
+    if (demo) el("doc-text").placeholder = m.lang === "zh"
+      ? "离线模式使用预设问答。请点击示例问题，导入资料请使用真实模型。"
+      : "Offline mode uses scripted answers. Try the sample questions or start live mode to import documents.";
+    badge.textContent = m.mode === "demo" ? "Offline Demo" : "Live";
+    badge.className = "badge" + (m.mode === "demo" ? " demo" : "");
+    el("summary").textContent = m.summary || "Empty graph — import text or load the sample story.";
+    const chips = el("sample-chips");
+    chips.innerHTML = "";
+    (m.sample_questions || []).forEach((q, idx) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "chip";
+      b.textContent = m.lang === "zh"
+        ? (idx === 0 ? "多跳问题" : "无答案问题")
+        : (idx === 0 ? "Try multi-hop question" : "Try unanswerable question");
+      b.title = q;
+      b.onclick = () => { el("chat-input").value = q; sendChat(); };
+      chips.appendChild(b);
     });
-    thinking.remove();
-    if (!r.ok) {
-      addMsg("（出错：" + r.status + "）", "sys");
-    } else {
-      const data = await r.json();
-      addMsg(data.reply || "（空回复）", "agent");
-    }
   } catch (e) {
-    thinking.remove();
-    addMsg("（请求失败：" + e + "）", "sys");
-  } finally {
-    sendBtn.disabled = false;
-    inputEl.focus();
+    el("summary").textContent = "Failed to load metadata: " + e.message;
   }
 }
 
-sendBtn.addEventListener("click", sendMsg);
-inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") sendMsg(); });
-inputEl.focus();
+async function loadGraph(nodeId = "__seed_root__") {
+  const body = el("graph-body");
+  try {
+    const data = await fetchJson("/graph/expand?node_id=" + encodeURIComponent(nodeId));
+    body.innerHTML = "";
+    const center = data.node;
+    const head = document.createElement("div");
+    head.className = "item";
+    const kind = center.id === "__seed_root__" ? "entity" : (center.node_class === "事实" ? "fact" : "entity");
+    head.innerHTML = `<span class="tag ${kind}">${center.id === "__seed_root__" ? "root" : kind}</span><strong></strong> <span class="mono">deg=${center.degree ?? 0}</span>`;
+    head.querySelector("strong").textContent = center.name || center.id;
+    if (center.id !== "__seed_root__") {
+      const srcBtn = document.createElement("button");
+      srcBtn.type = "button";
+      srcBtn.className = "secondary";
+      srcBtn.style.marginLeft = "8px";
+      srcBtn.textContent = "Source";
+      srcBtn.onclick = () => showSource(center.id);
+      head.appendChild(srcBtn);
+    }
+    body.appendChild(head);
+    if (!data.nodes.length) {
+      const empty = document.createElement("div");
+      empty.className = "status";
+      empty.textContent = "No visible neighbors.";
+      body.appendChild(empty);
+      return;
+    }
+    data.nodes.forEach((n) => {
+      const card = document.createElement("div");
+      card.className = "item clickable";
+      const cls = n.node_class === "事实" ? "fact" : "entity";
+      const tag = document.createElement("span");
+      tag.className = "tag " + cls;
+      tag.textContent = cls;
+      const title = document.createElement("strong");
+      title.textContent = n.name || n.id;
+      const meta = document.createElement("div");
+      meta.className = "mono";
+      meta.textContent = `${n.id}  deg=${n.degree ?? 0}`;
+      card.append(tag, title);
+      if (n.content && n.content !== n.name) {
+        const desc = document.createElement("div");
+        desc.style.marginTop = "3px";
+        desc.textContent = n.content;
+        card.appendChild(desc);
+      }
+      card.appendChild(meta);
+      card.onclick = () => loadGraph(n.id);
+      body.appendChild(card);
+    });
+  } catch (e) {
+    body.innerHTML = "";
+    const err = document.createElement("div");
+    err.className = "status err";
+    err.textContent = e.message;
+    body.appendChild(err);
+  }
+}
+
+async function refreshEvents() {
+  const body = el("events-body");
+  try {
+    const data = await fetchJson("/events?limit=20");
+    body.innerHTML = "";
+    if (!data.events.length) {
+      body.innerHTML = '<div class="status">No events recorded yet.</div>';
+      return;
+    }
+    data.events.forEach((ev) => {
+      const card = document.createElement("div");
+      card.className = "item clickable";
+      const tag = document.createElement("span");
+      tag.className = "tag event";
+      tag.textContent = ev.raw || ev.start || "event";
+      const text = document.createElement("span");
+      text.textContent = ev.content;
+      const meta = document.createElement("div");
+      meta.className = "mono";
+      meta.textContent = ev.id;
+      card.append(tag, text, meta);
+      card.onclick = () => showSource(ev.id);
+      body.appendChild(card);
+    });
+  } catch (e) {
+    body.innerHTML = "";
+    const err = document.createElement("div");
+    err.className = "status err";
+    err.textContent = e.message;
+    body.appendChild(err);
+  }
+}
+
+async function showSource(nodeId) {
+  const body = el("events-body");
+  let old = body.querySelector("pre.source-box");
+  if (old) old.remove();
+  try {
+    const data = await fetchJson("/source?node_id=" + encodeURIComponent(nodeId));
+    const pre = document.createElement("pre");
+    pre.className = "source-box";
+    pre.textContent = `[source for ${nodeId}]\n` + data.text;
+    body.prepend(pre);
+  } catch (e) {
+    const pre = document.createElement("pre");
+    pre.className = "source-box";
+    pre.textContent = "Source lookup failed: " + e.message;
+    body.prepend(pre);
+  }
+}
+
+async function refreshTrace() {
+  const body = el("trace-body");
+  try {
+    const data = await fetchJson("/trace/latest");
+    const t = data.trace;
+    if (!t) return;
+    body.innerHTML = "";
+    const kv = document.createElement("div");
+    kv.className = "kv";
+    kv.innerHTML =
+      `<span>termination: <strong>${t.termination}</strong></span>` +
+      `<span>LLM calls: <strong>${t.llm_calls.length}</strong></span>` +
+      `<span>tools: <strong>${t.tool_calls.length}</strong></span>` +
+      `<span>tokens: <strong>${t.total_tokens ?? "n/a"}</strong></span>` +
+      `<span>latency: <strong>${t.total_latency_ms}ms</strong></span>`;
+    body.appendChild(kv);
+
+    t.tool_calls.forEach((tc, idx) => {
+      const card = document.createElement("div");
+      card.className = "item";
+      const header = document.createElement("div");
+      header.textContent = `#${idx + 1} ${tc.tool_name} · ${tc.latency_ms}ms`;
+      const args = document.createElement("div");
+      args.className = "mono";
+      args.textContent = "args: " + (tc.args_summary || "{}");
+      const res = document.createElement("div");
+      res.style.marginTop = "3px";
+      res.style.whiteSpace = "pre-wrap";
+      res.textContent = (tc.error ? "ERROR: " + tc.error : tc.result_summary || "").slice(0, 260);
+      card.append(header, args, res);
+      body.appendChild(card);
+    });
+
+    const evKeys = Object.keys(t.evidence || {});
+    if (evKeys.length) {
+      const evHead = document.createElement("div");
+      evHead.className = "mono";
+      evHead.style.margin = "8px 0 4px";
+      evHead.textContent = "Verified evidence refs: " + evKeys.join(", ");
+      body.appendChild(evHead);
+    }
+  } catch (e) {
+    body.textContent = e.message;
+  }
+}
+
+async function sendChat() {
+  const input = el("chat-input");
+  const btn = el("send-btn");
+  const text = input.value.trim();
+  if (!text || btn.disabled) return;
+  input.value = "";
+  btn.disabled = true;
+  addMsg(text, "user");
+  const thinking = addMsg("Exploring memory graph...", "sys");
+  try {
+    const data = await fetchJson("/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: text }),
+    });
+    thinking.remove();
+    addMsg(data.reply || "(empty reply)", "agent");
+    await refreshTrace();
+    await refreshMeta();
+  } catch (e) {
+    thinking.remove();
+    addMsg("Error: " + e.message, "sys");
+  } finally {
+    btn.disabled = false;
+    input.focus();
+  }
+}
+
+async function doIngest() {
+  const btn = el("ingest-btn");
+  const status = el("import-status");
+  const title = el("doc-title").value.trim();
+  const text = el("doc-text").value.trim();
+  if (!text) {
+    setStatus(status, "Paste text or upload a file first.", "err");
+    return;
+  }
+  btn.disabled = true;
+  setStatus(status, "Ingesting...");
+  try {
+    const data = await fetchJson("/ingest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, text }),
+    });
+    setStatus(status, `Imported ${data.title}: ${data.entities} entities, ${data.facts} facts, ${data.events} events.`, "ok");
+    el("doc-text").value = "";
+    el("doc-title").value = "";
+    el("file-input").value = "";
+    await Promise.all([refreshMeta(), loadGraph(), refreshEvents()]);
+  } catch (e) {
+    setStatus(status, e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loadDemo(lang) {
+  const status = el("import-status");
+  setStatus(status, "Loading sample story...");
+  try {
+    const data = await fetchJson("/demo/load", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang }),
+    });
+    setStatus(status, `Loaded ${data.documents} sample docs (${lang}). ${data.summary}`, "ok");
+    await Promise.all([refreshMeta(), loadGraph(), refreshEvents()]);
+  } catch (e) {
+    setStatus(status, e.message, "err");
+  }
+}
+
+el("send-btn").onclick = sendChat;
+el("chat-input").addEventListener("keydown", (e) => { if (e.key === "Enter") sendChat(); });
+el("ingest-btn").onclick = doIngest;
+el("load-demo-en").onclick = () => loadDemo("en");
+el("load-demo-zh").onclick = () => loadDemo("zh");
+el("graph-root-btn").onclick = () => loadGraph("__seed_root__");
+el("refresh-events").onclick = refreshEvents;
+el("file-input").addEventListener("change", (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  el("doc-title").value = file.name;
+  const reader = new FileReader();
+  reader.onload = () => { el("doc-text").value = String(reader.result || ""); };
+  reader.readAsText(file, "utf-8");
+});
+
+refreshMeta().then(() => Promise.all([loadGraph(), refreshEvents()]));
 </script>
 </body>
 </html>

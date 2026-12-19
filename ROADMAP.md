@@ -1,0 +1,17 @@
+# MCS Roadmap
+
+## Released in `0.2.0`
+- Unified native `Graph` core (entities, facts, immutable events, versioned source evidence).
+- Strictly unidirectional package layout (`mcs_mcp -> mcs_agent -> mcs`) enforced by AST tests.
+- Unified `MCS_*` environment configuration, `.env` loading, `mcs doctor`, and `mcs serve`.
+- Shared five-minute quickstart story across offline demo, Python examples, and the four-panel Web UI (Import / Chat / Graph Explorer / Execution Trace).
+- Read-only legacy database migration (`mcs migrate`) with WAL-aware SHA-256 verification and resumable checkpoints.
+- Multi-OS / Python 3.10–3.13 CI matrix and clean-wheel smoke tests.
+
+## Next Priorities
+1. **Fresh `0.2.0` benchmark validation**: Re-run MultiHop-RAG (`seed=42` plus an unseen holdout seed) directly on the unified `Graph` core.
+2. **Strong non-graph baseline & ablations**: Compare `BM25 + vector + source-readback Agent` (same model and token budget) against native `Graph`, and ablate directional compression vs. uncompressed hubs and fact nodes vs. flat triples.
+3. **Latency & token efficiency**: Fast/slow routing to cut simple-query latency and average tokens per query well below ~70K.
+4. **Conversational memory improvements**: Root-cause and fix historical LoCoMo gaps (multi-hop, temporal anchoring, state updates).
+5. **Document lifecycle**: Multi-universe and versioned support in `bulk.py`, plus explicit document deprecation / retraction workflows.
+6. **Repository hygiene**: Archive remaining legacy plugin-era specs under `openspec/`.

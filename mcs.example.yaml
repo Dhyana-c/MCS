@@ -1,0 +1,14 @@
+# Copy to mcs.yaml and export DEEPSEEK_API_KEY before running mcs-mcp or legacy MCSConfig callers.
+# Keep secrets in environment variables — never commit API keys into YAML files.
+
+preset: knowledge_graph
+write_llm: deepseek
+read_llm: deepseek
+token_budget: 8000
+
+plugin_configs:
+  deepseek_llm:
+    model: deepseek-v4-flash
+    api_key: ${DEEPSEEK_API_KEY}
+  sqlite_storage:
+    path: ./memory.db

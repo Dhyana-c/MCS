@@ -1,0 +1,18 @@
+name: Feature request
+description: Propose an improvement or capability
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do that MCS currently makes hard or impossible?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: Optional design ideas or alternatives considered.
+    validations:
+      required: false

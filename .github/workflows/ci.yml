@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: python -m pip install --upgrade pip && pip install -e ".[dev,agent,yaml,mcp,vector]"
+
+      - name: Lint with ruff
+        run: ruff check mcs mcs_agent mcs_mcp tests bench/tests mcs_cli.py
+
+      - name: Run core tests
+        run: pytest -q
+
+      - name: Run benchmark scaffold tests
+        run: pytest bench/tests -q
+
+      - name: Run offline examples
+        env:
+          MCS_LLM_MODE: mock
+        run: |
+          python examples/quickstart.py
+          python examples/basic_usage.py
+          python examples/wiki_example.py
+
+  wheel-smoke:
+    name: Wheel build & clean-venv smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Install wheel into a clean virtualenv and smoke-test
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install --upgrade pip
+          /tmp/smoke/bin/pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          /tmp/smoke/bin/mcs demo
+          /tmp/smoke/bin/mcs demo --lang zh
+          /tmp/smoke/bin/mcs doctor
+          /tmp/smoke/bin/pip install "$(ls "$GITHUB_WORKSPACE"/dist/*.whl)[agent]"
+          /tmp/smoke/bin/python -c "from fastapi.testclient import TestClient; from mcs_agent.app import build_demo_agent, create_app; a=build_demo_agent(); c=TestClient(create_app(a, mode='demo')); assert c.get('/').status_code==200; assert c.get('/health').json()=={'ok':True}; assert c.post('/chat', json={'message':c.get('/meta').json()['sample_questions'][0]}).status_code==200; assert c.get('/trace/latest').json()['trace']['tool_calls']; a.memory.shutdown(); print('WHEEL_SMOKE_OK')"

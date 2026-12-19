@@ -1,0 +1,12 @@
+services:
+  mcs:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/data
+    env_file:
+      - path: .env
+        required: false
+    # Remove --demo when MCS_PROVIDER, MCS_MODEL, MCS_API_KEY, and MCS_ALLOW_ESTIMATE=1 are set in .env.
+    command: ["mcs", "serve", "--host", "0.0.0.0", "--port", "8000", "--demo"]

@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
 
+from mcs.core.config_env import resolve_settings
 from mcs.core.index import Embedding
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import storage_layout
@@ -79,15 +79,15 @@ def _run_cli(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog="python -m mcs_agent", description=__doc__)
     p.add_argument("action", choices=["query", "evaluate"])
     p.add_argument("value")
-    p.add_argument("--db", default="memory.db")
+    p.add_argument("--db")
     p.add_argument("--vectors", action="store_true")
     p.add_argument("--auto-split", action="store_true")
     p.add_argument("--auto-revise", action="store_true")
     p.add_argument("--trace-db", help="Opt in to local recording of query, source and model text")
-    p.add_argument("--model", default=os.getenv("MCS_MODEL"))
-    p.add_argument("--provider", default="deepseek")
+    p.add_argument("--model")
+    p.add_argument("--provider")
     p.add_argument("--thinking", choices=("enabled", "disabled"))
-    p.add_argument("--base-url", default=os.getenv("MCS_BASE_URL"))
+    p.add_argument("--base-url")
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--working", type=int, default=50000)
     p.add_argument("--output", type=int, default=4096)
@@ -100,6 +100,18 @@ def _run_cli(argv: list[str]) -> None:
         help="Allow local UTF-8 byte estimation instead of a verified provider counter",
     )
     args = p.parse_args(argv)
+    settings = resolve_settings(
+        provider=args.provider,
+        model=args.model,
+        base_url=args.base_url,
+        db_path=args.db,
+        allow_estimate=True if args.allow_estimate else None,
+    )
+    args.db = settings.db_path
+    args.provider = settings.provider
+    args.model = settings.model
+    args.base_url = settings.base_url
+    args.allow_estimate = settings.allow_estimate
     if args.limit < 1 or args.turns < 1:
         p.error("Positive limit and turns required")
     if args.action == "query" and not Path(args.db).is_file():
@@ -110,10 +122,9 @@ def _run_cli(argv: list[str]) -> None:
         p.error(
             "Use Python RequestBudget(counter=...) for strict mode, or opt in with --allow-estimate"
         )
-    key = os.getenv("MCS_API_KEY", "")
-    if not args.model or (not key and args.provider != "ollama"):
+    if not args.model or not settings.has_credentials:
         p.error("Configure MCS_MODEL and MCS_API_KEY")
-    encoder = Embedding() if args.vectors else None
+    encoder = Embedding(url=settings.embedding_url) if args.vectors else None
     budget = RequestBudget(
         window=args.window, working=args.working, output=args.output, total=args.total, strict=False
     )
@@ -124,7 +135,8 @@ def _run_cli(argv: list[str]) -> None:
         provider=args.provider,
         thinking=args.thinking,
         base_url=args.base_url,
-        api_key=key,
+        api_key=settings.api_key,
+        llm_auth_token=settings.auth_token,
         embedding=encoder,
         auto_split=args.auto_split,
         auto_revise=args.auto_revise,

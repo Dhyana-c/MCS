@@ -2,9 +2,25 @@
 
 > 所有归档 change 的按时间倒序索引。每个条目链接到对应的 `openspec/changes/archive/` 目录。
 
-## 未发布
+## 0.2.0 — 2026-12-19
 
-- 移除 Agent 的 `arbitrate` 工具、MemoryStore 同名方法与 `adjudicate` 提示词。默认提示按启用的工具生成。保留事件查询和互斥关系，无需为此变更迁移数据。
+### Major Architecture & Onboarding Release
+- **Single native `Graph` core**: Unified storage, extraction, resolution, retrieval, provenance, maintenance, and revisions onto `mcs.core.graph.Graph` (`APP_ID = 0x4D435332`). Removed legacy plugin pipelines, `SQLiteStore`, `InMemoryStore`, and `MemoryStore`.
+- **Clean package boundaries**: Moved shared LLM adapters (`OpenAIAgentLLM`, `AnthropicAgentLLM`, `CallableAgentLLM`), `build_llm`, `bounded_chat`, `DEFAULT_BASE_URLS`, and call-trace dataclasses into `mcs/core/llms/`. Enforced unidirectional `mcs_mcp -> mcs_agent -> mcs` via AST regression tests (`tests/test_public_facade.py`).
+- **Source provenance & reversible revisions**: Immutable document versions, character-level source coordinates (`evidence` / `endorsements`), `read_source` multi-scope inspection, independent review (`auto_revise`), and `undo`.
+- **Read-only legacy migration**: Added `mcs migrate --allow-estimate --source OLD.db --target NEW.db` with SHA-256 verification (including `-wal` sidecar), cross-page chunk sampling, and resumable checkpoints.
+- **Unified onboarding & configuration**:
+  - Unified `MCS_PROVIDER` / `MCS_MODEL` / `MCS_API_KEY` / `MCS_BASE_URL` / `MCS_DB` / `MCS_ALLOW_ESTIMATE` + lightweight `.env` loader (keeping legacy variables compatible).
+  - Added top-level `mcs` console script (`mcs demo`, `mcs serve`, `mcs doctor`, `mcs ingest`, `mcs query`, `mcs evaluate`, `mcs migrate`, ...).
+  - Shared five-minute quickstart story (`en` / `zh`) across `mcs demo`, `mcs serve --demo`, and `examples/quickstart.py`.
+  - Upgraded the built-in Web UI (`mcs_agent/static/index.html`) into a four-panel dashboard: Import (paste / TXT·MD upload / sample loader), Memory Chat, Graph Explorer (entities/facts/events/source), and Execution Trace panel.
+  - Added `pyyaml>=6` to `[project.optional-dependencies].agent`.
+- **Docs, CI & release hygiene**: Added English primary `README.md` + `README.zh-CN.md`, consolidated `docs/`, added `mcs.example.yaml`, GitHub Actions CI matrix (Python 3.10–3.13 × Linux/Windows + wheel smoke test), `SECURITY.md`, `ROADMAP.md`, Issue templates, and Dockerfile/Compose.
+
+### Breaking Changes
+- Removed runtime plugin APIs (`register_plugin`, `write_pipeline`, `query_engine`, `write_manager`, `read_manager`, custom import-path plugins, `prompt_overrides`, `auto_persist=False`, distinct `read_llm`/`write_llm`).
+- `mcs` no longer exports `create_agent`; import from `mcs_agent`. Agent CLI `query`/`evaluate` live in `mcs_agent.__main__` (accessible via `mcs query` / `mcs evaluate` or `python -m mcs_agent query|evaluate`).
+- `RequestBudget` defaults to `strict=True`; CLI and services require explicit `--allow-estimate` / `MCS_ALLOW_ESTIMATE=1` when no provider-exact token counter is supplied.
 
 ## 2026-07-26
 

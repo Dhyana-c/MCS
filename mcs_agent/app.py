@@ -1,36 +1,40 @@
-"""记忆 agent 的 FastAPI 对话后端（基础 app）。
+"""FastAPI backend and built-in four-panel Web UI for ``mcs_agent``.
 
-- ``create_app(agent)``：接受任意带 ``chat(user_message) -> str`` 的 agent，挂 ``/chat``、
-  ``/health``、``/graph/expand`` 基础路由 + 静态前端（``static/index.html``）。
-  仅基础 agent 能力——个人记忆应用（碎片 / 整合 / 日记 / 召回 / 管理看板）由独立 PyPI 包 / repo
-  ``mcs-mem`` 扩展（``mcs_mem.create_app`` 自建 app、复用本模块的 ``register_base_routes``，
-  详见 https://github.com/Dhyana-c/mcs-mem）。
-- ``register_base_routes(app, agent)``：基础路由注册，供 ``create_app`` 与下游扩展 app（如 ``mcs_mem``）复用。
-- ``build_agent_from_env()``：从环境变量构建生产 ``MemoryAgent``（经 ``AgentBuilder``）。
-- ``run()``：起 uvicorn（基础 agent app）。
+- ``create_app(agent)`` mounts ``/health``, ``/chat``, ``/graph/expand``, ``/ingest``,
+  ``/demo/load``, ``/events``, ``/source``, ``/trace/latest``, ``/meta``, and ``static/index.html``.
+- ``register_base_routes(app, agent)`` keeps ``POST /chat`` returning ``{"reply": ...}`` so
+  downstream apps (such as ``mcs-mem``) and existing clients stay fully compatible.
+- ``build_agent_from_env()`` supports both the unified ``MCS_*`` variables (plus ``.env``)
+  and legacy ``MCS_CONFIG`` + ``AGENT_LLM_*`` settings.
+- ``build_demo_agent()`` starts the full four-panel experience offline with zero API keys.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Protocol
 
 try:
     from fastapi import FastAPI, HTTPException
-    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.staticfiles import StaticFiles
     from pydantic import BaseModel
-except ImportError as exc:  # pragma: no cover - 仅 core-only 安装（无 [agent] extras）时触发
+except ImportError as exc:  # pragma: no cover - core-only install
     raise ImportError(
-        "mcs_agent.app 依赖 fastapi / pydantic（HTTP 服务后端），core-only 安装不含。"
-        "装一下即可：pip install mcs-core[agent]"
+        "mcs_agent.app depends on fastapi / pydantic (HTTP backend). "
+        'Install with: pip install "mcs-core[agent]"'
     ) from exc
 
+from mcs.core.config_env import resolve_settings
+from mcs.core.graph import Graph
+from mcs.core.quickstart import get_quickstart_story, load_quickstart_demo
 from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
+from mcs.stores.graph_store import REALITY
 from mcs_agent.builder import AgentBuilder, AgentConfig, LLMConfig
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.trace import ChatTrace
@@ -39,18 +43,19 @@ __all__ = [
     "create_app",
     "register_base_routes",
     "build_agent_from_env",
+    "build_demo_agent",
     "run",
     "ChatRequest",
     "ChatResponse",
+    "IngestRequest",
+    "DemoLoadRequest",
 ]
 
 _trace_logger = logging.getLogger(__name__ + ".trace")
 _trace_logger.setLevel(logging.INFO)
-# 确保 trace 日志在默认部署下可见（root logger 默认 WARNING 会丢弃 INFO）。
-# 若已有 handler（如外部 dictConfig），避免重复输出。
 if not _trace_logger.handlers:
     _trace_logger.addHandler(logging.StreamHandler())
-    _trace_logger.propagate = False  # 自挂 handler 后关冒泡，避免 root 也配 handler 时双打
+    _trace_logger.propagate = False
 
 
 class ChatRequest(BaseModel):
@@ -61,34 +66,165 @@ class ChatResponse(BaseModel):
     reply: str
 
 
+class IngestRequest(BaseModel):
+    title: str = ""
+    text: str
+    work_id: str | None = None
+
+
+class DemoLoadRequest(BaseModel):
+    lang: str = "en"
+
+
 class _AgentProto(Protocol):
     def chat(self, user_message: str) -> str: ...
 
 
-def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
-    """注册基础路由（``/chat`` / ``/health`` / ``/graph/expand``）。
+def serialize_trace(chat_trace: ChatTrace | None) -> dict[str, Any] | None:
+    if chat_trace is None:
+        return None
+    return {
+        "user_message": chat_trace.user_message,
+        "reply": chat_trace.reply,
+        "termination": chat_trace.termination,
+        "run_id": chat_trace.run_id,
+        "total_latency_ms": round(chat_trace.total_latency_ms, 1),
+        "total_tokens": chat_trace.total_tokens,
+        "used_refs": list(chat_trace.used_refs),
+        "evidence": dict(chat_trace.evidence),
+        "llm_calls": [
+            {
+                "model": c.model,
+                "latency_ms": round(c.latency_ms, 1),
+                "tool_call_names": list(c.tool_call_names),
+                "prompt_tokens": c.token_usage.prompt_tokens if c.token_usage else None,
+                "completion_tokens": c.token_usage.completion_tokens if c.token_usage else None,
+                "total_tokens": c.token_usage.total_tokens if c.token_usage else None,
+                "reasoning_tokens": c.token_usage.reasoning_tokens if c.token_usage else None,
+            }
+            for c in chat_trace.llm_calls
+        ],
+        "tool_calls": [
+            {
+                "tool_name": t.tool_name,
+                "args_summary": t.args_summary,
+                "result_summary": t.result_summary,
+                "latency_ms": round(t.latency_ms, 1),
+                "error": t.error,
+            }
+            for t in chat_trace.tool_calls
+        ],
+        "source_flow": list(chat_trace.source_flow[-40:]),
+    }
 
-    供 ``create_app`` 与下游扩展 app（如独立 repo ``mcs-mem`` 的 ``mcs_mem.create_app``）复用，避免基础路由重复定义。
-    MUST 在 StaticFiles mount ``/`` **之前**调用——否则兜底 mount 会拦截这些 API 路由。
-    """
+
+def _attach_trace_hook(app: FastAPI, agent: Any) -> None:
+    app.state.last_trace = None
+    existing = getattr(agent, "on_trace", None)
+    if not hasattr(agent, "on_trace"):
+        return
+
+    def _capture(chat_trace: ChatTrace) -> None:
+        app.state.last_trace = serialize_trace(chat_trace)
+        if callable(existing):
+            existing(chat_trace)
+
+    agent.on_trace = _capture
+
+
+def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
+    """Register core API routes BEFORE mounting static files at ``/``."""
 
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {"ok": True}
+
+    @app.get("/meta")
+    def meta() -> dict[str, Any]:
+        memory = getattr(agent, "memory", None)
+        summary = ""
+        if callable(getattr(memory, "graph_summary", None)):
+            summary = memory.graph_summary()
+        lang = getattr(app.state, "demo_lang", "en")
+        story = get_quickstart_story(lang if lang in ("en", "zh") else "en")
+        return {
+            "mode": getattr(app.state, "mode", "live"),
+            "lang": lang,
+            "summary": summary,
+            "sample_questions": [story.question, story.unanswerable_question]
+            if app.state.mode == "demo"
+            else [],
+        }
 
     @app.post("/chat", response_model=ChatResponse)
     def chat(req: ChatRequest) -> ChatResponse:
         reply = agent.chat(req.message)
         return ChatResponse(reply=reply)
 
+    @app.get("/trace/latest")
+    def trace_latest() -> dict[str, Any]:
+        return {"trace": getattr(app.state, "last_trace", None)}
+
+    @app.post("/ingest")
+    def ingest(req: IngestRequest) -> dict[str, Any]:
+        text = req.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="text must not be empty")
+        if getattr(app.state, "mode", "live") == "demo":
+            raise HTTPException(
+                status_code=400,
+                detail="Offline demo mode has no LLM configured. Set MCS_API_KEY and restart without --demo to ingest custom documents.",
+            )
+        memory = getattr(agent, "memory", None)
+        ingest_doc = getattr(memory, "ingest_document", None)
+        if not callable(ingest_doc):
+            raise HTTPException(status_code=503, detail="ingest unavailable")
+        title = req.title.strip() or f"note-{hashlib.sha256(text.encode()).hexdigest()[:16]}.txt"
+        try:
+            chunks = ingest_doc(text, title, req.work_id or REALITY)
+        except ValueError as exc:
+            if str(exc) in {
+                "Changed document or chunk layout requires a new version",
+                "Changed chunk requires a new document version",
+                "Existing chunks differ from supplied document",
+            }:
+                raise HTTPException(
+                    status_code=409, detail="Document name already in use. Choose another name."
+                ) from exc
+            raise
+        return {
+            "ok": True,
+            "title": title,
+            "chunks": len(chunks),
+            "entities": sum(len(c.get("entities", {})) for c in chunks),
+            "facts": sum(len(c.get("facts", [])) for c in chunks),
+            "events": sum(len(c.get("events", [])) for c in chunks),
+            "summary": memory.graph_summary()
+            if callable(getattr(memory, "graph_summary", None))
+            else "",
+        }
+
+    @app.post("/demo/load")
+    def demo_load(req: DemoLoadRequest | None = None) -> dict[str, Any]:
+        if app.state.mode != "demo":
+            raise HTTPException(status_code=403, detail="Start with --demo to load sample data.")
+        memory = getattr(agent, "memory", None)
+        if not isinstance(memory, Graph):
+            raise HTTPException(status_code=503, detail="native Graph unavailable")
+        lang = req.lang if req and req.lang in ("en", "zh") else "en"
+        loaded = load_quickstart_demo(memory, lang=lang)
+        agent.demo_lang = app.state.demo_lang = lang
+        return {
+            "ok": True,
+            "lang": lang,
+            "documents": loaded["documents"],
+            "summary": loaded["summary"],
+            "question": loaded["question"],
+            "unanswerable_question": loaded["unanswerable_question"],
+        }
+
     @app.get("/graph/expand")
     def graph_expand(node_id: str = "__seed_root__") -> dict:
-        """只读图谱可视化端点：转发到 ``agent.memory.graph_view``（缺省虚拟根）。
-
-        原生 Graph 的读取不持有写事务；并发写由 Graph 锁和 Store 关闭状态保护。
-        优雅降级：注入的 agent 无 ``memory`` 或 ``memory`` 无 ``graph_view`` 时
-        （如裸 fake agent）返回 503，不影响既有 ``/chat``。节点不存在 → 404。
-        """
         graph_view = getattr(getattr(agent, "memory", None), "graph_view", None)
         if not callable(graph_view):
             raise HTTPException(status_code=503, detail="graph view unavailable")
@@ -97,26 +233,49 @@ def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
             raise HTTPException(status_code=404, detail="node not found")
         return result
 
+    @app.get("/events")
+    def list_events(limit: int = 20, universe: str = REALITY) -> dict[str, Any]:
+        memory = getattr(agent, "memory", None)
+        store = getattr(memory, "store", None)
+        if store is None or not callable(getattr(store, "rows", None)):
+            raise HTTPException(status_code=503, detail="events unavailable")
+        safe_limit = max(1, min(int(limit), 100))
+        rows = store.rows(
+            "SELECT id, raw, content, start, anchor FROM active_events "
+            "WHERE universe=? ORDER BY COALESCE(start, recorded) DESC, id LIMIT ?",
+            universe,
+            safe_limit,
+        )
+        return {
+            "events": [
+                {"id": r[0], "raw": r[1], "content": r[2], "start": r[3], "anchor": r[4]}
+                for r in rows
+            ]
+        }
 
-def create_app(agent: _AgentProto) -> FastAPI:
-    """构建基础 FastAPI app：``/chat``、``/health``、``/graph/expand`` + 静态前端兜底。
+    @app.get("/source")
+    def read_source(node_id: str, scope: str = "context", limit: int = 5) -> dict[str, Any]:
+        memory = getattr(agent, "memory", None)
+        reader = getattr(memory, "read_source", None)
+        if not callable(reader):
+            raise HTTPException(status_code=503, detail="source reader unavailable")
+        try:
+            text = reader(node_id, scope=scope, limit=limit)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"{type(exc).__name__}: {exc}") from exc
+        return {"node_id": node_id, "scope": scope, "text": text}
 
-    仅基础 agent 能力。个人记忆应用由独立 repo / PyPI 包 ``mcs-mem`` 的 ``mcs_mem.create_app`` 在此基础上扩展
-    （``mcs_mem`` → ``mcs_agent`` 单向依赖；本模块不 import ``mcs_mem``，详见 https://github.com/Dhyana-c/mcs-mem）。
-    """
+
+def create_app(agent: _AgentProto, *, mode: str = "live", demo_lang: str = "en") -> FastAPI:
+    """Create the FastAPI app serving the API routes and built-in four-panel Web UI."""
     app = FastAPI(title="MCS Memory Agent")
     app.state.agent = agent
-
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    app.state.mode = mode
+    app.state.demo_lang = getattr(agent, "demo_lang", demo_lang) if mode == "demo" else demo_lang
+    _attach_trace_hook(app, agent)
 
     register_base_routes(app, agent)
 
-    # 静态前端兜底挂载（API 路由已先注册，优先匹配）
     static_dir = Path(__file__).parent / "static"
     if static_dir.is_dir():
         app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
@@ -124,70 +283,202 @@ def create_app(agent: _AgentProto) -> FastAPI:
     return app
 
 
-def build_agent_from_env() -> MemoryAgent:
-    """从环境变量构建生产 ``MemoryAgent``（经 ``AgentBuilder``）。
-
-    需要：
-      - ``MCS_CONFIG``：MCS yaml 配置路径（→ ``mcs_config`` 逃逸口，MCS LLM 由 yaml 决定）。
-      - ``AGENT_LLM_API_KEY`` / ``AGENT_LLM_MODEL`` /（可选）``AGENT_LLM_BASE_URL`` /
-        ``AGENT_LLM_PROVIDER``（默认 ``deepseek``）：agent chat LLM（→ ``LLMConfig``）。
-
-    缺关键变量时以非零码退出（``SystemExit``），早失败。env 契约逐字保留。
-    """
-
-    def _on_trace(chat_trace: ChatTrace) -> None:
-        # 结构化 + 脱敏：仅聚合指标（调用数 / token / 延迟 / 工具名），不含用户原文。
-        summary = {
-            "llm_calls": len(chat_trace.llm_calls),
-            "tool_calls": len(chat_trace.tool_calls),
-            "tool_names": [t.tool_name for t in chat_trace.tool_calls],
-            "total_latency_ms": round(chat_trace.total_latency_ms, 1),
-            "total_tokens": chat_trace.total_tokens,
-            "user_message_len": len(chat_trace.user_message),
-            "reply_len": len(chat_trace.reply),
-        }
-        _trace_logger.info("ChatTrace: %s", json.dumps(summary, ensure_ascii=False))
-
-    config_path = os.environ.get("MCS_CONFIG")
-    if not config_path:
-        raise SystemExit("MCS_CONFIG env var not set (path to MCS yaml config).")
-    api_key = os.environ.get("AGENT_LLM_API_KEY", "")
-    if not api_key:
-        raise SystemExit("AGENT_LLM_API_KEY env var not set.")
-    model = os.environ.get("AGENT_LLM_MODEL", "deepseek-chat")
-    base_url = os.environ.get("AGENT_LLM_BASE_URL") or None
-    provider = os.environ.get("AGENT_LLM_PROVIDER", "deepseek")
-    allow_estimate = os.environ.get("MCS_ALLOW_ESTIMATE", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
+def _log_trace_summary(chat_trace: ChatTrace) -> None:
+    summary = {
+        "llm_calls": len(chat_trace.llm_calls),
+        "tool_calls": len(chat_trace.tool_calls),
+        "tool_names": [t.tool_name for t in chat_trace.tool_calls],
+        "total_latency_ms": round(chat_trace.total_latency_ms, 1),
+        "total_tokens": chat_trace.total_tokens,
+        "user_message_len": len(chat_trace.user_message),
+        "reply_len": len(chat_trace.reply),
     }
-    if not allow_estimate:
+    _trace_logger.info("ChatTrace: %s", json.dumps(summary, ensure_ascii=False))
+
+
+def build_demo_agent(*, db_path: str = ":memory:", lang: str = "en") -> MemoryAgent:
+    """Construct a zero-API-key offline ``MemoryAgent`` preloaded with the quickstart story."""
+    graph = Graph(db_path)
+    load_quickstart_demo(graph, lang=lang)
+
+    def demo_llm(messages: list[dict], tools: list[dict]) -> dict:
+        lang = agent.demo_lang
+        story = get_quickstart_story(lang)
+        seed = "Alice" if lang == "en" else "张三"
+        dept = "Platform Group" if lang == "en" else "智能平台组"
+        user_text = str(messages[-1].get("content") or "") if messages else ""
+        question_line = user_text.split("\n", 1)[0].lower()
+        if question_line not in {story.question.lower(), story.unanswerable_question.lower()}:
+            return {
+                "content": (
+                    "Offline demo: choose a sample question or start live mode for other questions."
+                    if lang == "en"
+                    else "离线演示仅支持示例问题，自由提问请使用真实模型。"
+                ),
+                "tool_calls": [],
+            }
+        is_unanswerable = question_line == story.unanswerable_question.lower()
+        m = re.search(r'"archive_size"\s*:\s*(\d+)', user_text)
+        archive_size = int(m.group(1)) if m else 0
+        if archive_size == 0:
+            if is_unanswerable:
+                return {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "demo_tc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "search",
+                                "arguments": json.dumps(
+                                    {"query": "Bob" if lang == "en" else "李四", "mode": "keyword"},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        }
+                    ],
+                }
+            return {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "demo_tc_1",
+                        "type": "function",
+                        "function": {
+                            "name": "search",
+                            "arguments": json.dumps(
+                                {"query": seed, "mode": "keyword"}, ensure_ascii=False
+                            ),
+                        },
+                    },
+                    {
+                        "id": "demo_tc_2",
+                        "type": "function",
+                        "function": {
+                            "name": "timeline",
+                            "arguments": json.dumps({"limit": 10}, ensure_ascii=False),
+                        },
+                    },
+                ],
+            }
+        if not is_unanswerable and archive_size < 3:
+            return {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "demo_tc_3",
+                        "type": "function",
+                        "function": {
+                            "name": "search",
+                            "arguments": json.dumps(
+                                {"query": dept, "mode": "keyword"}, ensure_ascii=False
+                            ),
+                        },
+                    }
+                ],
+            }
+        return {
+            "content": story.mock_unanswerable if is_unanswerable else story.mock_answer,
+            "tool_calls": [],
+        }
+
+    agent = MemoryAgent(
+        graph,
+        demo_llm,
+        max_turns=6,
+        request_budget=RequestBudget(strict=False),
+        on_trace=_log_trace_summary,
+    )
+    agent.demo_lang = lang
+    return agent
+
+
+def build_agent_from_env(
+    *,
+    db_path: str | None = None,
+    allow_estimate: bool | None = None,
+) -> MemoryAgent:
+    """Build a production ``MemoryAgent`` from unified ``MCS_*`` vars or legacy ``MCS_CONFIG``."""
+    settings = resolve_settings(db_path=db_path, allow_estimate=allow_estimate)
+    config_path = os.environ.get("MCS_CONFIG")
+
+    if config_path:
+        api_key = os.environ.get("AGENT_LLM_API_KEY") or settings.api_key
+        if not api_key and settings.provider != "ollama":
+            raise SystemExit("AGENT_LLM_API_KEY (or MCS_API_KEY) env var not set.")
+        if not settings.allow_estimate:
+            raise SystemExit(
+                "Strict request budget requires a trusted counter via Python "
+                "`create_app(create_agent(..., budget=RequestBudget(counter=...)))`, "
+                "or set MCS_ALLOW_ESTIMATE=1 to opt in to UTF-8 byte estimation."
+            )
+        mcs_config = MCSConfig.from_file(config_path)
+        model = os.environ.get("AGENT_LLM_MODEL") or settings.model
+        base_url = os.environ.get("AGENT_LLM_BASE_URL") or settings.base_url
+        provider = os.environ.get("AGENT_LLM_PROVIDER") or settings.provider
+        llm = LLMConfig(provider=provider, model=model, api_key=api_key, base_url=base_url)
+        config = AgentConfig(
+            llm=llm,
+            mcs_config=mcs_config,
+            db_path=db_path,
+            request_budget=RequestBudget(strict=False),
+            on_trace=_log_trace_summary,
+        )
+        return AgentBuilder(config).build()
+
+    if not settings.model or not settings.has_credentials:
+        raise SystemExit(
+            "Configure MCS_PROVIDER, MCS_MODEL, and MCS_API_KEY (or copy .env.example to .env). "
+            "Or run `mcs serve --demo` to explore offline without an API key."
+        )
+    if not settings.allow_estimate:
         raise SystemExit(
             "Strict request budget requires a trusted counter via Python "
             "`create_app(create_agent(..., budget=RequestBudget(counter=...)))`, "
-            "or set MCS_ALLOW_ESTIMATE=1 to opt in to UTF-8 byte estimation."
+            "or set MCS_ALLOW_ESTIMATE=1 (or pass --allow-estimate) to opt in to UTF-8 byte estimation."
         )
-
-    mcs_config = MCSConfig.from_file(config_path)
-    llm = LLMConfig(provider=provider, model=model, api_key=api_key, base_url=base_url)
+    llm = LLMConfig(
+        provider=settings.provider,
+        model=settings.model,
+        api_key=settings.api_key,
+        base_url=settings.base_url,
+        auth_token=settings.auth_token,
+    )
     config = AgentConfig(
         llm=llm,
-        mcs_config=mcs_config,
+        db_path=settings.db_path,
         request_budget=RequestBudget(strict=False),
-        on_trace=_on_trace,
+        on_trace=_log_trace_summary,
     )
     return AgentBuilder(config).build()
 
 
-def run(host: str = "127.0.0.1", port: int = 8000) -> None:
-    """构建 agent 并启动 uvicorn（基础 agent app；记忆应用入口在独立 repo ``mcs-mem``：``mcs_mem.run``）。"""
+def run(
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    *,
+    db_path: str | None = None,
+    demo: bool = False,
+    allow_estimate: bool = False,
+    demo_lang: str = "en",
+) -> None:
+    """Start uvicorn serving the built-in four-panel Web UI."""
     import uvicorn
 
-    agent = build_agent_from_env()
+    if demo:
+        agent = build_demo_agent(db_path=db_path or ":memory:", lang=demo_lang)
+        mode = "demo"
+    else:
+        if db_path is None and not allow_estimate:
+            agent = build_agent_from_env()
+        else:
+            agent = build_agent_from_env(
+                db_path=db_path,
+                allow_estimate=True if allow_estimate else None,
+            )
+        mode = "live"
     try:
-        app = create_app(agent)
+        app = create_app(agent, mode=mode, demo_lang=demo_lang)
         uvicorn.run(app, host=host, port=port)
     finally:
         memory = getattr(agent, "memory", None)

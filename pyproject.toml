@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcs-core"
-version = "0.1.1"
-description = "MCS (Maximum-Context Subgraph) — LLM-native knowledge graph engine"
+version = "0.2.0"
+description = "MCS (Maximum-Context Subgraph) — An LLM-native memory engine for exploring growing knowledge graphs within a bounded context window"
 requires-python = ">=3.10"
 readme = "README.md"
 authors = [
@@ -18,6 +18,11 @@ dependencies = [
     "ujson>=5.0",
     "tiktoken>=0.7",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Dhyana-c/MCS"
+Repository = "https://github.com/Dhyana-c/MCS"
+Issues = "https://github.com/Dhyana-c/MCS/issues"
 
 [project.optional-dependencies]
 vector = ["numpy>=1.24"]
@@ -41,18 +46,22 @@ agent = [
     "fastapi>=0.110",
     "uvicorn>=0.27",
     "pydantic>=2",
+    "pyyaml>=6",
 ]
 
 [project.scripts]
+mcs = "mcs_cli:main"
 mcs-mcp = "mcs_mcp.server:main"
 mcs-agent = "mcs_agent.app:run [agent]"
 
+[tool.setuptools]
+py-modules = ["mcs_cli"]
+
 [tool.setuptools.packages.find]
 include = ["mcs*", "mcs_mcp*", "mcs_agent*"]
-exclude = ["tests*", "examples*"]
+exclude = ["tests*", "examples*", "bench*"]
 
-# 前端静态资源随 mcs_agent 包发货（StaticFiles mount 依赖）；缺此则 wheel 不含 index.html、`/` 路由 404。
-# 用 ** 递归 glob：覆盖 static/ 直接文件 + 任意深度子目录（setuptools>=68 实测递归有效）。
+# Frontend static assets ship inside the mcs_agent wheel (required by StaticFiles mount).
 [tool.setuptools.package-data]
 mcs_agent = ["static/**"]
 

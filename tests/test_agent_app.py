@@ -64,7 +64,7 @@ def test_root_serves_index_html():
     r = client.get("/")
     assert r.status_code == 200
     assert "text/html" in r.headers.get("content-type", "")
-    assert "记忆助手" in r.text  # 前端页面标题
+    assert "MCS — Maximum-Context Subgraph" in r.text
 
 
 # === /graph/expand 只读可视化端点（task 4.1 / 4.2） ===
