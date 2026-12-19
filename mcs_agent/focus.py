@@ -670,8 +670,14 @@ def _run_focus(agent, question, budget):
                             )
                         )
                     ):
-                        reply = "（模型未按工具协议返回有效答复。）"
-                        stop = "error"
+                        with working_scope(soft, agent.context_budget):
+                            retry, recovered = agent._finalize_retry(messages, answer, None, llms)
+                        if recovered is None:
+                            reply = "（模型未按工具协议返回有效答复。）"
+                            stop = "error"
+                        else:
+                            reply, stop = retry, "finalized"
+                            state.events.append(ContextEvent("finalize_retry"))
                     elif answer.content and not answer.tool_calls:
                         reply = clean
                         stop = "finalized" if final else "implicit"

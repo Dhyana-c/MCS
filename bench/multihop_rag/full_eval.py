@@ -75,6 +75,7 @@ class CappedModel(OpenAIAgentLLM):
         self.path = args.folder / "usage.json"
         self.counts = Counter(read(self.path)) if self.path.exists() else Counter()
         self.cap = args.cap
+        self.reserve = getattr(args, "window", 50000)
         self.blocked = False
 
     def chat(self, messages, tools):
@@ -84,10 +85,10 @@ class CappedModel(OpenAIAgentLLM):
         )
         for attempt in range(5):
             with self.lock:
-                if self.blocked or self.counts["charged"] + 50000 > self.cap:
+                if self.blocked or self.counts["charged"] + self.reserve > self.cap:
                     self.blocked = True
                     raise BudgetError("Global budget exhausted or endpoint unavailable")
-                self.counts["charged"] += 50000
+                self.counts["charged"] += self.reserve
                 self.counts["attempts"] += 1
                 write(self.path, self.counts)
             try:
@@ -96,7 +97,7 @@ class CappedModel(OpenAIAgentLLM):
                 status = getattr(exc, "status_code", None)
                 with self.lock:
                     if isinstance(exc, BudgetError) or status in (400, 401, 402, 403, 404, 429):
-                        self.counts["charged"] -= 50000
+                        self.counts["charged"] -= self.reserve
                     if status in (401, 402, 403, 404):
                         self.blocked = True
                     self.counts[type(exc).__name__] += 1
@@ -112,7 +113,9 @@ class CappedModel(OpenAIAgentLLM):
             with self.lock:
                 self.counts[kind + "_calls"] += 1
                 if usage and usage.prompt_tokens and usage.completion_tokens is not None:
-                    self.counts["charged"] += usage.prompt_tokens + usage.completion_tokens - 50000
+                    self.counts["charged"] += (
+                        usage.prompt_tokens + usage.completion_tokens - self.reserve
+                    )
                     self.counts[kind + "_input"] += usage.prompt_tokens
                     self.counts[kind + "_output"] += usage.completion_tokens
                     self.counts[kind + "_reasoning"] += usage.reasoning_tokens or 0
@@ -223,6 +226,33 @@ def evaluate(agent, traces, questions, folder, report, model):
         save(folder, report)
 
 
+def retry_output(folder, questions, window):
+    """Keep the first report immutable. Select retries by termination alone."""
+    first = read(folder / "report.json")
+    if first.get("status") != "complete" or first.get("answered") != len(questions):
+        raise ValueError("Only completed evaluations can retry failures")
+    out = folder / "retry"
+    for name in ("answers", "grades"):
+        (out / name).mkdir(parents=True, exist_ok=True)
+    ids = []
+    for q in questions:
+        name = q.query_id + ".json"
+        row = read(folder / "answers" / name)
+        if row["termination"] not in ("implicit", "finalized", "finish"):
+            ids.append(q.query_id)
+    settings = dict(ids=ids, window=window)
+    if (out / "config.json").exists() and read(out / "config.json") != settings:
+        raise ValueError("Mismatched retry settings")
+    write(out / "config.json", settings)
+    for q in questions:
+        if q.query_id not in ids:
+            for group in ("answers", "grades"):
+                path = folder / group / (q.query_id + ".json")
+                if path.exists():
+                    write(out / group / path.name, read(path))
+    return out, first, ids
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", type=Path)
@@ -242,7 +272,13 @@ def main():
         help="Copy a full run, recover pending relations, evaluate and grade",
     )
     p.add_argument("--grade", action="store_true")
+    p.add_argument("--retry-failed", action="store_true")
+    p.add_argument("--window", type=int, default=50000)
     args = p.parse_args()
+    if args.retry_failed and not args.resume:
+        p.error("Use --resume with --retry-failed")
+    if args.window < 50000:
+        p.error("Window must accommodate the 50000 working budget")
     if (
         not args.model
         or not args.base_url
@@ -306,6 +342,11 @@ def main():
         resolve_workers=args.resolve_workers,
         query_workers=args.query_workers,
     )
+    output = folder
+    if args.retry_failed:
+        output, first, ids = retry_output(folder, questions, args.window)
+        report = {**first, **report, "retried_ids": ids, "first_pass_usage": first["usage"]}
+    report.update(window=args.window, working=50000)
     model = CappedModel(args)
     meter = CachedMeter(Embedding(timeout=60))
     traces = []
@@ -313,12 +354,12 @@ def main():
         str(folder / "graph.db"),
         llm=model,
         embedding=meter,
-        budget=RequestBudget(output=8192, strict=False),
+        budget=RequestBudget(window=args.window, output=8192, strict=False),
         on_trace=traces.append,
         max_turns=12,
     )
     try:
-        if args.repair_from:
+        if args.repair_from and not args.retry_failed:
             report["baseline_charge"] = read(args.repair_from / "usage.json")["charged"]
             report["baseline_quarantined"] = read(args.repair_from / "report.json").get(
                 "quarantined"
@@ -330,19 +371,22 @@ def main():
                 repair(agent.memory, folder, args.workers, report, model)
             finally:
                 agent.memory.index.encoder = meter
-        build(agent.memory, docs, args, report)
+        if not args.retry_failed:
+            build(agent.memory, docs, args, report)
+        elif agent.memory.store.rows("SELECT 1 FROM vector_jobs LIMIT 1"):
+            raise RuntimeError("Retry requires the original indexed graph")
         report["status"] = "evaluating"
-        save(folder, report)
-        evaluate(agent, traces, questions, folder, report, model)
+        save(output, report)
+        evaluate(agent, traces, questions, output, report, model)
         if args.grade:
-            grade(agent.memory, folder, questions, args.workers, report, model)
+            grade(agent.memory, output, questions, args.workers, report, model)
         report["status"] = "complete"
     except Exception as exc:
         report.update(failed_at=report["status"], status="failed", error=type(exc).__name__)
         raise
     finally:
         report.update(usage=dict(model.counts), last_session_embedding=meter.usage())
-        save(folder, report)
+        save(output, report)
         agent.memory.shutdown()
 
 

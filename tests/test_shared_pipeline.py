@@ -146,3 +146,35 @@ def test_plugin_backfill_requires_matching_hash_and_never_overwrites():
         assert plugin.restore_sources([("d", "0", "original")]) == 0
     finally:
         conn.close()
+
+
+def test_bounded_finish_uses_legacy_retry(tmp_path):
+    traces = []
+    messages = [{"content": "<｜DSML｜tool_calls>bad</｜DSML｜tool_calls>"}, {"content": "Yes."}]
+    agent = create_agent(
+        str(tmp_path / "graph.db"),
+        llm=provider(lambda _: messages.pop(0)),
+        budget=RequestBudget(counter=counter),
+        on_trace=traces.append,
+    )
+    try:
+        assert agent.chat("test") == "Yes."
+        assert traces[0].termination == "finalized"
+        assert len(traces[0].llm_calls) == 2
+    finally:
+        agent.memory.shutdown()
+
+
+def test_retry_selection_ignores_correctness(tmp_path):
+    from types import SimpleNamespace
+
+    from bench.multihop_rag.full_eval import retry_output
+    from mcs.core.checkpoint import write
+
+    write(tmp_path / "report.json", dict(status="complete", answered=2))
+    (tmp_path / "answers").mkdir()
+    write(tmp_path / "answers" / "1.json", dict(termination="budget", exact=True))
+    write(tmp_path / "answers" / "2.json", dict(termination="implicit", exact=False))
+    out, _, ids = retry_output(tmp_path, [SimpleNamespace(query_id=k) for k in ["1", "2"]], 120000)
+    assert ids == ["1"]
+    assert (out / "answers" / "2.json").exists() and not (out / "answers" / "1.json").exists()

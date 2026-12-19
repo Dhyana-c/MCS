@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from mcs.core.request_budget import RequestBudget
+from mcs.core.request_budget import BudgetError, RequestBudget
 from mcs_agent.attention import IDS
 from mcs_agent.context import (
     CONTEXT_MANAGEMENT_PROMPT,
@@ -31,7 +31,7 @@ from mcs_agent.context import (
     has_substantive_answer,
     strip_toolcall_xml,
 )
-from mcs_agent.focus import run_focus
+from mcs_agent.focus import bounded_chat, run_focus
 from mcs_agent.llms import AgentLLMInterface, CallableAgentLLM
 from mcs_agent.memory import MemoryShuttingDown
 from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, build_toolset
@@ -362,14 +362,31 @@ class MemoryAgent:
             )},
         ]
         try:
-            retry = self.llm.chat(retry_send, [])
+            retry = (
+                bounded_chat(self.llm, retry_send, [], self.request_budget)
+                if self.request_budget
+                else self.llm.chat(retry_send, [])
+            )
             if isinstance(retry.trace, LLMCallTrace):
                 llm_traces.append(retry.trace)
             if retry.content:
+                if ctx is None:
+                    # Focus resolves the same finish markers against its own R handles.
+                    clean = strip_toolcall_xml(retry.content)
+                    if (
+                        clean
+                        and not retry.tool_calls
+                        and "DSML｜" not in clean
+                        and (clean == retry.content.strip() or has_substantive_answer(clean))
+                    ):
+                        return clean, []
+                    return "", None
                 r2, _, used = ctx.parse_finish(retry.content)
                 r2 = strip_toolcall_xml(r2)
                 if has_substantive_answer(r2):
                     return r2, used
+        except BudgetError:
+            raise
         except Exception as exc:
             logger.warning("收尾轮重试失败: %s", exc)
         return "Insufficient information.", None
