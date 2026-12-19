@@ -295,6 +295,32 @@ class Graph:
             return ""
         return " [同名待区分：" + "、".join(f"{n}={k}" for n, k in matches) + "]"
 
+    def verify_source(self, span):
+        return provenance.verified_span(self.store, span) is not None
+
+    def source_candidates(self, observed, query, focus, limit=12):
+        """Return navigation hints for actual hits, not evidence for an answer."""
+        from .ranking import rank_source_hints
+
+        if not observed:
+            return []
+        rows = self.store.rows(
+            """
+            WITH ids AS (SELECT key AS seq,value AS id FROM json_each(?))
+            SELECT d.id,d.doc,d.chunk,
+            substr(d.body,max(1,coalesce(e.start,0)-50),220),min(i.seq)
+            FROM ids i LEFT JOIN evidence e ON e.obj=i.id
+            JOIN documents d ON d.id=coalesce(e.source,i.id)
+            GROUP BY d.id ORDER BY min(i.seq),d.id LIMIT 128""",
+            json.dumps(list(observed)[:64]),
+        )
+        return rank_source_hints(rows, query, focus, limit)
+
+    def rerank_sources(self, query, candidates, observed, cited):
+        from .ranking import rerank_graph_sources
+
+        return rerank_graph_sources(self.store.rows, query, candidates, observed, cited)
+
     def rank_sources(self, query, observed, used):
         """Map only observed graph IDs back to source documents."""
         from .ranking import combine_documents
@@ -392,6 +418,7 @@ class Graph:
         audit.emit(
             "candidates", query=query, mode=mode, kind=kind, ranked=[(k, matches[k]) for k in keys]
         )
+        provenance.observed(keys[:limit])
         lines = []
         for key in keys:
             if key.startswith("S"):
@@ -421,6 +448,7 @@ class Graph:
                 rows = self.store.outgoing(seed_id, -1, complete=complete)
                 if not complete:
                     rows = self.index.order_neighbors(rows, goal, focus)
+                provenance.observed(r["id"] for r in [center, *rows])
                 return "\n".join(
                     display(row) + self._identity(row["id"]) for row in [center, *rows]
                 )
@@ -454,6 +482,7 @@ class Graph:
         rows = self.store.sample_events(self.resolve_id(entity_id), limit)
         if not rows:
             return "(无)"
+        provenance.observed(r["id"] for r in rows)
         return "[随机样本，不代表全部或最近事件]\n" + "\n".join(
             f"[id:{row['id']}] {row['content']}" for row in rows
         )
@@ -472,6 +501,7 @@ class Graph:
         limit, offset = bounds(limit, offset)
         refs = [self.resolve_id(k) for k in refs]
         rows = self.store.timeline(universe, refs, start, end, clock, limit + 1, offset, reverse)
+        provenance.observed(r["id"] for r in rows[:limit])
         return page(
             [f"[id:{r['id']}] {r['raw']} {r['content']}" + self._identity(r["id"]) for r in rows],
             offset,
@@ -484,6 +514,7 @@ class Graph:
             universe,
             bounds(limit, 0)[0],
         )
+        provenance.observed(r[0] for r in rows)
         return "\n".join(f"[id:{r[0]}] {r[1]} {r[2][:300]}" for r in rows) or "(无)"
 
     def evidence(self, node_id, offset=0, limit=5):
@@ -507,19 +538,31 @@ class Graph:
                 self.store, node_id, scope, min(limit, 5), offset, before, after, start
             )
         if node_id.startswith("S"):
-            rows = self.store.rows("SELECT id,doc,chunk,body FROM documents WHERE id=?", node_id)
+            rows = self.store.rows("SELECT id,doc,chunk,body,0 FROM documents WHERE id=?", node_id)
         else:
             rows = self.store.rows(
-                """SELECT d.id,doc,chunk,substr(body,max(0,e.start-100)+1,e.end+100-max(0,e.start-100))
+                """SELECT d.id,doc,chunk,substr(body,max(0,e.start-100)+1,e.end+100-max(0,e.start-100)),max(0,e.start-100)
                 FROM evidence e JOIN documents d ON d.id=e.source WHERE e.obj=?
                 ORDER BY d.id,e.start LIMIT ? OFFSET ?""",
                 node_id,
                 limit + 1,
                 offset,
             )
-        return page(
-            [f"[id:{s}] {doc}/{chunk} {text}" for s, doc, chunk, text in rows], offset, limit
-        )
+        lines = []
+        for source, doc, chunk, text, start_at in rows:
+            header = f"[id:{source}] {doc}/{chunk} "
+            if len(lines) < limit:
+                provenance.record_span(
+                    source,
+                    doc,
+                    chunk,
+                    "chunk",
+                    start_at,
+                    text,
+                    sum(len(line) + 1 for line in lines) + len(header),
+                )
+            lines.append(header + text)
+        return page(lines, offset, limit)
 
     def pressure(self):
         return self.store.rows(

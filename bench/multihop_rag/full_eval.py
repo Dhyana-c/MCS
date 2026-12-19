@@ -206,23 +206,40 @@ def evaluate(agent, traces, questions, folder, report, model):
                 stats = report["metrics"][t] = dict(n=len(group))
                 for key in (
                     "exact",
+                    "citation_precision",
                     "cited_recall",
                     "cited_sentence_recall",
                     "gold_span_coverage",
                     "chunk_recall_at_5",
                     "seconds",
                 ):
-                    values = [r[key] for r in group if r[key] is not None]
+                    values = [r[key] for r in group if r.get(key) is not None]
                     stats[key] = mean(values) if values else None
                     stats[key + "_n"] = len(values)
             save(folder, report)
     if all("ranked" in r for r in results):
         report["evidence_retrieval"] = aggregate_metrics(results, [2, 4, 10])
-        for name in ("ranked_docs", "ranked_used"):
+        for name in ("ranked_docs", "ranked_used", "ranked_evidence"):
             if all(name in row for row in results):
                 report[name] = aggregate_metrics(
                     [dict(row, ranked=row[name]) for row in results], [2, 4, 10]
                 )
+        if all("observations" in r for r in results):
+            report["source_diagnostics"] = dict(
+                disagreements=sum(r["citation_disagreement"] for r in results)
+            )
+            for kind in report["metrics"]:
+                group = [r for r in results if r["gold"] and kind in ("all", r["type"])]
+                if group:
+                    report["source_diagnostics"][kind] = dict(
+                        n=len(group),
+                        **{
+                            name: sum(set(r["gold"]).issubset(r[name]) for r in group)
+                            for name in ("ranked_docs", "read_docs", "shown_docs", "ranked")
+                        },
+                        top10=sum(set(r["gold"]).issubset(r["ranked_used"][:10]) for r in group),
+                        sentences=sum(r["cited_sentence_recall"] == 1 for r in group),
+                    )
         if "ranked_used" in report:
             report["retrieval_summary"] = dict(
                 ranking="ranked_used", **report["ranked_used"].get("overall", {"n": 0})
@@ -272,6 +289,21 @@ def main():
     p.add_argument("--cap", type=int, default=60000000)
     p.add_argument("--resume", action="store_true")
     p.add_argument(
+        "--evidence-guidance",
+        action="store_true",
+        help="Suggest unread sources and review by focus",
+    )
+    p.add_argument(
+        "--query-from",
+        type=Path,
+        help="Copy a verified indexed graph and run only retrieval, with a fresh budget",
+    )
+    p.add_argument(
+        "--stop-after",
+        type=int,
+        help="Pause after this many questions in sample order, then resume the same run",
+    )
+    p.add_argument(
         "--repair-from",
         type=Path,
         help="Copy a full run, recover pending relations and evaluate retrieval",
@@ -284,6 +316,10 @@ def main():
     p.add_argument("--retry-failed", action="store_true")
     p.add_argument("--window", type=int, default=50000)
     args = p.parse_args()
+    if args.query_from and args.repair_from:
+        p.error("Choose a single baseline")
+    if args.stop_after is not None and (args.stop_after < 1 or args.retry_failed):
+        p.error("Expected a positive first-pass question count")
     if args.retry_failed and not args.resume:
         p.error("Use --resume with --retry-failed")
     if args.window < 50000:
@@ -309,13 +345,20 @@ def main():
         corpus=hashlib.sha256(repr(docs).encode()).hexdigest(),
         questions=hashlib.sha256(repr(questions).encode()).hexdigest(),
     )
-    if args.repair_from:
-        baseline = read(args.repair_from / "config.json")
-        if any(baseline[k] != v for k, v in config.items()) or read(
-            args.repair_from / "report.json"
-        ).get("verified_articles") != len(docs):
+    source_run = args.repair_from or args.query_from
+    if source_run:
+        baseline = read(source_run / "config.json")
+        if any(baseline[k] != v for k, v in config.items()) or read(source_run / "report.json").get(
+            "verified_articles"
+        ) != len(docs):
             p.error("Expected a verified matching baseline")
-        config["baseline"] = str(args.repair_from.resolve())
+        config["baseline" if args.repair_from else "query_from"] = str(source_run.resolve())
+        if args.query_from:
+            if read(source_run / "report.json").get("status") != "complete":
+                p.error("Query-only runs require a completed baseline")
+            config["window"] = args.window
+    if args.evidence_guidance:
+        config["evidence_guidance"] = True
     if args.resume:
         if read(folder / "config.json") != config:
             p.error("Mismatched resume configuration")
@@ -323,18 +366,19 @@ def main():
         folder.mkdir(parents=True)
         (folder / "cache").mkdir()
         (folder / "answers").mkdir()
-        if args.repair_from:
+        if source_run:
             import sqlite3
             from contextlib import closing
 
-            source = (args.repair_from / "graph.db").resolve().as_uri() + "?mode=ro"
+            source = (source_run / "graph.db").resolve().as_uri() + "?mode=ro"
             with (
                 closing(sqlite3.connect(source, uri=True)) as db,
                 closing(sqlite3.connect(folder / "graph.db")) as dst,
             ):
                 db.backup(dst)
             write(
-                folder / "usage.json", {"charged": read(args.repair_from / "usage.json")["charged"]}
+                folder / "usage.json",
+                {"charged": read(source_run / "usage.json")["charged"] if args.repair_from else 0},
             )
         write(folder / "config.json", config)
     report = dict(
@@ -349,13 +393,22 @@ def main():
         workers=args.workers,
         resolve_workers=args.resolve_workers,
         query_workers=args.query_workers,
+        evidence_guidance=args.evidence_guidance,
     )
     output = folder
     if args.retry_failed:
         output, first, ids = retry_output(folder, questions, args.window, grade_answers=args.grade)
         report = {**first, **report, "retried_ids": ids, "first_pass_usage": first["usage"]}
     report.update(window=args.window, working=50000, answer_grading=args.grade)
-    for key in ("metrics", "ranked_used", "ranked_docs", "evidence_retrieval", "retrieval_summary"):
+    for key in (
+        "metrics",
+        "ranked_used",
+        "ranked_evidence",
+        "ranked_docs",
+        "evidence_retrieval",
+        "retrieval_summary",
+        "source_diagnostics",
+    ):
         report.pop(key, None)
     model = CappedModel(args)
     meter = CachedMeter(Embedding(timeout=60))
@@ -367,6 +420,7 @@ def main():
         budget=RequestBudget(window=args.window, output=8192, strict=False),
         on_trace=traces.append,
         max_turns=12,
+        evidence_guidance=args.evidence_guidance,
     )
     try:
         if args.repair_from and not args.retry_failed:
@@ -381,13 +435,23 @@ def main():
                 repair(agent.memory, folder, args.workers, report, model)
             finally:
                 agent.memory.index.encoder = meter
-        if not args.retry_failed:
+        if args.query_from:
+            baseline_report = read(source_run / "report.json")
+            report.update(
+                verified_articles=len(docs),
+                graph=baseline_report["graph"],
+                query_from=str(source_run),
+            )
+        if not args.retry_failed and not args.query_from:
             build(agent.memory, docs, args, report)
         elif agent.memory.store.rows("SELECT 1 FROM vector_jobs LIMIT 1"):
-            raise RuntimeError("Retry requires the original indexed graph")
+            raise RuntimeError("Evaluation requires the original indexed graph")
         report["status"] = "evaluating"
         save(output, report)
-        evaluate(agent, traces, questions, output, report, model)
+        evaluate(agent, traces, questions[: args.stop_after], output, report, model)
+        if args.stop_after and args.stop_after < len(questions):
+            report["status"] = "paused"
+            return
         if args.grade:
             grade(agent.memory, output, questions, args.workers, report, model)
         report["status"] = "complete"

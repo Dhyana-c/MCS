@@ -173,3 +173,106 @@ def combine_documents(items, query, used):
     lexical = rank_documents(docs, query)
     selected = dict.fromkeys(doc for key in used for doc in by_node.get(key, ()))
     return lexical, list(dict.fromkeys([*selected, *lexical]))
+
+
+def rank_source_hints(rows, query, focus, limit):
+    """Select source handles from (handle, document, chunk, preview, rank) rows."""
+    slots = {
+        s: dict(title=doc.replace("-", " ").replace("_", " "), texts=[preview], rank=pos)
+        for s, doc, chunk, preview, pos in rows
+    }
+    ranked = rank_documents(slots, query + " " + focus, min_score=0.00001)
+    order = {s: i for i, s in enumerate(ranked)}
+    return [
+        dict(source=s, document=doc, chunk=chunk, preview=preview)
+        for s, doc, chunk, preview, _ in sorted(rows, key=lambda row: order.get(row[0], len(rows)))
+        if s in order
+    ][:limit]
+
+
+def rerank_evidence(query, candidates, cited, chunks):
+    """Keep actual source citations first, then BM25 over the candidate documents.
+
+    No extra documents are retrieved. The incoming order breaks ties and fills
+    missing text. Limit work on broad searches and very large source files.
+    """
+    import math
+    import re
+    from collections import Counter
+
+    def terms(text):
+        return (
+            t for t in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", text.lower()) if t not in _STOPWORDS
+        )
+
+    names = list(dict.fromkeys(candidates))
+    head = names[:256]
+    selected = [doc for doc in cited if doc in names]
+    words = set(terms(query))
+    if len(head) < 2 or not words:
+        return list(dict.fromkeys([*selected, *names]))
+    lengths = {}
+    counts = {}
+    df = Counter()
+    for name in head:
+        freq = Counter()
+        remaining = 65536
+        for text in chunks(name):
+            if text:
+                freq.update(terms(text[:remaining]))
+                remaining -= len(text)
+                if remaining <= 0:
+                    break
+        lengths[name] = freq.total()
+        counts[name] = {t: freq[t] for t in words if t in freq}
+        df.update(counts[name].keys())
+    avg = sum(lengths.values()) / len(head) or 1
+    idf = {t: math.log((len(head) + 1) / (n + 0.5)) for t, n in df.items()}
+
+    def score(name):
+        k = 1.2 * (0.25 + 0.75 * lengths[name] / avg)
+        return math.fsum(idf[t] * f * 2.2 / (f + k) for t, f in counts[name].items())
+
+    return list(dict.fromkeys([*selected, *sorted(head, key=score, reverse=True), *names[256:]]))
+
+
+def rerank_graph_sources(rows, query, candidates, observed, cited):
+    """Resolve source IDs against observed documents in their original universe."""
+    import json
+
+    origins = {}
+    by_source = {}
+    for source, universe, doc in rows(
+        """
+        SELECT DISTINCT d.id,d.universe,d.doc
+        FROM json_each(?) i LEFT JOIN evidence e ON e.obj=i.value
+        JOIN documents d ON d.id=coalesce(e.source,i.value)
+        ORDER BY d.universe,d.doc,d.id""",
+        json.dumps(list(observed)),
+    ):
+        origins.setdefault(doc, universe)
+        by_source[source] = doc
+
+    def chunks(doc):
+        if doc in origins:
+            for row in rows(
+                """SELECT substr(body,1,65536) FROM documents
+                    WHERE universe=? AND doc=? ORDER BY chunk LIMIT 64""",
+                origins[doc],
+                doc,
+            ):
+                yield row[0]
+
+    return rerank_evidence(query, candidates, [by_source.get(s["source"]) for s in cited], chunks)
+
+
+def rank_observations(rerank, query, candidates, observations, used_refs):
+    """Only original read results can pin a document. Search results supply candidates."""
+    observed = dict.fromkeys(k for rec in observations.values() for k in rec["ids"])
+    spans = [
+        span
+        for ref in used_refs
+        if (rec := observations.get(ref)) and rec["tool"] == "read_source"
+        for span in rec["spans"]
+    ]
+    return rerank(query, candidates, observed, spans)

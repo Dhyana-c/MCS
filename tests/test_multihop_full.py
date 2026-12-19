@@ -244,3 +244,60 @@ def test_cached_retrieval_distinguishes_partial_and_complete_hits(tmp_path):
     assert summary["hit@2"] == 1
     assert summary["all_hit@2"] == pytest.approx(1 / 3)
     assert summary["all_hit@10"] == pytest.approx(2 / 3)
+
+
+def test_query_snapshot_pauses_and_resumes_without_rebuilding(tmp_path, monkeypatch):
+    import sys
+
+    from bench.multihop_rag import full_eval as runner
+
+    questions = [MultiHopQuery(str(i), "answer", "comparison_query") for i in range(2)]
+    monkeypatch.setenv("MCS_API_KEY", "mock")
+    monkeypatch.setattr(
+        runner, "MultiHopDataLoader", lambda: SimpleNamespace(load=lambda: ([], questions))
+    )
+    agent = Mock()
+    agent.memory.store.rows.return_value = []
+    monkeypatch.setattr(runner, "create_agent", Mock(return_value=agent))
+    monkeypatch.setattr(runner, "CappedModel", lambda args: SimpleNamespace(counts={}))
+    for name in ("repair", "build", "evaluate", "grade"):
+        monkeypatch.setattr(runner, name, Mock())
+    baseline, output = tmp_path / "baseline", tmp_path / "query"
+
+    def run(path, *opts):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "full_eval",
+                str(path),
+                "--model",
+                "mock",
+                "--base-url",
+                "http://localhost",
+                "--count",
+                "2",
+                *opts,
+            ],
+        )
+        runner.main()
+        return read(path / "report.json")
+
+    run(baseline)
+    (baseline / "graph.db").touch()
+    write(baseline / "report.json", dict(status="complete", verified_articles=0, graph={}))
+    write(baseline / "usage.json", dict(charged=999))
+    opts = ["--query-from", str(baseline), "--window", "120000"]
+    assert run(output, *opts, "--stop-after", "1")["status"] == "paused"
+    assert len(runner.evaluate.call_args.args[2]) == 1
+    assert read(output / "usage.json")["charged"] == 0
+    write(output / "usage.json", dict(charged=13))
+    with pytest.raises(SystemExit):
+        run(output, *opts, "--resume", "--window", "50000")
+    assert run(output, *opts, "--resume")["status"] == "complete"
+    assert read(output / "usage.json")["charged"] == 13
+    assert read(baseline / "usage.json")["charged"] == 999
+    assert len(runner.evaluate.call_args.args[2]) == 2
+    runner.build.assert_called_once()
+    runner.repair.assert_not_called()
+    runner.grade.assert_not_called()

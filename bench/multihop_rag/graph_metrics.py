@@ -7,6 +7,7 @@ from collections import Counter
 from statistics import mean
 
 from mcs.__main__ import token_breakdown
+from mcs.core.provenance import verified_span
 
 from .metrics import recall_at_k
 
@@ -65,35 +66,52 @@ def normalize(text):
     return " ".join(re.findall(r"\w+", text.casefold()))
 
 
+def article_evidence(rows, url):
+    """Reconstruct document coordinates once, including cross-chunk evidence."""
+    parts = []
+    intervals = []
+    offset = 0
+    for key, body in rows(
+        "SELECT id,body FROM documents WHERE doc=? ORDER BY CAST(chunk AS INTEGER)", url
+    ):
+        for obj, kind, start, end in rows(
+            """SELECT e.obj,coalesce(n.kind,'event'),e.start,e.end
+            FROM evidence e LEFT JOIN nodes n ON n.id=e.obj LEFT JOIN events t ON t.id=e.obj
+            WHERE e.source=? AND (n.id IS NOT NULL OR t.id IS NOT NULL)""",
+            key,
+        ):
+            intervals.append((obj, kind, offset + start, offset + end))
+        parts.append(body)
+        offset += len(body)
+    return "".join(parts), intervals
+
+
+def sentence_support(article, fact):
+    text, intervals = article
+    if not fact or fact not in text:
+        raise ValueError("Missing gold sentence in stored article")
+    best = None
+    for match in re.finditer(re.escape(fact), text):
+        mask = bytearray(len(fact))
+        objects = {}
+        for obj, kind, start, end in intervals:
+            lo = max(start, match.start()) - match.start()
+            hi = min(end, match.end()) - match.start()
+            if hi > lo:
+                objects[obj] = kind
+                if kind in ("fact", "event"):
+                    mask[lo:hi] = bytes([1]) * (hi - lo)
+        score = mean(mask)
+        if best is None or score > best[0]:
+            best = (score, objects)
+    return best
+
+
 def gold_spans(g, q):
     """Fraction of each gold sentence covered by stored fact/event quotations."""
-    result = []
-    for item in q.evidence_list:
-        parts = []
-        intervals = []
-        offset = 0
-        for key, body in g.store.rows(
-            "SELECT id,body FROM documents WHERE doc=? ORDER BY CAST(chunk AS INTEGER)", item.url
-        ):
-            for start, end in g.store.rows(
-                """SELECT e.start,e.end FROM evidence e
-                LEFT JOIN nodes n ON n.id=e.obj LEFT JOIN events t ON t.id=e.obj
-                WHERE e.source=? AND (n.kind='fact' OR t.id IS NOT NULL)""",
-                key,
-            ):
-                intervals.append((offset + start, offset + end))
-            parts.append(body)
-            offset += len(body)
-        article = "".join(parts)
-        if not item.fact or item.fact not in article:
-            raise ValueError("Missing gold sentence in stored article")
-        mask = bytearray(len(article))
-        for start, end in intervals:
-            mask[start:end] = b"\x01" * (end - start)
-        result.append(
-            max(mean(mask[m.start() : m.end()]) for m in re.finditer(re.escape(item.fact), article))
-        )
-    return result
+    return [
+        sentence_support(article_evidence(g.store.rows, e.url), e.fact)[0] for e in q.evidence_list
+    ]
 
 
 def chunk_baseline(g, q):
@@ -111,14 +129,7 @@ def chunk_baseline(g, q):
     ]
 
 
-def score(g, q, reply, trace):
-    answer = re.sub(r"\[R\d+\]", "", reply).strip()
-    gold = {e.url for e in q.evidence_list}
-    cited = {}
-    full = set()
-
-    spans = []
-    overlap = [0.0] * len(q.evidence_list)
+def _legacy_spans(g, trace):
     for text in trace.evidence.values():
         for key, excerpt in re.findall(r"\[id:(S[\w-]+)\] (.*?)(?=\n\[id:|\Z)", text, re.S):
             for url, chunk, body in g.store.rows(
@@ -162,23 +173,70 @@ def score(g, q, reply, trace):
                     continue
                 if pos < 0 or not excerpt:
                     continue
-                spans.append(
-                    dict(source=key, coordinates=coordinates, start=pos, end=pos + len(excerpt))
-                )
-                for i, e in enumerate(q.evidence_list):
-                    if e.url != url or not e.fact:
-                        continue
-                    for hit in re.finditer(re.escape(e.fact), source_body):
-                        common = min(pos + len(excerpt), hit.end()) - max(pos, hit.start())
-                        overlap[i] = max(overlap[i], common / len(e.fact))
-                cited[url] = None
-                if body in excerpt:
-                    full.add(url)
+                yield key, url, body, coordinates, source_body, pos, excerpt
+
+
+def _verified_reads(g, trace):
+    for ref, rec in trace.observations.items():
+        if rec["tool"] != "read_source":
+            continue
+        for span in rec["spans"]:
+            entry = verified_span(g.store, span)
+            if entry is not None:
+                yield ref, span["offset"], entry
+
+
+def score(g, q, reply, trace):
+    answer = re.sub(r"\[R\d+\]", "", reply).strip()
+    gold = {e.url for e in q.evidence_list}
+    cited = {}
+    full = set()
+
+    spans = []
+    overlap = [0.0] * len(q.evidence_list)
+    legacy = list(_legacy_spans(g, trace))
+    verified = legacy
+    read_docs = {}
+    shown_docs = {}
+    if trace.observations:
+        used = {}
+        shown = {}
+        for event in trace.source_flow:
+            if event["action"] == "shown":
+                ref = event["ref"]
+                shown[ref] = max(shown.get(ref, 0), event["chars"])
+        for ref, offset, entry in _verified_reads(g, trace):
+            read_docs[entry[1]] = None
+            if shown.get(ref, 0) > offset:
+                shown_docs[entry[1]] = None
+            if (
+                ref in trace.evidence
+                and trace.evidence[ref][offset : offset + len(entry[-1])] == entry[-1]
+            ):
+                used.setdefault(ref, []).append(entry)
+        verified = [entry for ref in trace.evidence for entry in used.get(ref, [])]
+    for key, url, body, coordinates, source_body, pos, excerpt in verified:
+        spans.append(dict(source=key, coordinates=coordinates, start=pos, end=pos + len(excerpt)))
+        for i, e in enumerate(q.evidence_list):
+            if e.url != url or not e.fact:
+                continue
+            for hit in re.finditer(re.escape(e.fact), source_body):
+                common = min(pos + len(excerpt), hit.end()) - max(pos, hit.start())
+                overlap[i] = max(overlap[i], common / len(e.fact))
+        cited[url] = None
+        if body in excerpt:
+            full.add(url)
 
     coverage = gold_spans(g, q)
     return dict(
         citation_formats=["plain", "structured"],
         source_spans=spans,
+        read_docs=list(read_docs),
+        shown_docs=list(shown_docs),
+        source_flow=trace.source_flow,
+        observations=trace.observations,
+        citation_disagreement=set(cited) != {entry[1] for entry in legacy},
+        citation_precision=len(gold.intersection(cited)) / len(cited) if cited and gold else None,
         best_cited_overlap=overlap,
         gold_span_coverage=mean(coverage) if coverage else None,
         span_by_evidence=coverage,
@@ -223,6 +281,7 @@ def answer_question(agent, q, traces, model=None):
     result["evidence"] = traces[-1].evidence
     result["ranked_docs"] = traces[-1].ranked_docs
     result["ranked_used"] = traces[-1].ranked_used
+    result["ranked_evidence"] = traces[-1].ranked_evidence
     result["seconds"] = time.perf_counter() - start
     ranks = chunk_baseline(agent.memory, q)
     result["gold_chunk_ranks_at_5"] = ranks

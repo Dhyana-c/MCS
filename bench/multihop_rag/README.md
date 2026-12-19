@@ -16,6 +16,21 @@
 
 `usage.json` 按抽取、消歧、查询累计供应商返回的输入与输出，推理计数包含在输出内。每次请求先按窗口上限预留 token，默认 50,000，再按服务端用量结算。未能确认用量的请求保留预留数。因此 `charged` 是本地保护计数，不能用它推断账户余额。切勿把密钥写入脚本或报告。
 
+### 固定图库复测和离线回放
+
+仅第一条命令调用模型。新目录从完成的建库目录复制 SQLite 快照，用新预算运行相同题目。校验样本、模型、语料、分块、已回读篇数和向量队列。可加 `--stop-after 12` 暂停，再移除该参数，加 `--resume` 继续。基线对照时去掉 `--evidence-guidance` 并使用另一输出目录。请在仓库根目录执行。
+
+```powershell
+$root = "bench/multihop_rag/outputs"
+$base = "$root/full609-seed42-repair"
+$run = "$root/focus609-reproduction"
+.venv\Scripts\python.exe -m bench.multihop_rag.full_eval $run --query-from $base --window 120000 --query-workers 8 --cap 18800000 --evidence-guidance
+.venv\Scripts\python.exe -m bench.multihop_rag.graph_quality $run
+.venv\Scripts\python.exe -m bench.multihop_rag.replay_sources $run "$base/retry" --split 60
+```
+
+`graph_quality.json` 只用数据库和标准证据检查结构及引文覆盖。独立的 `replay.json` 按抽题顺序划分开发和验证子集，用同一产品排序函数回放新旧候选。历史记录缺少结构化观测时，只使用已保存的文档候选和来源区间。文档 ID 跨空间有歧义时拒绝旧记录回放。查询过程中不读标准证据，离线比较不会重写答案。[本次结果](reports/focus609.md)
+
 ### 补关系与文档检索评测
 
 以下命令从已完整回读的基线做 SQLite 备份，保留抽题 ID 和基线用量。仅在新目录补关系并运行检索。默认由程序直接比对标准文档，不调用模型判分。中断后追加 `--resume`。

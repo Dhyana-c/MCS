@@ -2,8 +2,93 @@
 
 import hashlib
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 from mcs.stores.graph_store import digest
+
+
+@dataclass
+class Observation:
+    ids: list[str] = field(default_factory=list)
+    spans: list[dict] = field(default_factory=list)
+
+
+_active = ContextVar("source_observation", default=None)
+
+
+@contextmanager
+def capture():
+    """Record actual tool results, never IDs embedded in untrusted document text."""
+    observation = Observation()
+    token = _active.set(observation)
+    try:
+        yield observation
+    finally:
+        _active.reset(token)
+
+
+def observed(keys):
+    active = _active.get()
+    if active is not None:
+        active.ids.extend(keys)
+
+
+def record_span(source, document, chunk, coordinates, start, body, offset, version=None):
+    active = _active.get()
+    if active is None or not body:
+        return
+    active.ids.append(source)
+    active.spans.append(
+        dict(
+            source=source,
+            document=document,
+            version=version,
+            chunk=chunk,
+            coordinates=coordinates,
+            start=start,
+            end=start + len(body),
+            offset=offset,
+            digest=hashlib.sha256(body.encode()).hexdigest(),
+        )
+    )
+
+
+def matches(span, text, start):
+    """Check bounds and the exact passage in a document, chunk or rendered tool result."""
+    length = span["end"] - span["start"]
+    return bool(
+        text
+        and 0 <= start < start + length <= len(text)
+        and hashlib.sha256(text[start : start + length].encode()).hexdigest() == span["digest"]
+    )
+
+
+def verified_span(store, span):
+    """Resolve immutable coordinates without parsing model-visible text."""
+    rows = store.rows(
+        """SELECT d.doc,d.chunk,d.body,o.body,o.version,o.name
+        FROM documents d LEFT JOIN source_locations l ON l.source=d.id
+        LEFT JOIN originals o ON o.id=l.original WHERE d.id=?""",
+        span["source"],
+    )
+    if not rows:
+        return None
+    url, chunk, body, original, version, name = rows[0]
+    coords = span["coordinates"]
+    if coords not in ("document", "chunk") or span["chunk"] != chunk:
+        return None
+    if span["version"] is None:
+        if span["document"] != url or coords != "chunk":
+            return None
+    elif (span["document"], span["version"]) != (name, version):
+        return None
+    text = body if coords == "chunk" else original
+    pos, end = span["start"], span["end"]
+    if not matches(span, text, pos):
+        return None
+    return span["source"], url, body, coords, text, pos, text[pos:end]
 
 
 def manifest(store, text, name, universe, version, parts):
@@ -113,9 +198,18 @@ def render(store, node_id, scope, limit, offset, before, after, start):
         )
         if end < b:
             meta["next_start"] = start + end - a
-        lines.append(
-            f"[id:{item['source']}] " + json.dumps(meta, ensure_ascii=False) + "\n" + body[a:end]
+        header = f"[id:{item['source']}] " + json.dumps(meta, ensure_ascii=False) + "\n"
+        record_span(
+            item["source"],
+            item["document"],
+            item["chunk"],
+            meta["view_coordinates"],
+            a,
+            body[a:end],
+            sum(len(line) + 1 for line in lines) + len(header),
+            item["version"],
         )
+        lines.append(header + body[a:end])
     if len(docs) > limit:
         lines.append(f"[next offset={offset + limit}]")
     return "\n".join(lines) or "(无)"

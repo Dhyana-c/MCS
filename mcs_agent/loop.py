@@ -155,6 +155,7 @@ class MemoryAgent:
         summary_budget: int = 1000,
         on_trace: Callable[[ChatTrace], None] | None = None,
         request_budget: RequestBudget | None = None,
+        evidence_guidance: bool = False,
         context_budget: int | None = None,
         fold_after_turns: int = 2,
         pin_cap_ratio: float = 0.7,
@@ -175,6 +176,7 @@ class MemoryAgent:
         self.summary_budget = summary_budget
         self.on_trace = on_trace
         self.request_budget = request_budget
+        self.evidence_guidance = evidence_guidance
         self.context_budget = context_budget
         self.fold_after_turns = fold_after_turns
         self.pin_cap_ratio = pin_cap_ratio
@@ -197,6 +199,13 @@ class MemoryAgent:
                     trace.ranked_docs, trace.ranked_used = self.memory.rank_sources(
                         query, observed, selected
                     )
+                    if trace.observations and hasattr(self.memory, "rerank_sources"):
+                        from mcs.core.ranking import rank_observations
+
+                        trace.ranked_evidence = rank_observations(
+                            self.memory.rerank_sources, query, trace.ranked_docs,
+                            trace.observations, trace.used_refs,
+                        )
         except Exception:
             logger.warning("Document ranking failed", exc_info=True)
         try:

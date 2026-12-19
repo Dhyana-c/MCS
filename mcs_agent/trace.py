@@ -115,6 +115,9 @@ class ChatTrace:
     ranked_used: list[str] = field(default_factory=list)
     run_id: str | None = None
     revisions: dict[str,str] = field(default_factory=dict)
+    observations: dict[str, dict] = field(default_factory=dict)
+    source_flow: list[dict] = field(default_factory=list)
+    ranked_evidence: list[str] = field(default_factory=list)
     total_tokens: int | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:

@@ -1,12 +1,12 @@
 """Graph quality diagnostic tools for measuring structural connectivity metrics."""
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from typing import TextIO
 
 from mcs.core.store import StoreInterface
-from mcs.entities.graph import CLASS_CONCEPT, EDGE_ASSOC, Edge, Node
+from mcs.entities.graph import CLASS_CONCEPT, EDGE_ASSOC, Node
 
 
 @dataclass
@@ -207,7 +207,7 @@ def diagnose_from_db(db_path: str) -> GraphQualityReport:
     """
     import sqlite3
 
-    from mcs.entities.graph import Edge, Node
+    from mcs.entities.graph import Node
     from mcs.stores.in_memory import InMemoryStore
 
     graph = InMemoryStore()
@@ -276,3 +276,48 @@ def compare_reports(before: GraphQualityReport, after: GraphQualityReport) -> di
         "cross_doc_edge_count": delta("cross_doc_edge_count"),
         "cross_doc_edge_rate": delta("cross_doc_edge_rate"),
     }
+
+
+def participant_index(db):
+    """Collect semantic participants independently of visible navigation edges."""
+    participants = defaultdict(set)
+    for obj, entity in db.execute(
+        "SELECT fact,entity FROM fact_entities UNION ALL SELECT event,obj FROM event_refs"
+    ):
+        participants[obj].add(entity)
+    return participants
+
+
+def diagnose_evidence(db, participants=None):
+    """Check provenance in a Graph snapshot. Ambiguous aliases are review candidates."""
+    if participants is None:
+        participants = participant_index(db)
+    rows = db.execute
+
+    def count(sql):
+        return rows(sql).fetchone()[0]
+
+    entities = defaultdict(set)
+    for source, entity in rows(
+        "SELECT e.source,e.obj FROM evidence e JOIN nodes n ON n.id=e.obj WHERE n.kind='entity'"
+    ):
+        entities[source].add(entity)
+    missing = Counter()
+    totals = Counter()
+    for source, obj, kind in rows("""SELECT e.source,e.obj,coalesce(n.kind,'event') FROM evidence e
+        LEFT JOIN nodes n ON n.id=e.obj LEFT JOIN events t ON t.id=e.obj
+        WHERE n.kind='fact' OR t.id IS NOT NULL"""):
+        totals[kind] += 1
+        if participants[obj] - entities[source]:
+            missing[kind] += 1
+    return dict(
+        alias_collisions=count("""SELECT count(*) FROM (SELECT universe,name FROM aliases
+            GROUP BY universe,name HAVING count(distinct entity)>1)"""),
+        malformed_facts=count("""SELECT count(*) FROM nodes n WHERE kind='fact'
+            AND (SELECT count(*) FROM fact_entities f WHERE f.fact=n.id)<2"""),
+        unsupported_objects=count("""SELECT count(*) FROM (SELECT id FROM nodes UNION ALL SELECT id FROM events) x
+            WHERE NOT EXISTS (SELECT 1 FROM evidence e WHERE e.obj=x.id)"""),
+        pending=count("SELECT count(*) FROM pending"),
+        evidence_counts=dict(totals),
+        missing_participant_in_chunk={k: missing[k] for k in totals},
+    )

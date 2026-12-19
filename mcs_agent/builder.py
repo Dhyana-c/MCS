@@ -113,6 +113,7 @@ class AgentConfig:
     trace_path: str | None = None
     allow_learn: bool = True
     storage: str | None = None
+    evidence_guidance: bool = False
 
     @classmethod
     def from_file(cls, path: str) -> AgentConfig:
@@ -169,6 +170,7 @@ class AgentConfig:
             auto_revise=data.get("auto_revise", False),
             trace_path=data.get("trace_path"),
             allow_learn=data.get("allow_learn", True),
+            evidence_guidance=data.get("evidence_guidance", False),
             request_budget=(
                 RequestBudget(**data["request_budget"])
                 if data.get("request_budget") is not None
@@ -273,6 +275,7 @@ class AgentBuilder:
                 tools=tools,
                 context_budget=cfg.context_budget,
                 request_budget=budget,
+                evidence_guidance=cfg.evidence_guidance,
                 system_prompt=cfg.system_prompt or (PROMPT if graph_layout else None),
                 max_turns=cfg.max_turns,
                 summary_budget=cfg.summary_budget,
@@ -353,6 +356,7 @@ def create_agent(
     trace_path: str | None = None,
     view_bytes: int = 12000,
     allow_learn: bool | None = None,
+    evidence_guidance: bool = False,
     budget: RequestBudget | None = None,
     storage: str | None = None,
     llm_provider: str | None = None,
@@ -399,6 +403,7 @@ def create_agent(
         auto_revise=auto_revise,
         trace_path=trace_path,
         allow_learn=writable,
+        evidence_guidance=evidence_guidance,
         view_bytes=view_bytes,
         mcs_config=mcs_config,
         db_path=db_path,

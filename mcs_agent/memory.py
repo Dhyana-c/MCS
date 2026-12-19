@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import TYPE_CHECKING, Any
 
+from mcs.core import provenance
 from mcs.core.graph import query_context, query_scope
 from mcs.core.index import Index
 from mcs.core.plugin import PluginType
@@ -84,6 +85,7 @@ def _render_nodes(nodes: list[Node], header: str) -> str:
     nodes = [n for n in nodes if n is not None]
     if not nodes:
         return f"{header}\n(无)"
+    provenance.observed(n.id for n in nodes)
     lines = [f"{header}（{len(nodes)} 个）"]
     for i, n in enumerate(nodes, 1):
         name = (n.name or "").strip()
@@ -623,6 +625,50 @@ class MemoryStore:
 
         return self._submit(restore)
 
+    def verify_source(self, span):
+        def check():
+            row = self._mcs.store.conn.execute(
+                "SELECT content FROM document_chunks WHERE doc_id=? AND chunk_id=?",
+                (span["document"], span["chunk"]),
+            ).fetchone()
+            return bool(row and provenance.matches(span, row[0], span["start"]))
+
+        return self._submit(check)
+
+    def source_candidates(self, observed, query, focus, limit=12):
+        """Legacy read_source accepts a node ID and returns its document chunks."""
+        from mcs.core.ranking import _node_text, _source_doc_ids, rank_source_hints
+
+        def collect():
+            result = []
+            for pos, key in enumerate(list(observed)[:64]):
+                node = self._mcs.store.get_node(key)
+                if node:
+                    docs = _source_doc_ids(node)
+                    if docs:
+                        result.append((key, docs[0], None, _node_text(node)[:220], pos))
+            return result
+
+        return rank_source_hints(self._submit(collect), query, focus, limit)
+
+    def rerank_sources(self, query, candidates, observed, cited):
+        from mcs.core.ranking import rerank_evidence
+
+        def rank():
+            conn = getattr(self._mcs.store, "conn", None)
+
+            def chunks(doc):
+                if conn is not None:
+                    for row in conn.execute(
+                        "SELECT substr(content,1,65536) FROM document_chunks "
+                        "WHERE doc_id=? ORDER BY chunk_id LIMIT 64", (doc,),
+                    ):
+                        yield row[0]
+
+            return rerank_evidence(query, candidates, [s["document"] for s in cited], chunks)
+
+        return self._submit(rank)
+
     def rank_sources(self, query, observed, used):
         from mcs.core.ranking import _node_text, _source_doc_ids, combine_documents
 
@@ -670,7 +716,12 @@ class MemoryStore:
                 text = row[0]
                 if len(text) > 1500:
                     text = text[:1500] + "\n…(原文截断，完整 chunk 在 document_chunks)"
-                chunks.append(f"[来源 {doc_id}/{chunk_id}]\n{text}")
+                header = f"[来源 {doc_id}/{chunk_id}]\n"
+                provenance.record_span(
+                    node_id, doc_id, chunk_id, "chunk", 0, row[0][:1500],
+                    sum(len(c) + len("\n---\n") for c in chunks) + len(header),
+                )
+                chunks.append(header + text)
         if not chunks:
             return (f"[read_source] 节点 [{node_id}] 来源原文未存"
                     "（旧库 content 列为空，需重建图）")
