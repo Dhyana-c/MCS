@@ -46,6 +46,7 @@
 - **验证命令**（Windows PowerShell，仓库根目录）：
   ```powershell
   .venv\Scripts\python.exe -m pytest -q
+  .venv\Scripts\python.exe -m pytest bench/tests -q
   .venv\Scripts\python.exe -m ruff check mcs mcs_agent mcs_mcp tests
   $env:MCS_LLM_MODE='mock'; .venv\Scripts\python.exe examples/basic_usage.py
   $env:MCS_LLM_MODE='mock'; .venv\Scripts\python.exe examples/wiki_example.py

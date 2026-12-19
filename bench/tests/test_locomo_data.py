@@ -352,7 +352,7 @@ class TestSynthesis:
 # 真实全量数据（skipif 门控——数据未 copy 到 bench/locomo/data/ 则跳过）
 # ---------------------------------------------------------------------------
 
-_DATA_DIR = Path(__file__).resolve().parents[1] / "bench" / "locomo" / "data"
+_DATA_DIR = Path(__file__).resolve().parents[1] / "locomo" / "data"
 _REAL_BASE = _DATA_DIR / "locomo_v2" / "data" / "locomo_v2_base.json"
 needs_real_data = pytest.mark.skipif(
     not _REAL_BASE.exists(), reason="LoCoMo 数据未 copy 到 bench/locomo/data（先跑 download_data）"

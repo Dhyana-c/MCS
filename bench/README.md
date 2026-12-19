@@ -15,6 +15,7 @@ bench/
 ├── golden_cage/            # 《黄金笼》纯 agent 评测（结构同 multihop_rag）
 ├── locomo/                 # LoCoMo 对话记忆评测（双轨事件 + QA-judge + session Recall）
 ├── plugins/                # bench 专用插件（如 doc_rerank）
+├── tests/                  # 评测脚手架单测（python -m pytest bench/tests -q）
 └── README.md               # 本文档
 ```
 

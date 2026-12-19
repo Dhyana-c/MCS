@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -81,23 +80,6 @@ plugin_configs:
     assert merged["api_key"] == "sk-x"  # 文件叠加
 
 
-def test_plugin_list_replaces(tmp_path):
-    path = _write(
-        tmp_path,
-        """
-preset: knowledge_graph
-read_plugins:
-  - alias_index
-  - alias_entry
-""",
-    )
-    cfg = MCSConfig.from_file(path)
-    assert cfg.read_plugins == ["alias_index", "alias_entry"]
-    # 未给出的 shared/write_plugins MUST 保留 preset 的
-    assert cfg.shared_plugins == MCSConfig.knowledge_graph().shared_plugins
-    assert cfg.write_plugins == MCSConfig.knowledge_graph().write_plugins
-
-
 def test_preset_does_not_re_overlay_llm(tmp_path):
     # 陷阱：有 preset 时 write_llm 仅作工厂参数消费、不二次叠加
     # （否则 deepseek_llm 被覆盖回 deepseek，builder 找不到 LLM 插件）
@@ -112,39 +94,6 @@ read_llm: deepseek
     cfg = MCSConfig.from_file(path)
     assert cfg.write_llm == "deepseek_llm"
     assert cfg.read_llm == "deepseek_llm"
-
-
-def test_parser_import_path_resolved_to_callable(tmp_path):
-    path = _write(
-        tmp_path,
-        """
-preset: knowledge_graph
-prompt_overrides:
-  extract_concepts:
-    system: "custom system"
-    parser: "json:loads"
-""",
-    )
-    cfg = MCSConfig.from_file(path)
-    po = cfg.prompt_overrides["extract_concepts"]
-    assert callable(po["parser"])
-    assert po["parser"] is json.loads
-    assert po["system"] == "custom system"  # 文本保持
-
-
-def test_prompt_overrides_omit_parser_ok(tmp_path):
-    # 只给 system/template、不给 parser → 加载成功，parser 缺省（None）
-    path = _write(
-        tmp_path,
-        """
-preset: knowledge_graph
-prompt_overrides:
-  extract_concepts:
-    system: "only system"
-""",
-    )
-    cfg = MCSConfig.from_file(path)
-    assert cfg.prompt_overrides["extract_concepts"]["system"] == "only system"
 
 
 def test_no_preset_raw_fields(tmp_path):

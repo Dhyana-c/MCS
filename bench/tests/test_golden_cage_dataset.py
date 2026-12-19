@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "bench" / "golden_cage" / "scripts"
-DATA_DIR = Path(__file__).resolve().parents[1] / "bench" / "golden_cage" / "data"
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "golden_cage" / "scripts"
+DATA_DIR = Path(__file__).resolve().parents[1] / "golden_cage" / "data"
 CORPUS_PATH = DATA_DIR / "golden_cage_corpus.json"
 QA_PATH = DATA_DIR / "golden_cage_qa.json"
 
