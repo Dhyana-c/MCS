@@ -62,7 +62,8 @@
 下面的函数需要已有原生图库、模型凭据和可信计数器。调用会把选择的材料发送给模型。默认不需要向量服务。
 
 ```python
-from mcs import RequestBudget, create_agent
+from mcs import RequestBudget
+from mcs_agent import create_agent
 
 def query_with_trace(db, model, key, count_request):
     traces = []

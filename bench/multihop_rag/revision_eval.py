@@ -6,7 +6,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from mcs import RequestBudget, create_agent
+from mcs import RequestBudget
+from mcs_agent import create_agent
 from mcs.stores.graph_store import digest
 
 from .graph_eval import save

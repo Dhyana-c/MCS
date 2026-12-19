@@ -24,7 +24,7 @@
 
 ## 目录速览
 
-- `mcs/core/`：`graph.py`、`ingest.py`、`bulk.py`、`supplement.py`、`index.py`、`provenance.py`、`revisions.py`、`ranking.py`、`request_budget.py`、`audit.py`、`inspection.py`、`migrate.py`、`contracts.py`、`builder.py`、`mcs.py`、`calibrated_estimator.py`、`checkpoint.py`、`errors.py`
+- `mcs/core/`：`graph.py`、`ingest.py`、`bulk.py`、`supplement.py`、`index.py`、`provenance.py`、`revisions.py`、`ranking.py`、`request_budget.py`、`llms/`（共享模型适配器、`bounded_chat`、`DEFAULT_BASE_URLS` 与追踪结构）、`audit.py`、`inspection.py`、`migrate.py`、`contracts.py`、`builder.py`、`mcs.py`、`calibrated_estimator.py`、`checkpoint.py`、`errors.py`
 - `mcs/stores/graph_store.py`：原生 SQLite 存储与触发器
 - `mcs/entities/`：`config.py`（兼容配置）、`decisions.py`（`IngestInput` 等）、`graph.py`
 - `mcs/presets/phase1.py`：`create_mcs`、`Phase1Builder`、`NativeCapability`
@@ -34,7 +34,7 @@
 
 ## 已知边界（改代码前留意）
 
-- `mcs` 仍存在 3 处反向懒导入 `mcs_agent`：`mcs/__init__.py`（`create_agent`）、`mcs/core/builder.py`（LLM 适配器）、`mcs/core/ingest.py`（`bounded_chat`）。
+- **严格单向依赖**：`mcs_mcp → mcs_agent → mcs`；`mcs/` 禁止导入 `mcs_agent`、`mcs_mcp` 或 `bench`，`mcs_agent/` 禁止导入 `mcs` 私有符号（由 `tests/test_public_facade.py::test_package_dependency_boundaries_are_clean` 守门）。
 - 无法映射到 `Graph` 的旧配置（自定义 import-path 插件、`prompt_overrides`、`auto_persist=False`、非默认 `max_rounds`/`max_accumulated_nodes`、独立读写模型）必须在 `MCSBuilder._validate()` 早失败，不得静默忽略。
 - `openspec/` 下多数旧规范对应已删除的插件时代实现；涉及现行行为时以代码和 `docs/INDEX.md` 索引的核心文档为准。
 

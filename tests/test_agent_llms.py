@@ -13,8 +13,9 @@ import pytest
 from mcs_agent.llms import AGENT_LLM_REGISTRY, PROVIDER_TO_MCS_LLM, CallableAgentLLM, OpenAIAgentLLM
 from mcs_agent.llms.anthropic import (
     AnthropicAgentLLM,
-    _openai_to_anthropic,
-    _openai_tools_to_anthropic,
+    anthropic_to_openai,
+    openai_to_anthropic,
+    openai_tools_to_anthropic,
 )
 from mcs_agent.llms.base import AgentLLMInterface, AssistantMessage
 from mcs_agent.trace import LLMCallTrace
@@ -94,7 +95,7 @@ def test_backends_are_interface():
 
 
 def test_anthropic_system_extracted():
-    sys_, anth = _openai_to_anthropic(
+    sys_, anth = openai_to_anthropic(
         [{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}]
     )
     assert sys_ == "S"
@@ -102,7 +103,7 @@ def test_anthropic_system_extracted():
 
 
 def test_anthropic_multi_system_merged():
-    sys_, anth = _openai_to_anthropic(
+    sys_, anth = openai_to_anthropic(
         [{"role": "system", "content": "A"}, {"role": "system", "content": "B"}, {"role": "user", "content": "u"}]
     )
     assert sys_ == "A\n\nB"
@@ -115,7 +116,7 @@ def test_anthropic_assistant_tool_use_block():
             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "search", "arguments": '{"query":"x"}'}}],
         }
     ]
-    _, anth = _openai_to_anthropic(msgs)
+    _, anth = openai_to_anthropic(msgs)
     assert anth[0]["content"][0] == {"type": "tool_use", "id": "c1", "name": "search", "input": {"query": "x"}}
 
 
@@ -126,7 +127,7 @@ def test_anthropic_assistant_content_none_no_text_block():
             "tool_calls": [{"id": "1", "type": "function", "function": {"name": "x", "arguments": "{}"}}],
         }
     ]
-    _, anth = _openai_to_anthropic(msgs)
+    _, anth = openai_to_anthropic(msgs)
     assert all(b["type"] == "tool_use" for b in anth[0]["content"])  # 无空 text 块
 
 
@@ -137,7 +138,7 @@ def test_anthropic_assistant_text_plus_tool_use():
             "tool_calls": [{"id": "1", "type": "function", "function": {"name": "x", "arguments": "{}"}}],
         }
     ]
-    _, anth = _openai_to_anthropic(msgs)
+    _, anth = openai_to_anthropic(msgs)
     assert anth[0]["content"][0] == {"type": "text", "text": "thinking"}
     assert anth[0]["content"][1]["type"] == "tool_use"
 
@@ -147,7 +148,7 @@ def test_anthropic_tool_result_into_user_with_id():
         {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "x", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "R"},
     ]
-    _, anth = _openai_to_anthropic(msgs)
+    _, anth = openai_to_anthropic(msgs)
     assert anth[1] == {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "R"}]}
 
 
@@ -164,7 +165,7 @@ def test_anthropic_multi_tool_results_merge_into_one_user():
         {"role": "tool", "tool_call_id": "a", "content": "ra"},
         {"role": "tool", "tool_call_id": "b", "content": "rb"},
     ]
-    _, anth = _openai_to_anthropic(msgs)
+    _, anth = openai_to_anthropic(msgs)
     assert anth[2]["role"] == "user"
     assert [b["tool_use_id"] for b in anth[2]["content"]] == ["a", "b"]
 
@@ -176,7 +177,7 @@ def test_anthropic_tools_translation():
             "function": {"name": "search", "description": "d", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}},
         }
     ]
-    out = _openai_tools_to_anthropic(tools)
+    out = openai_tools_to_anthropic(tools)
     assert out[0] == {
         "name": "search", "description": "d",
         "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
@@ -184,8 +185,7 @@ def test_anthropic_tools_translation():
 
 
 def test_anthropic_response_to_openai_tool_calls():
-    """_anthropic_to_openai：text block → content，tool_use block → openai tool_calls。"""
-    from mcs_agent.llms.anthropic import _anthropic_to_openai
+    """anthropic_to_openai：text block → content，tool_use block → openai tool_calls。"""
 
     class _Block:
         def __init__(self, type, **kw):
@@ -195,7 +195,7 @@ def test_anthropic_response_to_openai_tool_calls():
     class _Resp:
         content = [_Block("text", text="ans"), _Block("tool_use", id="t1", name="search", input={"q": "x"})]
 
-    content, tool_calls = _anthropic_to_openai(_Resp())
+    content, tool_calls = anthropic_to_openai(_Resp())
     assert content == "ans"
     assert tool_calls == [
         {"id": "t1", "type": "function", "function": {"name": "search", "arguments": '{"q": "x"}'}}

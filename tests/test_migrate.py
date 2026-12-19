@@ -234,3 +234,10 @@ def test_cli_migrate_supports_openai_and_rejects_legacy_db_early(monkeypatch, tm
         with pytest.raises(SystemExit) as exc:
             cli_mod.main()
         assert exc.value.code == 2
+
+    from mcs_agent import __main__ as agent_cli_mod
+
+    for action, arg in (("query", "hello"), ("evaluate", str(tmp_path / "x.jsonl"))):
+        with pytest.raises(SystemExit) as exc:
+            agent_cli_mod.main([action, arg, "--db", str(source)])
+        assert exc.value.code == 2

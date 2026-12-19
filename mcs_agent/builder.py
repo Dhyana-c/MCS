@@ -21,15 +21,15 @@ from dataclasses import dataclass, field
 
 from mcs.core.graph import Graph
 from mcs.core.index import Embedding
+from mcs.core.llms import (
+    AGENT_LLM_REGISTRY,
+    AgentLLMInterface,
+    build_llm,
+)
 from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
 from mcs.presets import Phase1Builder
 from mcs.stores.graph_store import storage_layout
-from mcs_agent.llms import (
-    AGENT_LLM_REGISTRY,
-    AgentLLMInterface,
-    OpenAIAgentLLM,
-)
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.tools import ToolsetConfig
 from mcs_agent.trace import ChatTrace
@@ -43,15 +43,7 @@ __all__ = [
     "create_agent",
 ]
 
-# provider → 默认 base_url（LLMConfig.base_url 为 None 时填，agent + MCS 共用同源）。
-# deepseek / ollama 走 openai SDK，其 base_url 默认连官方 api.openai.com——必须注入 provider
-# 端点，否则 agent 后端连错；claude 走 anthropic SDK（默认即 api.anthropic.com），注入为显式同源。
-_PROVIDER_DEFAULT_BASE_URL: dict[str, str] = {
-    "deepseek": "https://api.deepseek.com",
-    "ollama": "http://localhost:11434/v1",
-    "claude": "https://api.anthropic.com",
-    "openai": "https://api.openai.com/v1",
-}
+# Compatibility imports keep mcs_agent.llms working; the single source lives in mcs.core.llms.
 
 
 @dataclass
@@ -63,7 +55,7 @@ class LLMConfig:
             官方 openai 无 MCS 插件、不作统一 provider 键）。
         model: 模型名。
         api_key: API 密钥（openai-compat / claude x-api-key）。
-        base_url: 端点；None → provider 默认（见 ``_PROVIDER_DEFAULT_BASE_URL``）。
+        base_url: 端点；None → provider 默认（见 ``DEFAULT_BASE_URLS``）。
         auth_token: 仅 claude：Bearer 授权（claude_llm 优先于 api_key）；非 claude 忽略。
     """
 
@@ -211,34 +203,30 @@ class AgentBuilder:
             )
 
         llm = cfg.llm
-        endpoint = llm.base_url or _PROVIDER_DEFAULT_BASE_URL.get(llm.provider)
-        adapter = AGENT_LLM_REGISTRY.get(llm.provider, OpenAIAgentLLM)
         if cfg.thinking and (llm.provider == "claude" or cfg.backend is not None):
             raise ValueError("thinking requires a built-in OpenAI-compatible adapter")
         memory = None
         try:
-            backend = cfg.backend or adapter(
+            backend = cfg.backend or build_llm(
+                llm.provider,
                 llm.model,
-                api_key=llm.api_key or ("local" if llm.provider == "ollama" else ""),
-                base_url=endpoint,
+                api_key=llm.api_key,
+                base_url=llm.base_url,
                 auth_token=llm.auth_token,
-                **({"thinking": cfg.thinking} if cfg.thinking else {}),
+                thinking=cfg.thinking,
             )
             budget = cfg.request_budget or RequestBudget()
             if cfg.mcs_config is not None:
                 native_config = self._with_db_path(cfg.mcs_config, path)
-                memory = Phase1Builder(native_config, budget=budget).build().graph
-                # Agent budget and trace settings govern this instance even when the
-                # legacy config supplied a separate native writer backend.
-                memory.budget = budget
-                memory.writer.budget = budget
-                memory.trace_path = cfg.trace_path
-                memory.auto_revise = cfg.auto_revise
-                memory.auto_split = cfg.auto_split
-                memory.index.encoder = cfg.embedding
-                if cfg.view_bytes is not None:
-                    memory.view_bytes = cfg.view_bytes
-                memory.index.hop_bytes = min(memory.index.hop_bytes, memory.view_bytes)
+                memory = Phase1Builder(
+                    native_config,
+                    budget=budget,
+                    embedding=cfg.embedding,
+                    view_bytes=cfg.view_bytes,
+                    auto_split=cfg.auto_split,
+                    auto_revise=cfg.auto_revise,
+                    trace_path=cfg.trace_path,
+                ).build().graph
             else:
                 memory = Graph(
                     path,

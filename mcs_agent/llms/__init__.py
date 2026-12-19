@@ -1,10 +1,17 @@
-"""Agent LLM 后端抽象与注册表（可插拔 LLM，见 design D1/D4）。"""
+"""Compatibility re-exports for ``mcs.core.llms``."""
 
-from mcs_agent.llms.anthropic import AnthropicAgentLLM
-from mcs_agent.llms.base import AgentLLMInterface, AssistantMessage
-from mcs_agent.llms.callable import CallableAgentLLM
-from mcs_agent.llms.openai import OpenAIAgentLLM
-from mcs_agent.llms.registry import AGENT_LLM_REGISTRY, PROVIDER_TO_MCS_LLM
+from mcs.core.llms import (
+    AGENT_LLM_REGISTRY,
+    DEFAULT_BASE_URLS,
+    PROVIDER_TO_MCS_LLM,
+    AgentLLMInterface,
+    AnthropicAgentLLM,
+    AssistantMessage,
+    CallableAgentLLM,
+    OpenAIAgentLLM,
+    bounded_chat,
+    build_llm,
+)
 
 __all__ = [
     "AgentLLMInterface",
@@ -13,5 +20,8 @@ __all__ = [
     "OpenAIAgentLLM",
     "AnthropicAgentLLM",
     "AGENT_LLM_REGISTRY",
+    "DEFAULT_BASE_URLS",
     "PROVIDER_TO_MCS_LLM",
+    "bounded_chat",
+    "build_llm",
 ]

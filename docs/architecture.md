@@ -66,18 +66,19 @@ flowchart TB
     G --> S
 ```
 
-> **分层现状说明**：概念上 `mcs_agent` 建在 `mcs` 之上、`mcs_mcp` 建在 `mcs_agent` 之上；但目前 `mcs` 仍有 3 处反向懒加载 `mcs_agent`：`mcs/__init__.py`（导出 `create_agent`）、`mcs/core/builder.py`（复用 `OpenAIAgentLLM` / `AnthropicAgentLLM`）和 `mcs/core/ingest.py`（复用 `bounded_chat`）。
+> **严格单向依赖**：`mcs_mcp → mcs_agent → mcs`。`mcs/` 不依赖 `mcs_agent`、`mcs_mcp` 或 `bench`；共享的模型适配器、轻量调用追踪模型、`DEFAULT_BASE_URLS` 和 `bounded_chat` 均位于 `mcs/core/llms/`（`mcs_agent/llms/` 与 `mcs_agent/trace.py` 仅保留兼容再导出）。边界由 `tests/test_public_facade.py::test_package_dependency_boundaries_are_clean` 自动守门。
 
 ## 2. 目录结构
 
 ```text
 mcs/
-├── __init__.py          # 公开门面导出（create_agent 懒导出）
-├── __main__.py          # CLI：demo / ingest / query / evaluate / plan / maintain / reindex /
-│                        #      supplement / source / history / replay / review / undo / migrate
+├── __init__.py          # 公开门面导出（零 mcs_agent 依赖）
+├── __main__.py          # CLI：demo / ingest / plan / maintain / reindex / supplement /
+│                        #      history / undo / review / source / replay / migrate
 ├── rendering.py         # 渲染辅助（如 ingest 状态摘要）
 ├── core/
 │   ├── graph.py         # Graph：统一读写、查询、证据、维护公共 API
+│   ├── llms/            # 共享 LLM 适配器、build_llm、bounded_chat、DEFAULT_BASE_URLS 与追踪模型
 │   ├── ingest.py        # Writer：抽取、消歧、校验、原子写入与结构化事件
 │   ├── bulk.py          # ingest_documents：并发抽取、波次预判消歧、断点续跑与批量索引
 │   ├── supplement.py    # repair_pending：缺失端点事实的批量补修
@@ -109,7 +110,7 @@ mcs/
 
 mcs_agent/
 ├── __init__.py          # 公开导出
-├── __main__.py          # python -m mcs_agent
+├── __main__.py          # python -m mcs_agent（无参数起 Web 服务；query/evaluate 跑 Agent CLI）
 ├── builder.py           # LLMConfig / AgentConfig / AgentBuilder / create_agent
 ├── loop.py              # MemoryAgent 主循环
 ├── focus.py             # 查询期证据档案、焦点切换与受控装窗
@@ -119,7 +120,7 @@ mcs_agent/
 ├── tools.py             # BUILTIN_TOOLS 注册表与 ToolsetConfig
 ├── trace.py             # ChatTrace / LLMCallTrace / ToolCallTrace
 ├── app.py               # FastAPI 基础路由（/health /chat /graph/expand）与 static UI
-├── llms/                # OpenAIAgentLLM / AnthropicAgentLLM / CallableAgentLLM / registry
+├── llms/                # 兼容再导出自 mcs.core.llms
 └── static/index.html    # 对话前端
 
 mcs_mcp/

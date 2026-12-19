@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcs.utils.tokenizer import ChineseTokenizer
 
-_STOPWORDS = {
+STOPWORDS = {
     "the",
     "a",
     "an",
@@ -56,7 +56,7 @@ def _tokenize(text: str | None, tokenizer: ChineseTokenizer) -> set[str]:
     return {
         tok.lower()
         for tok in tokenizer.tokenize(text)
-        if tok and not tok.isspace() and tok.lower() not in _STOPWORDS
+        if tok and not tok.isspace() and tok.lower() not in STOPWORDS
     }
 
 
@@ -217,7 +217,7 @@ def rerank_evidence(query, candidates, cited, chunks):
 
     def terms(text):
         return (
-            t for t in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", text.lower()) if t not in _STOPWORDS
+            t for t in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", text.lower()) if t not in STOPWORDS
         )
 
     names = list(dict.fromkeys(candidates))

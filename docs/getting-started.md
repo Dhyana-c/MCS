@@ -49,13 +49,14 @@ CLI 不自动读取 `.env`，请在当前进程中设置 `MCS_MODEL`、`MCS_API_
 .venv\Scripts\python.exe -m mcs supplement --repair-pending --db memory.db --checkpoint ./jobs/repair --workers 6 --vectors --allow-estimate
 
 # 发起多跳查询（可选 --trace-db 记录执行回放）
-.venv\Scripts\python.exe -m mcs query "李四的正式编制在哪里？" --db memory.db --trace-db trace.db --allow-estimate
+.venv\Scripts\python.exe -m mcs_agent query "李四的正式编制在哪里？" --db memory.db --trace-db trace.db --allow-estimate
 ```
 
 ### 方式 B：Python（`create_agent` + `Graph`）
 
 ```python
-from mcs import Graph, RequestBudget, create_agent
+from mcs import Graph, RequestBudget
+from mcs_agent import create_agent
 
 budget = RequestBudget(strict=False)  # 生产环境请传入 counter=...
 

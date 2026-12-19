@@ -4,8 +4,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from mcs import Graph, RequestBudget, create_agent
+from mcs import Graph, RequestBudget
 from mcs.core.request_budget import TooLarge, guard, request_scope
+from mcs_agent import create_agent
 from tests.graph_helpers import action, company, counter, provider
 
 
@@ -79,7 +80,7 @@ def test_directory_cli_uses_product_pipeline(tmp_path, monkeypatch, capsys):
         budget=RequestBudget(strict=False),
     )
     agent.memory.writer.ask = Mock(side_effect=[data, {"links": {"p0": []}}])
-    monkeypatch.setattr(cli, "create_agent", lambda *a, **kw: agent)
+    monkeypatch.setattr(cli, "Graph", lambda *a, **kw: agent.memory)
     monkeypatch.setenv("MCS_API_KEY", "mock")
     monkeypatch.setattr(
         sys,

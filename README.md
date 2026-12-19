@@ -41,7 +41,8 @@ MCS_LLM_MODE=mock .venv\Scripts\python.exe examples/wiki_example.py
 `RequestBudget` 默认启用严格模式（要求传入可信的完整请求计数器 `counter`）。本地试验可显式传入 `RequestBudget(strict=False)`（UTF-8 字节估算，不保证服务端真实 token 数）。
 
 ```python
-from mcs import Graph, RequestBudget, create_agent
+from mcs import Graph, RequestBudget
+from mcs_agent import create_agent
 
 # 1. 打开或创建原生图并带预算查询（默认 allow_learn=False，只读安全）
 budget = RequestBudget(strict=False)
@@ -93,7 +94,7 @@ mcs.shutdown()
 ```bash
 python -m mcs ingest ./articles --db memory.db --checkpoint ./jobs/import --workers 6 --resolve-workers 3 --vectors --allow-estimate
 python -m mcs supplement --repair-pending --db memory.db --checkpoint ./jobs/repair --workers 6 --vectors --allow-estimate
-python -m mcs query "问题" --db memory.db --trace-db trace.db --allow-estimate
+python -m mcs_agent query "问题" --db memory.db --trace-db trace.db --allow-estimate
 python -m mcs plan --db memory.db
 python -m mcs maintain --db memory.db --limit 2 --allow-estimate
 python -m mcs reindex --db memory.db

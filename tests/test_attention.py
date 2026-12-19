@@ -2,7 +2,8 @@
 
 import json
 
-from mcs import RequestBudget, create_agent
+from mcs import RequestBudget
+from mcs_agent import create_agent
 from mcs_agent.focus import QueryState, Record
 from tests.graph_helpers import action, counter, provider
 

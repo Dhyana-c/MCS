@@ -1,4 +1,4 @@
-"""Run an MCS smoke test, ingestion, evaluation or query."""
+"""Run an MCS smoke test, ingestion, maintenance, provenance inspection, or migration."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import json
 import os
 from pathlib import Path
 
+from mcs.core.llms import build_llm
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import storage_layout
 
-from . import Embedding, Graph, create_agent
+from . import Embedding, Graph
 
 
 def demo(encoder):
@@ -88,12 +89,7 @@ def main():
     p.add_argument("--source", type=Path, help="Read-only legacy plugin database for migrate")
     p.add_argument("--target", type=Path, help="New native Graph database for migrate")
     p.add_argument("--vectors", action="store_true")
-    p.add_argument(
-        "--auto-revise",
-        action="store_true",
-        help="Allow source-backed, independently reviewed edits",
-    )
-    p.add_argument("--trace-db", help="Opt in to local recording of query, source and model text")
+    p.add_argument("--trace-db", help="Opt in to local recording of execution traces")
     p.add_argument(
         "--repair-pending",
         action="store_true",
@@ -115,7 +111,6 @@ def main():
     p.add_argument("--working", type=int, default=50000)
     p.add_argument("--output", type=int, default=4096)
     p.add_argument("--total", type=int, default=262144)
-    p.add_argument("--turns", type=int, default=12)
     p.add_argument("--limit", type=int, default=5)
     p.add_argument("--split-rounds", type=int, default=1)
     p.add_argument(
@@ -124,30 +119,27 @@ def main():
         help="Allow local UTF-8 byte estimation instead of a verified provider counter",
     )
     args = p.parse_args()
+    if args.action in ("query", "evaluate"):
+        p.error(
+            f"Agent CLI '{args.action}' has moved to `python -m mcs_agent {args.action}` "
+            "to keep `mcs` free of `mcs_agent` dependencies."
+        )
     encoder = Embedding() if args.vectors or args.action == "reindex" else None
     if args.action == "migrate":
-        from mcs_agent.builder import _PROVIDER_DEFAULT_BASE_URL
-        from mcs_agent.llms import AGENT_LLM_REGISTRY, OpenAIAgentLLM
-
         from .core.migrate import migrate
 
         if not args.source or not args.target:
             p.error("migrate requires --source and --target")
-        if args.provider not in AGENT_LLM_REGISTRY and args.provider != "openai":
-            p.error(f"Unsupported provider: {args.provider}")
         key = os.getenv("MCS_API_KEY", "")
         if not args.model or (not key and args.provider != "ollama"):
             p.error("Configure MCS_MODEL and MCS_API_KEY for source-grounded rebuild")
-        if args.thinking and args.provider == "claude":
-            p.error("thinking requires an OpenAI-compatible provider")
-        endpoint = args.base_url or _PROVIDER_DEFAULT_BASE_URL.get(args.provider)
-        adapter = AGENT_LLM_REGISTRY.get(args.provider, OpenAIAgentLLM)
-        backend = adapter(
+        backend = build_llm(
+            args.provider,
             args.model,
-            api_key=key or ("local" if args.provider == "ollama" else ""),
-            base_url=endpoint,
+            api_key=key,
+            base_url=args.base_url,
             auth_token=os.getenv("MCS_AUTH_TOKEN") if args.provider == "claude" else None,
-            **({"thinking": args.thinking} if args.thinking else {}),
+            thinking=args.thinking,
         )
         budget = RequestBudget(
             window=args.window,
@@ -184,16 +176,15 @@ def main():
     if args.action == "demo":
         demo(encoder)
         return
-    if args.limit < 1 or args.turns < 1 or args.split_rounds < 1:
-        p.error("Positive limit and turns required")
+    if args.limit < 1 or args.split_rounds < 1:
+        p.error("Positive limit and split-rounds required")
     if (
-        args.action
-        in ("ingest", "query", "evaluate", "supplement", "history", "undo", "review", "source")
+        args.action in ("ingest", "supplement", "history", "undo", "review", "source")
         and not args.value
         and not (args.action == "supplement" and args.repair_pending)
     ):
-        p.error("Missing file, query or source ID")
-    if args.action not in ("ingest", "evaluate") and not Path(args.db).is_file():
+        p.error("Missing file or source ID")
+    if args.action != "ingest" and not Path(args.db).is_file():
         p.error("Database not found")
     directory = args.action == "ingest" and Path(args.value).is_dir()
     if directory and (not args.checkpoint or args.version):
@@ -204,8 +195,6 @@ def main():
         p.error("Pending endpoint repair requires a graph database")
     if storage_layout(args.db) == "plugin" and args.action in (
         "ingest",
-        "query",
-        "evaluate",
         "plan",
         "history",
         "undo",
@@ -250,26 +239,25 @@ def main():
     key = os.getenv("MCS_API_KEY", "")
     if not args.model or (not key and args.provider != "ollama"):
         p.error("Configure MCS_MODEL and MCS_API_KEY")
+    backend = build_llm(
+        args.provider,
+        args.model,
+        api_key=key,
+        base_url=args.base_url,
+        auth_token=os.getenv("MCS_AUTH_TOKEN") if args.provider == "claude" else None,
+        thinking=args.thinking,
+    )
     budget = RequestBudget(
         window=args.window, working=args.working, output=args.output, total=args.total, strict=False
     )
-    traces = []
-    agent = create_agent(
+    graph = Graph(
         args.db,
-        model=args.model,
-        provider=args.provider,
-        thinking=args.thinking,
-        base_url=args.base_url,
-        api_key=key,
+        llm=backend,
         embedding=encoder,
-        auto_split=args.auto_split,
-        auto_revise=args.auto_revise,
-        trace_path=args.trace_db,
         budget=budget,
-        on_trace=traces.append,
-        max_turns=args.turns,
+        auto_split=args.auto_split,
+        trace_path=args.trace_db,
     )
-    graph = agent.memory
     try:
         with request_scope(budget) as ledger:
             if args.action == "review":
@@ -317,23 +305,6 @@ def main():
                             )
                         )
                     )
-            elif args.action == "query":
-                print(agent.chat(args.value))
-                print(
-                    json.dumps(
-                        {
-                            "termination": traces[-1].termination,
-                            "run_id": traces[-1].run_id,
-                            "revisions": traces[-1].revisions,
-                            "tokens": traces[-1].total_tokens,
-                            "rounds": token_breakdown(traces[-1]),
-                            "evidence": traces[-1].evidence,
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-            elif args.action == "evaluate":
-                evaluate(agent, Path(args.value), args.limit, traces)
             elif args.action == "maintain":
                 print(json.dumps(graph.maintain(args.limit, apply=True, rounds=args.split_rounds)))
             elif args.repair_pending:
@@ -350,70 +321,12 @@ def main():
                 json.dumps(
                     {
                         "task_tokens": ledger.spent,
-                        "write_calls": graph.writer.metrics if isinstance(graph, Graph) else [],
+                        "write_calls": graph.writer.metrics,
                     }
                 )
             )
     finally:
         graph.shutdown()
-
-
-def token_breakdown(trace):
-    return [
-        {
-            "input": c.token_usage.prompt_tokens,
-            "output": c.token_usage.completion_tokens,
-            "reasoning": c.token_usage.reasoning_tokens,
-            "visible": c.token_usage.visible_tokens,
-        }
-        if c.token_usage
-        else None
-        for c in trace.llm_calls
-    ]
-
-
-def evaluate(agent, path, limit, traces):
-    """Build a small JSONL corpus first, then score answers and cited evidence."""
-    import time
-
-    rows = []
-    with path.open(encoding="utf-8-sig") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            rows.append(json.loads(line))
-            if len(rows) == limit:
-                break
-    for r in rows:
-        agent.memory.ingest_document(r["text"], r["id"])
-    for row in rows:
-        if not row.get("question"):
-            continue
-        start = time.perf_counter()
-        reply = agent.chat(row["question"])
-        trace = traces[-1]
-        print(
-            json.dumps(
-                {
-                    "id": row["id"],
-                    "reply": reply,
-                    "answer_contains_all": all(t in reply for t in row["expect"])
-                    if row.get("expect")
-                    else None,
-                    "evidence_contains_all": all(
-                        t in "\n".join(trace.evidence.values()) for t in row["evidence"]
-                    )
-                    if row.get("evidence")
-                    else None,
-                    "seconds": round(time.perf_counter() - start, 3),
-                    "calls": len(trace.llm_calls),
-                    "tokens": trace.total_tokens,
-                    "rounds": token_breakdown(trace),
-                    "termination": trace.termination,
-                },
-                ensure_ascii=False,
-            )
-        )
 
 
 if __name__ == "__main__":

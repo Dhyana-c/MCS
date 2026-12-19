@@ -62,8 +62,8 @@
 以下命令会发起模型调用。先评测三段合成语料。同一 db 再跑会复用建图结果。比较不同抽取版本时使用不同的空库。删除或替换原文前先保留旧库，当前不支持原地更改同一文档的片段。
 
 ```powershell
-.venv\Scripts\python.exe -m mcs evaluate bench/graph_smoke.jsonl --db trial-graph.db --vectors --allow-estimate --limit 3 --turns 8 --total 262144
-.venv\Scripts\python.exe -m mcs query "李四的正式编制在哪里？" --db trial-graph.db --vectors --allow-estimate
+.venv\Scripts\python.exe -m mcs_agent evaluate bench/graph_smoke.jsonl --db trial-graph.db --vectors --allow-estimate --limit 3 --turns 8 --total 262144
+.venv\Scripts\python.exe -m mcs_agent query "李四的正式编制在哪里？" --db trial-graph.db --vectors --allow-estimate
 .venv\Scripts\python.exe -m mcs ingest example.txt --db trial-graph.db --vectors --allow-estimate
 ```
 

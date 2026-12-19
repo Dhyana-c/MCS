@@ -10,50 +10,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from mcs.core.llms.base import LLMCallTrace, MessageSummary, TokenUsage
 
-@dataclass
-class TokenUsage:
-    """单次 LLM 调用的 token 用量。
-
-    各字段均可 None（OpenAI 兼容后端可能不返回 usage）。
-    """
-
-    prompt_tokens: int | None = None
-    completion_tokens: int | None = None
-    total_tokens: int | None = None
-    reasoning_tokens: int | None = None
-
-    @property
-    def visible_tokens(self) -> int | None:
-        """Includes tool arguments. Unknown reasoning metadata is not zero."""
-        if self.completion_tokens is None or self.reasoning_tokens is None:
-            return None
-        return self.completion_tokens - self.reasoning_tokens
-
-
-@dataclass
-class MessageSummary:
-    """消息摘要：role + content 前 100 字符。"""
-
-    role: str
-    content_preview: str
-
-
-@dataclass
-class LLMCallTrace:
-    """单次 LLM 调用追踪。
-
-    由 ``make_openai_llm_call`` 返回的 callable 内部构造，
-    附加到返回 dict 的 ``_trace`` 键。
-    """
-
-    model: str
-    latency_ms: float
-    token_usage: TokenUsage | None
-    timestamp: float
-    request_summary: list[MessageSummary]
-    response_summary: str
-    tool_call_names: list[str]
+__all__ = [
+    "TokenUsage",
+    "MessageSummary",
+    "LLMCallTrace",
+    "ToolCallTrace",
+    "ContextEvent",
+    "ChatTrace",
+]
 
 
 @dataclass

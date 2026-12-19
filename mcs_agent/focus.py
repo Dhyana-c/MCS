@@ -12,17 +12,17 @@ from dataclasses import dataclass, field
 from itertools import groupby
 
 from mcs.core import audit, provenance
+from mcs.core.llms import bounded_chat
+from mcs.core.ranking import STOPWORDS, rank_documents
 from mcs.core.request_budget import (
     BudgetError,
     RequestBudget,
     TooLarge,
-    guard,
     request_scope,
     working_scope,
 )
 from mcs_agent.attention import IDS, Attention, excerpt, terms
 from mcs_agent.context import SessionContext, has_substantive_answer, strip_toolcall_xml
-from mcs_agent.llms import AnthropicAgentLLM, OpenAIAgentLLM
 from mcs_agent.trace import ChatTrace, ContextEvent, ToolCallTrace
 
 logger = logging.getLogger(__name__)
@@ -151,14 +151,12 @@ class QueryState:
 
     def hints(self):
         """Rank unseen documents by uncovered query terms, then focus and original rank."""
-        from mcs.core.ranking import _STOPWORDS
-
         read = set()
         seen = set()
         missing = {
             t
             for t in self.attention.keywords
-            if t not in _STOPWORDS and (not t.isascii() or len(t) > 3)
+            if t not in STOPWORDS and (not t.isascii() or len(t) > 3)
         }
         for ref in dict.fromkeys(self.cache.values()):
             record = self.records[ref]
@@ -466,7 +464,6 @@ class QueryState:
         if len(refs) < 2:
             return
         candidates = [r for r in refs if final or r not in self.attention.reviewed]
-        from mcs.core.ranking import rank_documents
 
         # Reuse the same lexical scorer as document retrieval. Rank only material
         # already read, never fetch unseen text into the request.
@@ -676,15 +673,6 @@ class QueryState:
             },
             ensure_ascii=False,
         )
-
-
-def bounded_chat(llm, messages, tools, budget):
-    # Built-in adapters check the final payload after provider conversion.
-    if not isinstance(llm, (OpenAIAgentLLM, AnthropicAgentLLM)):
-        if budget.strict:
-            raise BudgetError("严格模式需要受控的模型适配器")
-        guard({"messages": messages, "tools": tools})
-    return llm.chat(messages, tools)
 
 
 def projections(state, tools, budget, context_budget=None):

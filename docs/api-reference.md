@@ -6,7 +6,7 @@
 
 ## 1. 顶层导出（`mcs`）
 
-`mcs/__init__.py` 导出：`Graph`、`Embedding`、`RequestBudget`、`Store`、`Cut`、`create_agent`（懒导入自 `mcs_agent.builder`）、`MCS`、`MCSConfig`、`MCSBuilder`、`Phase1Builder`、`create_mcs`、`get_phase1_plugin_registry`。
+`mcs/__init__.py` 导出：`Graph`、`Embedding`、`RequestBudget`、`Store`、`Cut`、`MCS`、`MCSConfig`、`MCSBuilder`、`Phase1Builder`、`create_mcs`、`get_phase1_plugin_registry`（**不含 `create_agent`**；请从 `mcs_agent` 导入 `create_agent`）。
 
 ## 2. 原生核心 `Graph`（`mcs/core/graph.py`）
 
@@ -99,6 +99,8 @@ class RequestBudget:
     working: int = 50000
 ```
 
+`mcs.core.llms` 统一导出：`AgentLLMInterface`、`AssistantMessage`、`CallableAgentLLM`、`OpenAIAgentLLM`、`AnthropicAgentLLM`、`TokenUsage`、`MessageSummary`、`LLMCallTrace`、`bounded_chat`、`DEFAULT_BASE_URLS`、`AGENT_LLM_REGISTRY`、`PROVIDER_TO_MCS_LLM`、`build_llm`。
+
 ### `Embedding` 与 `Index`（`mcs/core/index.py`）
 
 - `Embedding`：默认访问本机 `http://127.0.0.1:11345/v1/embeddings`（BGE-M3）；提供 `fingerprint()`、`encode(texts)`。
@@ -150,7 +152,7 @@ create_mcs(
 ) -> MCS
 ```
 
-- `Phase1Builder(config, *, budget=None).build() -> MCS`：委托 `MCSBuilder(config, budget=budget).build()`；`get_plugin_class(name)` 对含 `:` 的 import-path 抛 `NotImplementedError`。
+- `Phase1Builder(config, *, budget=None, embedding=None, view_bytes=None, auto_split=False, auto_revise=False, trace_path=None).build() -> MCS`：委托 `MCSBuilder(...)` 一次性构建 `Graph`（避免构建后篡改内部字段）；`get_plugin_class(name)` 对含 `:` 的 import-path 抛 `NotImplementedError`。
 - `get_phase1_plugin_registry() -> dict[str, NativeCapability]`：仅返回能力说明元数据，不实例化旧插件类。
 
 ## 7. Agent 层（`mcs_agent`）

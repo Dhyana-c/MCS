@@ -23,6 +23,7 @@
 
 - **方法与属性（调用/访问抛 `NotImplementedError`）**：`MCS.register_plugin`、`MCS.register_shared_plugin`、`MCS.unregister_plugin`、`MCS.get_plugin`、`MCS.write_pipeline`、`MCS.query_engine`、`MCS.write_manager`、`MCS.read_manager`，以及 `Phase1Builder.get_plugin_class("module:attr")`。
 - **已删除模块 / 类**：`mcs/core/write_pipeline.py`、`mcs/core/query_engine.py`、`mcs/core/plugin.py`、`mcs/core/plugin_manager.py`、`mcs/core/store.py`、`mcs/core/token_budget.py`、`mcs/core/context_renderer.py`、`mcs/core/content_merge.py`、`mcs/interfaces/*`、`mcs/plugins/*`、`mcs/prompts/*`、`mcs/stores/in_memory.py`、`mcs/stores/sqlite_store.py`、`mcs_agent/memory.py`（`MemoryStore`）。
+- **包边界与 CLI 调整**：`mcs` 不再导出 `create_agent`（请改用 `from mcs_agent import create_agent`）；Agent 查询/评测 CLI 已移至 `python -m mcs_agent query` / `evaluate`（`python -m mcs` 仅保留纯图操作，不含 `mcs_agent` 依赖）；共享 LLM 适配器与 `bounded_chat` 已下沉至 `mcs.core.llms`（`mcs_agent.llms` 保留兼容再导出）。
 - **Agent 工具**：`split`、`merge`、`get_cross_universe_edges`、`link_cross_universe` 已由 `configure_graph_tools()` 从原生 Agent 工具集移除。
 
 ## 2. 配置兼容边界

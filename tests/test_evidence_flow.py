@@ -7,8 +7,9 @@ import pytest
 from bench.multihop_rag.data import Evidence, MultiHopQuery
 from bench.multihop_rag.graph_metrics import score
 from bench.multihop_rag.graph_quality import connected, quality
-from mcs import Graph, RequestBudget, create_agent
+from mcs import Graph, RequestBudget
 from mcs.core import provenance
+from mcs_agent import create_agent
 from mcs_agent.focus import QueryState, Record
 from mcs_agent.trace import ChatTrace
 from tests.graph_helpers import action, company, counter, provider

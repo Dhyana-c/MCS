@@ -6,7 +6,7 @@ import time
 from collections import Counter
 from statistics import mean
 
-from mcs.__main__ import token_breakdown
+from mcs_agent.__main__ import token_breakdown
 from mcs.core.provenance import verified_span
 
 from .metrics import recall_at_k

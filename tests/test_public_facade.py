@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from mcs import Graph, create_agent, create_mcs
+from mcs import Graph, create_mcs
 from mcs.core.errors import MemoryShuttingDown
 from mcs.core.graph import Graph as NativeGraph
 from mcs.core.mcs import MCS
@@ -13,6 +13,7 @@ from mcs.entities.config import MCSConfig
 from mcs.entities.decisions import IngestInput, SourceData
 from mcs.presets import Phase1Builder
 from mcs.stores.graph_store import storage_layout
+from mcs_agent import create_agent
 from tests.graph_helpers import counter, provider
 
 
@@ -171,3 +172,63 @@ def test_legacy_agent_parameters_still_build_native_graph(tmp_path):
         assert "learn" in agent.dispatch
     finally:
         agent.memory.shutdown()
+
+
+def test_package_dependency_boundaries_are_clean():
+    """``mcs`` must not import upper layers, and ``mcs_agent`` must not import ``mcs`` privates."""
+    import ast
+    from pathlib import Path
+
+    import mcs
+
+    assert not hasattr(mcs, "create_agent")
+    mcs_root = Path(mcs.__file__).resolve().parent
+    forbidden = {"mcs_agent", "mcs_mcp", "bench"}
+    violations = []
+    for py in sorted(mcs_root.rglob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] in forbidden:
+                    violations.append(f"{py}:{node.lineno} from {node.module}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in forbidden:
+                        violations.append(f"{py}:{node.lineno} import {alias.name}")
+    assert violations == [], f"Reverse imports in mcs/: {violations}"
+
+    agent_root = mcs_root.parent / "mcs_agent"
+    private_imports = []
+    for py in sorted(agent_root.rglob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] == "mcs":
+                for alias in node.names:
+                    if alias.name.startswith("_"):
+                        private_imports.append(f"{py}:{node.lineno} from {node.module} import {alias.name}")
+    assert private_imports == [], f"Private mcs imports in mcs_agent/: {private_imports}"
+
+
+def test_mcs_builder_accepts_graph_overrides_without_mutation(tmp_path):
+    from mcs.core.builder import MCSBuilder
+
+    path = tmp_path / "override.db"
+    cfg = MCSConfig.knowledge_graph(write_llm="deepseek")
+    cfg.token_budget = 8000
+    cfg.plugin_configs["sqlite_storage"]["path"] = str(path)
+    mcs_obj = MCSBuilder(
+        cfg,
+        budget=RequestBudget(strict=False),
+        view_bytes=3072,
+        auto_split=True,
+        auto_revise=True,
+    ).build()
+    try:
+        assert mcs_obj.graph.view_bytes == 3072
+        assert mcs_obj.graph.index.hop_bytes == 3072
+        assert mcs_obj.graph.auto_split is True
+        assert mcs_obj.graph.auto_revise is True
+        assert mcs_obj.graph.budget.strict is False
+        assert mcs_obj.graph.writer.budget is mcs_obj.graph.budget
+    finally:
+        mcs_obj.shutdown()

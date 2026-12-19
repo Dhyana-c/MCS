@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from mcs import Graph, RequestBudget, create_agent
+from mcs import Graph, RequestBudget
+from mcs_agent import create_agent
 from mcs_agent.llms import AnthropicAgentLLM
 from tests.graph_helpers import action, company, counter, provider
 
@@ -192,7 +193,7 @@ def test_sdk_eval_replay(tmp_path, monkeypatch, capsys):
     import httpx
     import openai
 
-    from mcs.__main__ import main
+    from mcs_agent.__main__ import main
     from mcs_agent.llms import OpenAIAgentLLM
 
     raw, data = company()
@@ -255,7 +256,7 @@ def test_sdk_eval_replay(tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(
             "sys.argv",
             [
-                "mcs",
+                "mcs_agent",
                 "evaluate",
                 str(sample),
                 "--model",

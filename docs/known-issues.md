@@ -30,7 +30,6 @@
 
 ## 代码分层与文档一致性
 
-- **反向懒加载耦合**：`mcs` 仍有 3 处反向懒导入 `mcs_agent`：[`mcs/__init__.py`](../mcs/__init__.py)（`create_agent`）、[`mcs/core/builder.py`](../mcs/core/builder.py)（LLM 适配器）和 [`mcs/core/ingest.py`](../mcs/core/ingest.py)（`bounded_chat`）。
 - **历史规范**：`openspec/` 下大量规范仍对应已退役的插件时代实现，需在后续单独清理或归档。
 
 ## 评测与能力边界

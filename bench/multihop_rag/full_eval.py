@@ -11,7 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import mean
 
-from mcs import Embedding, RequestBudget, create_agent
+from mcs import Embedding, RequestBudget
+from mcs_agent import create_agent
 from mcs.core.checkpoint import read, write
 from mcs.core.ingest import EXTRACT, RESOLVE
 from mcs.core.request_budget import BudgetError

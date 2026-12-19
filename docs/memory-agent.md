@@ -50,7 +50,8 @@
 ## 4. Python 构造方式
 
 ```python
-from mcs import RequestBudget, create_agent
+from mcs import RequestBudget
+from mcs_agent import create_agent
 
 agent = create_agent(
     "memory.db",

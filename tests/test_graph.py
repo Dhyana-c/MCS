@@ -7,10 +7,11 @@ import sqlite3
 
 import pytest
 
-from mcs import Cut, Graph, create_agent
+from mcs import Cut, Graph
 from mcs.core.ingest import interval
 from mcs.core.request_budget import BudgetError, RequestBudget, TooLarge, guard, request_scope
 from mcs.stores.graph_store import REALITY
+from mcs_agent import create_agent
 from tests.graph_helpers import action, company, counter, provider
 
 

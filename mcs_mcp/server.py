@@ -90,7 +90,7 @@ def _llm_config_from_mcs(mcs_config: MCSConfig) -> dict:
 
     字段映射：deepseek/ollama 取 ``model`` / ``api_key``（默认 ``""``）/ ``base_url``；claude
     优先 ``auth_token``（Bearer）、次选 ``api_key``。``base_url=None`` 时 builder 用
-    ``_PROVIDER_DEFAULT_BASE_URL`` 补；不在此硬编码 provider 默认（保 yaml 自定义 base_url）。
+    ``DEFAULT_BASE_URLS`` 补；不在此硬编码 provider 默认（保 yaml 自定义 base_url）。
     ollama 标准形状无 ``api_key`` → ``""``，本地无鉴权场景 OK。
     """
     pc = mcs_config.plugin_configs

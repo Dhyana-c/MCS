@@ -9,7 +9,7 @@
 在已有模型配置下，使用单独的调试库记录本次查询。示例开启 UTF-8 字节估算。生产环境可以通过 Python 接口传入可信的 `RequestBudget(counter=...)`。
 
 ```powershell
-python -m mcs query "请核对这条事实与原文是否一致，发现明确抽取错误时提出修正" --db memory.db --trace-db trace.db --auto-revise --allow-estimate
+python -m mcs_agent query "请核对这条事实与原文是否一致，发现明确抽取错误时提出修正" --db memory.db --trace-db trace.db --auto-revise --allow-estimate
 ```
 
 Python 入口为 `create_agent(..., auto_revise=True, trace_path="trace.db", on_trace=...)`。设置工具白名单时需包含 `read_source` 和 `revise`。纠错开关独立于允许写入新文章的 `allow_learn`。只读部署请保持两个开关都关闭。

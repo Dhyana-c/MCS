@@ -3,8 +3,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from mcs import Graph, RequestBudget, create_agent
+from mcs import Graph, RequestBudget
 from mcs.core.audit import replay
+from mcs_agent import create_agent
 from tests.graph_helpers import action, company, counter, provider
 
 

@@ -6,7 +6,8 @@ import os
 import time
 from pathlib import Path
 
-from mcs import Embedding, RequestBudget, create_agent
+from mcs import Embedding, RequestBudget
+from mcs_agent import create_agent
 from mcs.core.checkpoint import replace_checkpoint
 from mcs.core.request_budget import request_scope
 

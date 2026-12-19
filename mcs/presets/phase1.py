@@ -44,9 +44,24 @@ def get_phase1_plugin_registry() -> dict[str, NativeCapability]:
 class Phase1Builder:
     """Keep the established builder name while constructing only ``MCS(Graph)``."""
 
-    def __init__(self, config: MCSConfig, *, budget=None):
+    def __init__(
+        self,
+        config: MCSConfig,
+        *,
+        budget=None,
+        embedding=None,
+        view_bytes: int | None = None,
+        auto_split: bool = False,
+        auto_revise: bool = False,
+        trace_path: str | None = None,
+    ):
         self.config = config
         self.budget = budget
+        self.embedding = embedding
+        self.view_bytes = view_bytes
+        self.auto_split = auto_split
+        self.auto_revise = auto_revise
+        self.trace_path = trace_path
 
     def get_plugin_class(self, name: str) -> NativeCapability | None:
         """Deprecated introspection helper; custom plugin loading is not supported."""
@@ -59,7 +74,15 @@ class Phase1Builder:
     def build(self) -> MCS:
         from mcs.core.builder import MCSBuilder
 
-        return MCSBuilder(self.config, budget=self.budget).build()
+        return MCSBuilder(
+            self.config,
+            budget=self.budget,
+            embedding=self.embedding,
+            view_bytes=self.view_bytes,
+            auto_split=self.auto_split,
+            auto_revise=self.auto_revise,
+            trace_path=self.trace_path,
+        ).build()
 
 
 def create_mcs(

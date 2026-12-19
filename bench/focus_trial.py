@@ -7,8 +7,9 @@ import json
 import os
 import time
 
-from mcs import RequestBudget, create_agent
-from mcs.__main__ import token_breakdown
+from mcs import RequestBudget
+from mcs_agent import create_agent
+from mcs_agent.__main__ import token_breakdown
 
 
 def dense_rows(batch, n=80):

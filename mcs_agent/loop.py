@@ -24,6 +24,8 @@ from collections.abc import Callable
 from typing import Any
 
 from mcs.core.errors import MemoryShuttingDown
+from mcs.core.graph import Graph
+from mcs.core.ranking import rank_observations
 from mcs.core.request_budget import BudgetError, RequestBudget
 from mcs_agent.attention import IDS
 from mcs_agent.context import (
@@ -169,7 +171,6 @@ class MemoryAgent:
         )
         self.request_budget = request_budget
         self.schemas, self.dispatch = build_toolset(BUILTIN_TOOLS, tools)
-        from mcs.core.graph import Graph
 
         if isinstance(memory, Graph):
             from mcs_agent.graph_tools import configure_graph_tools, graph_prompt
@@ -206,8 +207,6 @@ class MemoryAgent:
                         query, observed, selected
                     )
                     if trace.observations and hasattr(self.memory, "rerank_sources"):
-                        from mcs.core.ranking import rank_observations
-
                         trace.ranked_evidence = rank_observations(
                             self.memory.rerank_sources, query, trace.ranked_docs,
                             trace.observations, trace.used_refs,

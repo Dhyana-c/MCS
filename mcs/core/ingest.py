@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 
+from mcs.core.llms import bounded_chat
 from mcs.core.request_budget import BudgetError, TooLarge, request_scope
 from mcs.stores.graph_store import REALITY, digest, norm, uid
 
@@ -158,8 +159,6 @@ class Writer:
         if self.llm is None:
             raise ValueError("No model configured")
         messages = [{"role": "system", "content": system}, {"role": "user", "content": text}]
-        from mcs_agent.focus import bounded_chat
-
         answer = bounded_chat(self.llm, messages, [], self.budget)
         usage = answer.trace.token_usage if answer.trace else None
         self.metrics.append(
