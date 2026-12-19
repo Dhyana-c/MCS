@@ -33,10 +33,10 @@ jobs:
         run: ruff check mcs mcs_agent mcs_mcp tests bench/tests mcs_cli.py
 
       - name: Run core tests
-        run: pytest -q
+        run: python -m pytest -q
 
       - name: Run benchmark scaffold tests
-        run: pytest bench/tests -q
+        run: python -m pytest bench/tests -q
 
       - name: Run offline examples
         env:
