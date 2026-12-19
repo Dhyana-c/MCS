@@ -1,103 +1,70 @@
-# 评测
+# 评测与能力边界
 
-> MCS 的评测框架在顶层 `bench/` 目录。当前有两类评测：**multihop-rag**（文档级多跳检索）与
-> **extraction_quality**（概念 vs 事实抽取准确率）。本文讲框架结构、指标定义与运行方式。
-> 评测入口与目录约定也见 [`bench/README.md`](../bench/README.md)。
+[文档索引](INDEX.md) · [检索过程](retrieval.md) · [评测命令](../bench/multihop_rag/README.md) · [历次报告](../bench/multihop_rag/reports/index.md)
 
-## 框架结构
+要判断检索是否改善，先看全部标准文档有没有进入前十，再看模型实际回读和引用了多少。要判断答案是否正确，还需要单独核对推理、否定和适用范围。
 
-```
-bench/
-├── multihop_rag/            # MultiHop-RAG 检索评测
-│   ├── builder.py           # 语料建图（build_shared_graph / _make_mcs）
-│   ├── data.py              # 语料 / QA 加载与过滤
-│   ├── metrics.py           # Hit@k / Recall@k / MAP@k / MRR@k
-│   ├── config/              # 配置
-│   ├── data/                # 数据集（不提交）
-│   ├── scripts/             # 启动脚本（build / agent_full_run / analyze 等）
-│   ├── reports/             # 测试报告（提交）
-│   └── README.md            # 详细说明
-├── plugins/                 # bench 专用插件（如 doc_rerank，不进核心插件链）
-├── extraction_quality.py    # 概念 / 事实抽取准确率评测
-├── _env.py                  # 环境变量 / .env 加载
-└── README.md                # 评测入口
-```
+## 同一批题的结果
 
-## MultiHop-RAG 检索评测
+以下数据来自 [2026-12-19 的原文回读与文档重排报告](../bench/multihop_rag/reports/focus609.md)。MultiHop-RAG 全库 609 篇，seed 42 抽 200 题。排名按 169 道有答案题计算，31 道无答案题单列。使用 DeepSeek-V4.1-Flash-1017，关闭推理，不调用模型判分。**这些是该次实验记录，当前重构后的代码尚未据此复测。**
 
-在 MCS 的 Phase-1 能力区间内评测"跨文档多跳检索"。**一次建图、多 query**：把整个语料摄入同一张共享持久图，
-再对所有 query 做检索。
+| 查询记录 | 文档排序 | Hit@10 | Recall@10 | 前十找齐 | 引用找齐 |
+|---|---|---:|---:|---:|---:|
+| 历史首轮 | USED | 99.41% | 86.14% | 112/169 | 57/169 |
+| 历史包含 22 题重试 | USED | 100% | 87.28% | 115/169 | 62/169 |
+| 同一份历史记录 | 原文重排 | 100% | 90.88% | 128/169 | 62/169 |
+| 开启多跳回读，首轮 | USED | 100% | 87.13% | 117/169 | 79/169 |
+| 同一份回读记录 | 原文重排 | 100% | 91.62% | 130/169 | 79/169 |
 
-数据集（`bench/multihop_rag/data/`）：609 篇新闻文档 + 2556 个 query（含 question_type 与 evidence_list）。
-可从 HuggingFace `yixuantt/MultiHop-RAG` 重新下载。
+**主要的排名收益来自重排。** 旧记录仅换排序就多找齐 13 题。两轮同用原文重排时相差 2 题，找齐率变化的配对 95% 区间为 −4.73 至 +7.69 个百分点。两次查询的窗口和重试条件也不同，无法单独归因于焦点策略。
 
-### 指标（`metrics.py`）
+**回读改善了证据覆盖，同时增加了冗余引用。** 相对历史含重试结果，推理题引用找齐从 5/59 增到 15/59，整体标准句召回从 47.93% 增到 56.66%。在给出有效引用的题目中，文档引用精度从 82.98% 降到 74.97%。无答案题中带引用的从 5/31 增至 14/31，引用可能用于解释材料不足，不能据此直接判错。
 
-`query()` 返回的节点经 `source_tracking` 扩展映射回**来源文档**（`retrieved_docs`，按 rank 去重），与 gold
-`evidence_list` 的来源文档比对。对每个 query 算这四个指标，再按 `question_type`（inference / comparison /
-temporal）分组 + overall 汇总：
+## 三个排名和一组引用
 
-| 指标 | 含义 |
-|------|------|
-| **Hit@k** | top-k 是否命中至少一个 gold 文档（0/1） |
-| **Recall@k** | top-k 命中的 gold 文档占全部 gold 的比例 |
-| **MAP@k** | top-k 的平均精度（命中位置越靠前越高） |
-| **MRR@k** | 第一个命中 gold 的倒数排名 |
+| 字段 | 统计对象 | 解读 |
+|---|---|---|
+| `ranked_docs` | 已触达节点关联的文档，按词法相关性排序 | 共享实体可能带出很多文章，不能据此断言模型已读 |
+| `ranked_used` | 模型声明或行内引用指向的记录所关联的文档优先，再按词法补齐 | 引用一个搜索结果可能关联多个文档 |
+| `ranked_evidence` | 将引用的原文回读文档置前，再按候选正文 BM25 排序 | 只在已有候选内排序，不把结果补入模型答案 |
+| `ranked`（评测输出） | 已引用且原文坐标通过校验的文档 | 用于计算引用覆盖，不能证明每条论断都有依据 |
 
-`null_query`（语料中无答案）从 Hit@k 中排除，单独报"平均检索文档数"作抗干扰诊断。
+[排序实现](../mcs/core/ranking.py)对候选正文的计算设有上限，取前 256 篇，每篇最多 64 块、65,536 个字符。未进入正文打分的候选仍保留。正式实验中的原文重排通过离线回放计算，复现时要按字段选择口径。
 
-> **文档级口径**：doc_id = 文档 title，比官方 chunk 级粗，是 MCS 的诚实粒度，仅作自我诊断 / 纵向对比。
+以标准文档集合 `G` 和前 k 篇的集合 `D` 为例。Hit@k 统计交集非空的题目比例，Recall@k 对每题的 `|G ∩ D| / |G|` 取平均，all_hit@k 统计 `G` 全部落在 `D` 中的题目比例。若一题要求三篇文章而只命中一篇，该题的三个值分别是 1、1/3、0。MAP 和 MRR 的具体定义见[指标代码](../bench/multihop_rag/metrics.py)。
 
-### 运行
+## 按证据缺口排查
 
-```bash
-# 先建图（一次建图很贵，之后复用该图；幂等续跑）
-.venv/Scripts/python.exe bench/multihop_rag/scripts/build.py \
-    --output bench/multihop_rag/outputs/run --docs 50 --token-budget 16000
+以下各项独立统计，全部要求该题的所有标准文档满足条件。重排在答题之后执行，不代表前十列表曾被发送给模型。
 
-# 小规模真实评测（agent ReAct 轨，限量 N 题）
-.venv/Scripts/python.exe bench/multihop_rag/scripts/agent_full_run.py \
-    --graph-dir bench/multihop_rag/outputs/run --limit 50
+| 该次实验的检查项 | 题数 | 缺失时先查什么 |
+|---|---:|---|
+| 触达候选已齐 | 158 | 别名、种子、可见路径、停止条件 |
+| 原文重排前十已齐 | 130 | 共享实体带入了哪些无关文章 |
+| 回读原文已齐 | 92 | 下一轮选了哪些来源，是否反复阅读同类报道 |
+| 可确认正文进入窗口 | 92 | `source_flow` 中能对齐的正文前缀，不代表整篇已读 |
+| 已核验的引用已齐 | 79 | 哪条中间依据没有交付，坐标是否有效 |
+| 引用覆盖全部标准句 | 43 | 是否读到了同一篇文章的另一段，是否存在等价表述 |
 
-# 全量
-```
+[图质量诊断](../bench/multihop_rag/graph_quality.py)单独对照图内引文和标准句，不依赖模型答题结果。图中只存短引文时，可以通过原文回读获得更多证据。共享参与实体连通也不能证明每条有向路径可达，或实体合并在语义上正确。
 
-> 读查询编排（框架 `mcs.query` runner / `python -m bench.multihop_rag`）已退役（retire-framework-query-pipeline）——
-> 检索评测改走 agent ReAct 轨（`scripts/agent_full_run.py`）。关键参数：`--limit`（限量题数）、
-> `--graph-dir`（图库目录）、`--shard i/k`（分片并发）、`--context-budget`（会话上下文预算）。
-> API key 从 `DEEPSEEK_API_KEY` 读取（会尝试自动加载项目根 `.env`）。
+## 怎样复测
 
-> **重排是检索主力**：agent 导航召回好但排名差。排序由评测层文档级重排 `bench.plugins.doc_rerank`
-> 离线完成（对 agent 触达节点映射的候选文档词法打分、零额外 LLM）。细节见 [bench/multihop_rag/README.md](../bench/multihop_rag/README.md)。
+1. 首先运行[无密钥演示和图测试](graph.md#不用密钥运行)，确认本地安装。用下方小样本检查真实端点和引用输出。
+2. 对照[固定图库复测步骤](../bench/multihop_rag/README.md#固定图库复测和离线回放)，两次运行保持图库、样本 ID、模型、窗口、并发和预算一致，使用不同输出目录。只切换需要验证的选项。
+3. 先比较同一份记录的不同排序，再比较同一排序下的查询策略。首轮与失败重试分列，记录延迟、输入、输出和未结算预留。保留未用于调参的问题检验泛化。
+4. 默认按文档和原文坐标评分。若要评估语义回答，另设实验并单列成本。其他任务见[评测目录](../bench/README.md)。
 
-## extraction_quality 抽取评测
+## 真实模型小样本
 
-评测 `extract_concepts` prompt **区分概念 vs 事实**的准确率（统一图模型下，概念是名词性实体、事实是含谓词的
-命题——分错会污染后续连边与互斥判断）。
+将 `MCS_API_KEY` 和 `MCS_MODEL` 配置到当前进程环境。CLI 不自动读取 .env。默认 provider 为 deepseek；也支持 openai、claude、ollama 和显式的 `--base-url`。检查 `MCS_BASE_URL` 是否指向预期服务，再使用真实凭据。仅将允许发送给模型的语料用于评测。
 
-需要标注数据集（JSONL），每条含 `text` + `expected`（每项 `name` / `content` / `node_class`）。指标：
+以下命令会发起模型调用。先评测三段合成语料。同一 db 再跑会复用建图结果。比较不同抽取版本时使用不同的空库。删除或替换原文前先保留旧库，当前不支持原地更改同一文档的片段。
 
-| 指标 | 含义 |
-|------|------|
-| **precision** | 抽出的 `node_class` 正确率（概念被标为概念 / 事实被标为事实） |
-| **recall** | 期望条目被抽出的比例 |
-| **f1** | precision 与 recall 的调和平均 |
-
-### 运行
-
-```bash
-python -m bench.extraction_quality --dataset data/extraction_samples.jsonl
+```powershell
+.venv\Scripts\python.exe -m mcs evaluate bench/graph_smoke.jsonl --db trial-graph.db --vectors --allow-estimate --limit 3 --turns 8 --total 262144
+.venv\Scripts\python.exe -m mcs query "李四的正式编制在哪里？" --db trial-graph.db --vectors --allow-estimate
+.venv\Scripts\python.exe -m mcs ingest example.txt --db trial-graph.db --vectors --allow-estimate
 ```
 
-Phase 1 是手工小样本验证（~20 条），确认 prompt 方向正确；Phase 2 扩大样本并引入转述嵌套测试。
-
-## 输出管理
-
-- `outputs/` 已加入 `.gitignore`，输出文件不提交；
-- 评测报告存 `reports/`，提交到版本控制。
-
-## 进一步阅读
-
-- [bench/README.md](../bench/README.md) — 评测入口与目录约定
-- [bench/multihop_rag/README.md](../bench/multihop_rag/README.md) — 检索评测完整说明（重排 A/B、口径）
-- [architecture.md](architecture.md) — 被评测的系统本体
+评测逐行报告回答、关键词命中、被引用证据中的关键词命中、调用数、模型报告的用量、时延和退出原因。最后一行汇总建图用量及保守预留。关键词匹配只能筛查明显退化，否定和归属是否正确需核对原文。CLI 会输出证据内容，请按原文的访问权限保管结果。工具未返回证据时不得把关键词命中视为有依据。

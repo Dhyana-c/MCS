@@ -80,10 +80,13 @@ def main():
             "review",
             "source",
             "replay",
+            "migrate",
         ],
     )
     p.add_argument("value", nargs="?")
     p.add_argument("--db", default="memory.db")
+    p.add_argument("--source", type=Path, help="Read-only legacy plugin database for migrate")
+    p.add_argument("--target", type=Path, help="New native Graph database for migrate")
     p.add_argument("--vectors", action="store_true")
     p.add_argument(
         "--auto-revise",
@@ -122,6 +125,31 @@ def main():
     )
     args = p.parse_args()
     encoder = Embedding() if args.vectors or args.action == "reindex" else None
+    if args.action == "migrate":
+        from .core.builder import MCSBuilder
+        from .core.migrate import migrate
+        from .entities.config import MCSConfig
+
+        if not args.source or not args.target:
+            p.error("migrate requires --source and --target")
+        key = os.getenv("MCS_API_KEY", "")
+        if not args.model or (not key and args.provider != "ollama"):
+            p.error("Configure MCS_MODEL and MCS_API_KEY for source-grounded rebuild")
+        plugin = f"{args.provider}_llm"
+        seed = {"model": args.model, "api_key": key, "base_url": args.base_url}
+        if args.provider == "claude":
+            seed["auth_token"] = os.getenv("MCS_AUTH_TOKEN")
+        config = MCSConfig.knowledge_graph(write_llm=args.provider)
+        config.plugin_configs[plugin].update({k: v for k, v in seed.items() if v is not None})
+        backend = MCSBuilder(config)._llm()
+        report = migrate(
+            args.source,
+            args.target,
+            llm=backend,
+            checkpoint=args.checkpoint,
+        )
+        print(json.dumps(report, ensure_ascii=False))
+        return
     if args.action == "replay":
         from .core.audit import replay
 
@@ -168,7 +196,7 @@ def main():
         "maintain",
         "supplement",
     ):
-        p.error("插件库请使用其原生维护接口。查询和写入会自动识别存储。")
+        p.error("旧库请先运行 python -m mcs migrate --source OLD --target NEW")
     if args.action in ("plan", "reindex", "history", "undo", "source"):
         graph = Graph(args.db, embedding=encoder)
         try:

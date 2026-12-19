@@ -1,19 +1,11 @@
-"""LoCoMo 对话式 ingest 建图（双轨事件，D3/D4）。
+"""LoCoMo 对话式原生 Graph 建图。
 
-每会话一次 ``mcs.ingest``，``work_id=sample_id`` 启用 ③b 作品叙事事件抽取——一次 ingest
-产生两类事件，正好对应 LoCoMo 的两类时间：
+每会话调用一次 ``mcs.ingest``，``work_id=sample_id`` 将原文抽取事件和显式会话事件
+放进同一个对话 universe。事件保留自己的原文时间证据；``timestamp`` 只描述显式会话时间，
+不用于推断抽取事件的发生日期。来源按 ``sample_id/session_N`` 记录，供检索指标和原文回溯。
 
-| | 产生方式 | universe / 时间轴 | LoCoMo 对应 |
-|---|---|---|---|
-| **当下事件**（摄入行为） | 规则、不经 LLM | ``__reality__``，timestamp=会话时间 | "5 月 8 日这场对话发生了" |
-| **谈话中的事件**（叙述发生） | ③b ``extract_work_events`` LLM 抽取 | 对话 universe，narr_timestamp=事发时间 | "Sarah 5 月 7 日去了互助会" |
-
-temporal 题问的全是第二类（"When did Sarah go to the support group?"），由对话 universe
-的叙事时间轴（``timeline`` 工具）回答。相对时间（"yesterday"）→ 绝对日期的解析依赖配套
-change ``work-event-anchor-resolution``（T0，未落地前 temporal 如实反映缺口）。
-
-每对话独立 SQLite db（``locomo_{sample_id}.db``，D4）；resume（db 已存在则跳过）。框架
-ingest（非 agent 建图）——对话会话必须全量按时序入图，无写入取舍空间（D6）。
+每对话使用独立的原生 SQLite db（``locomo_{sample_id}``）。默认跳过已有库；``force=True``
+只删除已确认的原生库后重建，旧插件库必须显式迁移，绝不原地删除或双写。
 """
 
 from __future__ import annotations
@@ -23,12 +15,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from mcs.entities.decisions import IngestInput
-from mcs.entities.graph import CLASS_EVENT
-from mcs.utils.timestamps import timestamp_sort_value
-
 from bench.locomo.data import LoCoMoDoc, LoCoMoSession
 from bench.multihop_rag.builder import _make_mcs
+from mcs.entities.decisions import IngestInput
+from mcs.utils.timestamps import timestamp_sort_value
 
 logger = logging.getLogger(__name__)
 
@@ -53,14 +43,10 @@ def format_session_text(session: LoCoMoSession) -> str:
 
 
 def ingest_doc_sessions(mcs: Any, doc: LoCoMoDoc) -> list[int]:
-    """对 ``doc`` 的每个会话按时序 ingest，返回每会话叙事事件数（``ctx.work_event_nodes``）。
+    """按时序写入所有会话，返回每次原生提取的事件数。
 
-    每会话一次 ``mcs.ingest(IngestInput(work_id=sample_id, timestamp=会话ISO),
-    doc_id=, chunk_id=session_N, section_title=)``。
-
-    - ``work_id`` 启用 ③b（谈话中的事件落对话 universe）。
-    - ``chunk_id=session_N`` 供 source_tracking 记 session 级溯源（检索轨 Recall@k 用）。
-    - ``timestamp`` 回填为会话时间（非 ingest now），使 ``__reality__`` 时间轴反映对话时序。
+    ``work_id`` 选择对话 universe，``chunk_id=session_N`` 保留会话级来源，
+    ``timestamp`` 是调用方明确提供的会话时间，而不是抽取事件的时间仲裁依据。
     """
     counts: list[int] = []
     for session in doc.sessions:
@@ -75,11 +61,9 @@ def ingest_doc_sessions(mcs: Any, doc: LoCoMoDoc) -> list[int]:
             chunk_id=session.chunk_id,
             section_title=doc.sample_id,
         )
-        counts.append(len(getattr(ctx, "work_event_nodes", []) or []))
-    # 增量 flush 已 per-ingest；save_full 兜底守门重组的边删除 / 重挂。
-    save = getattr(getattr(mcs, "store", None), "save_full", None)
-    if callable(save):
-        save()
+        native = getattr(ctx, "native_result", None)
+        counts.append(len(native.event_ids) if native is not None else 0)
+    # Native Graph commits source, claims and events in one synchronous transaction.
     return counts
 
 
@@ -111,17 +95,29 @@ def build_locomo_graph(
     db_dir.mkdir(parents=True, exist_ok=True)
     rec = (str(record_path) if record_path is not None
            else str(db_path.with_suffix(".llm_calls.jsonl")))
+    if force and db_path.exists():
+        from mcs.stores.graph_store import storage_layout
+
+        if storage_layout(db_path) == "plugin":
+            raise ValueError("Refusing to delete a legacy plugin database; migrate it explicitly")
+        db_path.unlink()
+        for suffix in ("-wal", "-shm"):
+            Path(str(db_path) + suffix).unlink(missing_ok=True)
+        Path(rec).unlink(missing_ok=True)
     mcs = _make_mcs(llm, str(db_path), token_budget=token_budget,
                     record_path=rec, rerank=rerank)
     t0 = time.time()
-    counts = ingest_doc_sessions(mcs, doc)
-    stats = {
-        "sample_id": doc.sample_id, "skipped": False,
-        "sessions": len(doc.sessions),
-        "narrative_events_total": sum(counts),
-        "wall_s": round(time.time() - t0, 1),
-        "db": str(db_path),
-    }
+    try:
+        counts = ingest_doc_sessions(mcs, doc)
+        stats = {
+            "sample_id": doc.sample_id, "skipped": False,
+            "sessions": len(doc.sessions),
+            "narrative_events_total": sum(counts),
+            "wall_s": round(time.time() - t0, 1),
+            "db": str(db_path),
+        }
+    finally:
+        mcs.shutdown()
     logger.info("建图完成：%s", stats)
     return stats
 
@@ -144,10 +140,10 @@ def build_all_graphs(
 
 
 def selfcheck_graph(mcs: Any, sample_id: str) -> dict:
-    """建图后自检（D11 试点诊断）：双轨事件数 + 叙事时间戳可排序比例 + universe 归属。
+    """建图后自检：对话事件数、时间可排序比例和 universe 归属。
 
-    - ``narrative_events``：对话 universe 的事件数（③b 抽取，应 > 0）。
-    - ``ingest_events``：``__reality__`` universe 的事件数（摄入行为，应 == 会话数）。
+    - ``narrative_events``：对话 universe 的提取事件与显式会话事件总数。
+    - ``ingest_events``：``__reality__`` universe 的事件数；显式 work_id 下应为 0。
     - ``sortable_ratio``：叙事事件 ``narr_timestamp`` 可排序占比（ISO / 数字年）；
       依赖配套 change ``work-event-anchor-resolution``（T0）——未落地前相对时间
       （"yesterday"）垫底不可排，此 ratio 如实反映缺口。**注意误报盲区**：
@@ -155,23 +151,22 @@ def selfcheck_graph(mcs: Any, sample_id: str) -> dict:
       排序错乱，故同时返回 ``timestamp_samples`` 供人工核对实际形态。
     - ``universe_ok``：叙事事件全在对话 universe（未被错挂 ``__reality__``）。
     """
-    events = list(mcs.store.get_nodes_by_class(CLASS_EVENT))
-    narrative = [n for n in events if n.universe == sample_id]
-    ingest = [n for n in events if n.universe == "__reality__"]
+    events = list(mcs.store.rows("SELECT * FROM active_events"))
+    narrative = [event for event in events if event["universe"] == sample_id]
+    ingest = [event for event in events if event["universe"] == "__reality__"]
     sortable = 0
     samples: list[str] = []
-    for ev in narrative:
-        meta = (ev.extensions or {}).get("event_meta", {})
-        ts = meta.get("timestamp", "") if isinstance(meta, dict) else ""
-        if timestamp_sort_value(ts) != float("-inf"):
+    for event in narrative:
+        timestamp = event["raw"] or ""
+        if event["start"] is not None or timestamp_sort_value(timestamp) != float("-inf"):
             sortable += 1
         if len(samples) < 5:
-            samples.append(str(ts))
+            samples.append(str(timestamp))
     return {
         "sample_id": sample_id,
         "narrative_events": len(narrative),
         "ingest_events": len(ingest),
         "sortable_ratio": round(sortable / len(narrative), 3) if narrative else 0.0,
         "timestamp_samples": samples,
-        "universe_ok": all(n.universe == sample_id for n in narrative),
+        "universe_ok": all(event["universe"] == sample_id for event in narrative),
     }

@@ -18,7 +18,6 @@ from mcs_agent.trace import (
     ToolCallTrace,
 )
 
-
 # === 5.1 trace.py 数据结构 ===
 
 

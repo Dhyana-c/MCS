@@ -282,6 +282,7 @@ class Revisions:
             ("nodes", "id"),
             ("aliases", "entity"),
             ("evidence", "obj"),
+            ("endorsements", "obj"),
             ("fact_entities", "fact"),
             ("event_refs", "event"),
             ("redirects", "old"),
@@ -350,6 +351,10 @@ class Revisions:
                 "INSERT INTO evidence SELECT ?,source,start,end FROM evidence WHERE obj=?",
                 (new, target),
             )
+            db.execute(
+                "INSERT INTO endorsements SELECT ?,source FROM endorsements WHERE obj=?",
+                (new, target),
+            )
             db.execute("INSERT INTO redirects VALUES(?,?)", (target, new))
             db.execute("INSERT INTO vector_jobs VALUES(?,?,'event')", (new, node["universe"]))
             keys.append(new)
@@ -412,6 +417,13 @@ class Revisions:
             db.execute(
                 "DELETE FROM evidence WHERE obj=? AND source=? AND start=? AND end=?", (old, *r)
             )
+        for (source,) in db.execute(
+            "SELECT source FROM endorsements WHERE obj=?", (old,)
+        ).fetchall():
+            if split and source not in selected:
+                continue
+            db.execute("INSERT OR IGNORE INTO endorsements VALUES(?,?)", (new, source))
+            db.execute("DELETE FROM endorsements WHERE obj=? AND source=?", (old, source))
         if not split:
             db.execute(
                 "INSERT OR IGNORE INTO aliases SELECT universe,name,? FROM aliases WHERE entity=?",
@@ -456,6 +468,7 @@ class Revisions:
                     db.execute("INSERT INTO redirects VALUES(?,?)", (k, keys[0]))
                     continue
                 db.execute("DELETE FROM evidence WHERE obj=?", (k,))
+                db.execute("DELETE FROM endorsements WHERE obj=?", (k,))
                 db.execute("DELETE FROM aliases WHERE entity=?", (k,))
                 db.execute("DELETE FROM fact_entities WHERE fact=?", (k,))
                 db.execute("DELETE FROM event_refs WHERE event=?", (k,))
@@ -467,6 +480,7 @@ class Revisions:
                 "nodes",
                 "aliases",
                 "evidence",
+                "endorsements",
                 "fact_entities",
                 "event_refs",
                 "redirects",

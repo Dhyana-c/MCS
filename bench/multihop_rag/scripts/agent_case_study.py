@@ -28,20 +28,20 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 # bootstrap：项目根入 sys.path（与 _common 同口径），使 bench / mcs / mcs_agent 可导入
 _ROOT = Path(__file__).resolve().parents[3]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from bench.golden_cage.runner import CapturingMemory as NativeCapturingMemory  # noqa: E402
 from bench.multihop_rag.builder import _make_mcs  # noqa: E402
 from bench.multihop_rag.metrics import retrieved_docs  # noqa: E402
 from bench.multihop_rag.scripts._common import PROJECT_ROOT, db_path, setup_env  # noqa: E402
-from mcs.entities.graph import EDGE_MUTEX  # noqa: E402
 from mcs_agent.llm import make_openai_llm_call  # noqa: E402
 from mcs_agent.loop import DEFAULT_SYSTEM_PROMPT, MemoryAgent  # noqa: E402
-from mcs_agent.memory import _SEED_ROOT, MemoryStore  # noqa: E402
+from mcs_agent.tools import ToolsetConfig  # noqa: E402
 from mcs_agent.trace import ChatTrace  # noqa: E402
 
 _BENCH = PROJECT_ROOT / "bench" / "multihop_rag"
@@ -52,81 +52,23 @@ OUT_DIR = _BENCH / "outputs" / "agent_case_study"
 TOKEN_BUDGET = 16000
 
 
-class CapturingMemory(MemoryStore):
-    """MemoryStore 子类：在 worker 线程内捕获 search / associate **实际触达的 Node**。
+class CapturingMemory(NativeCapturingMemory):
+    """Add rendered-result excerpts to the shared native capture records."""
 
-    覆写 `_do_search` / `_do_associate`，在渲染前把原始 Node 收进 `self.records`
-    （单 worker 线程顺序执行，主线程在 `chat()` 返回后才读，无竞态）。production
-    代码零改动——本捕获仅供评测度量 agent 的 reached。
-    """
-
-    def __init__(self, build_fn: Callable[[], Any]) -> None:
-        super().__init__(build_fn)
-        self.records: list[dict] = []
-
-    def reset(self) -> None:
-        self.records = []
-
-    def _do_search(self, query: str, mode: str, universe: str) -> str:
-        # 与当前 MemoryStore 签名一致（multi-universe-graph 后含 universe 轴）
-        mcs = self._mcs
-        nodes: list[Any] = []
-        if mode == "keyword":
-            nodes = [n for n in (mcs.query_engine.locate_seeds(query, universe=universe) or []) if n]
-            text = self._render_seed(nodes, "种子节点（keyword）")
-        elif mode == "direct":
-            nodes = [n for n in (mcs.store.get_out_hierarchy(_SEED_ROOT, universe=universe) or []) if n]
-            text = self._render_seed(nodes, "顶层种子（direct）")
-        else:
-            text = super()._do_search(query, mode, universe)
-        self.records.append({"tool": "search", "args": {"query": query, "mode": mode},
-                             "nodes": list(nodes), "result": text})
+    def search(self, query: str, mode: str = "keyword", universe: str = "__reality__") -> str:
+        text = super().search(query, mode, universe)
+        self.records[-1]["result"] = text
         return text
 
-    def _do_associate(self, seed_id: str, limit: int) -> str:
-        # 读查询编排（mode="mcs" 框架 BFS）随 retire-framework-query-pipeline 退役；
-        # associate 仅留 neighbors 模式（base 实现）。D1：覆写捕获一跳邻居节点身份
-        # （super() 仅返回渲染文本）+ 渲染文本（result），供评测映射来源文档。
-        text = super()._do_associate(seed_id, limit)
-        self.records.append({"tool": "associate", "args": {"seed_id": seed_id},
-                             "nodes": self._capture_neighbor_nodes(seed_id, limit),
-                             "result": text})
+    def associate(self, seed_id: str, limit: int = 60) -> str:
+        text = super().associate(seed_id, limit)
+        self.records[-1]["result"] = text
         return text
-
-    def _capture_neighbor_nodes(self, seed_id: str, limit: int) -> list:
-        """复算 associate 一跳邻居（与基类 ``MemoryStore._do_associate`` 同口径）。
-
-        互斥前置 + ``cap=max(1,limit)`` 截断。供评测 records 捕获节点身份（D1）。
-        """
-        store = self._mcs.store
-        node = store.get_node(seed_id)
-        if node is None:
-            return []
-        mutex_ids: list[str] = []
-        assoc_ids: list[str] = []
-        seen: set[str] = set()
-        for e in store.get_relations(node.id):
-            other = e.target_id if e.source_id == node.id else e.source_id
-            if other == node.id or other in seen:
-                continue
-            seen.add(other)
-            (mutex_ids if e.type == EDGE_MUTEX else assoc_ids).append(other)
-        cap = max(1, limit)
-        shown_mutex = mutex_ids[:cap]
-        shown_assoc = assoc_ids[: cap - len(shown_mutex)]
-        ids = shown_mutex + shown_assoc
-        return [n for n in (store.get_node(i) for i in ids) if n is not None]
-
-    @staticmethod
-    def _render_seed(nodes: list[Any], header: str) -> str:
-        # 复用 memory 渲染口径（含 [id:...]），但本类直接重渲以避免二次 locate_seeds
-        from mcs_agent.memory import _render_nodes
-        return _render_nodes(nodes, header)
 
 
 def load_missed_cases() -> list[dict]:
     """纯召回失败 case：gold ∩ ranked == ∅。返回 [{query_id, type, gold}]。"""
-    res = [json.loads(l) for l in MISSED_RESULTS.read_text(encoding="utf-8").splitlines() if l.strip()]
+    res = [json.loads(line) for line in MISSED_RESULTS.read_text(encoding="utf-8").splitlines() if line.strip()]
     return [r for r in res if not (set(r["gold"]) & set(r["ranked"]))]
 
 
@@ -165,8 +107,14 @@ def build_agent(
     base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
     llm_call = make_openai_llm_call(model, api_key, base_url)
     system = DEFAULT_SYSTEM_PROMPT + (USED_CONTRACT_PROMPT if used_contract else "")
-    agent = MemoryAgent(memory, llm_call, on_trace=traces.append,
-                        context_budget=context_budget, system_prompt=system)
+    agent = MemoryAgent(
+        memory,
+        llm_call,
+        tools=ToolsetConfig(enabled=["search", "associate", "reason", "generalize"]),
+        on_trace=traces.append,
+        context_budget=context_budget,
+        system_prompt=system,
+    )
     return agent, traces
 
 

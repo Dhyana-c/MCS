@@ -25,8 +25,16 @@ def format_ingest_status(wctx: Any) -> str:
     ``len(concepts)``（抽取概念）、``persisted``。**不报边计数**（``WriteContext`` 无该字段，
     ``decisions[].edges_to`` 是请求边、非实际落地）。**不回原始 ``WriteContext``**。
     """
+    native = getattr(wctx, "native_result", None)
     changed = len(getattr(wctx, "changed", None) or [])
     concepts = len(getattr(wctx, "concepts", None) or [])
+    if native is not None:
+        native_items = native if isinstance(native, list) else [native]
+        changed = sum(
+            len(item.entity_ids) + len(item.fact_ids) + len(item.event_ids)
+            for item in native_items
+        )
+        concepts = sum(len(item.entity_ids) for item in native_items)
     persisted = bool(getattr(wctx, "persisted", False))
     return (
         f"已写入：抽取概念 {concepts}、新增/合并节点 +{changed}、"

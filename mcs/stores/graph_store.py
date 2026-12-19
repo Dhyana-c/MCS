@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from mcs.core.errors import MemoryShuttingDown
+
 APP_ID = 0x4D435332
 REALITY = "__reality__"
 
@@ -131,6 +133,7 @@ class Cut:
 class Store:
     def __init__(self, path):
         self.lock = threading.RLock()
+        self._closed = False
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=10)
         self.db.row_factory = sqlite3.Row
         try:
@@ -144,7 +147,7 @@ class Store:
                 )
             elif app != APP_ID or self.db.execute("PRAGMA user_version").fetchone()[0] != 1:
                 raise ValueError(
-                    "Expected a new or MCS graph database; use create_agent for plugin databases"
+                    "Expected a native MCS graph database; migrate legacy stores explicitly"
                 )
             self.db.executescript("""
                 CREATE TABLE IF NOT EXISTS originals(
@@ -154,6 +157,9 @@ class Store:
                     source TEXT PRIMARY KEY REFERENCES documents, original TEXT REFERENCES originals, pos INTEGER);
                 CREATE TABLE IF NOT EXISTS source_runs(
                     source TEXT REFERENCES documents, run TEXT, PRIMARY KEY(source,run));
+                CREATE TABLE IF NOT EXISTS endorsements(
+                    obj TEXT, source TEXT REFERENCES documents, PRIMARY KEY(obj,source));
+                CREATE INDEX IF NOT EXISTS endorsement_by_document ON endorsements(source,obj);
                 CREATE TABLE IF NOT EXISTS revisions(
                     id TEXT PRIMARY KEY, target TEXT, operation TEXT, proposal TEXT, fingerprint TEXT,
                     status TEXT, review TEXT, journal TEXT, run_id TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -182,17 +188,24 @@ class Store:
 
     @contextmanager
     def write(self):
-        with self.lock, self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            yield self.db
+        with self.lock:
+            if self._closed:
+                raise MemoryShuttingDown("Memory graph is shutting down")
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                yield self.db
 
     def rows(self, sql, *params):
         with self.lock:
+            if self._closed:
+                raise MemoryShuttingDown("Memory graph is shutting down")
             return list(self.db.execute(sql, params))
 
     def close(self):
         with self.lock:
-            self.db.close()
+            if not self._closed:
+                self._closed = True
+                self.db.close()
 
     def node(self, key):
         rows = self.rows("SELECT * FROM nodes WHERE id=?", key)

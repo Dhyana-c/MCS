@@ -163,16 +163,31 @@ def rank_documents(docs, query, top_n=None, min_score=0.0):
 
 
 def combine_documents(items, query, used):
-    """Rank documents containing observed nodes, with the model's sources first."""
+    """Rank by ``(universe, document)`` and expose legacy names at the boundary.
+
+    Document names are not globally unique. Keeping the universe in every internal
+    key prevents same-named sources from contributing text or citations to each
+    other. The returned strings remain compatible with historical traces.
+    """
     by_node = {}
     docs = {}
-    for node, doc, text in items:
-        by_node.setdefault(node, []).append(doc)
-        slot = docs.setdefault(doc, dict(title=doc, texts=[], rank=len(docs)))
+    for item in items:
+        if len(item) == 3:  # Legacy plugin adapter has one implicit universe.
+            node, doc, text = item
+            universe = ""
+        else:
+            node, universe, doc, text = item
+        key = (universe, doc)
+        by_node.setdefault(node, []).append(key)
+        slot = docs.setdefault(key, dict(title=doc, texts=[], rank=len(docs)))
         slot["texts"].append(text)
     lexical = rank_documents(docs, query)
     selected = dict.fromkeys(doc for key in used for doc in by_node.get(key, ()))
-    return lexical, list(dict.fromkeys([*selected, *lexical]))
+
+    def names(keys):
+        return list(dict.fromkeys(doc for _, doc in keys))
+
+    return names(lexical), names(dict.fromkeys([*selected, *lexical]))
 
 
 def rank_source_hints(rows, query, focus, limit):
@@ -237,7 +252,7 @@ def rerank_evidence(query, candidates, cited, chunks):
 
 
 def rerank_graph_sources(rows, query, candidates, observed, cited):
-    """Resolve source IDs against observed documents in their original universe."""
+    """Resolve source IDs without merging same-named documents across universes."""
     import json
 
     origins = {}
@@ -250,20 +265,35 @@ def rerank_graph_sources(rows, query, candidates, observed, cited):
         ORDER BY d.universe,d.doc,d.id""",
         json.dumps(list(observed)),
     ):
-        origins.setdefault(doc, universe)
-        by_source[source] = doc
+        origins.setdefault(doc, set()).add(universe)
+        by_source[source] = (universe, doc)
 
-    def chunks(doc):
-        if doc in origins:
+    # A legacy candidate contains only its display name. Expand it to all observed
+    # universes, score those sources independently, then collapse names only when
+    # constructing the backwards-compatible result.
+    identities = []
+    for doc in candidates:
+        universes = origins.get(doc)
+        identities.extend((universe, doc) for universe in sorted(universes or {None}))
+
+    def chunks(identity):
+        universe, doc = identity
+        if universe is not None:
             for row in rows(
                 """SELECT substr(body,1,65536) FROM documents
                     WHERE universe=? AND doc=? ORDER BY chunk LIMIT 64""",
-                origins[doc],
+                universe,
                 doc,
             ):
                 yield row[0]
 
-    return rerank_evidence(query, candidates, [by_source.get(s["source"]) for s in cited], chunks)
+    cited_ids = [by_source.get(s.get("source")) for s in cited]
+    ranked = rerank_evidence(query, identities, cited_ids, chunks)
+    by_identity = {identity: identity[1] for identity in identities}
+    result = list(dict.fromkeys(by_identity[key] for key in ranked))
+    if len(result) != len(candidates) or set(result) != set(candidates):
+        raise ValueError("Candidate set changed")
+    return result
 
 
 def rank_observations(rerank, query, candidates, observations, used_refs):

@@ -9,24 +9,50 @@ from pathlib import Path
 from statistics import mean
 
 from mcs.core.checkpoint import read, write
+from mcs.core.provenance import verified_span
 from mcs.core.ranking import rank_observations, rerank_graph_sources
 
 from .metrics import aggregate_metrics, recall_at_k
 
 
+def _valid_spans(rows, spans):
+    """Re-verify persisted coordinates before allowing them to affect ranking."""
+    valid = []
+    rejected = 0
+    store = type("ReplayStore", (), {"rows": staticmethod(rows)})()
+    for span in spans:
+        try:
+            ok = isinstance(span, dict) and verified_span(store, span) is not None
+        except (KeyError, TypeError, ValueError, IndexError):
+            ok = False
+        if ok:
+            valid.append(span)
+        else:
+            rejected += 1
+    return valid, rejected
+
+
 def replay(db, row):
     def rows(sql, *args):
-        return db.execute(sql, args)
+        return list(db.execute(sql, args))
 
+    observations = {}
+    rejected = 0
+    for ref, record in row["observations"].items():
+        spans, invalid = _valid_spans(rows, record.get("spans", []))
+        observations[ref] = {**record, "spans": spans}
+        rejected += invalid
     ranked = rank_observations(
         partial(rerank_graph_sources, rows),
         row["question"],
         row["ranked_docs"],
-        row["observations"],
+        observations,
         row["evidence"],
     )
-    if set(ranked) != set(row["ranked_docs"]):
+    if set(ranked) != set(row["ranked_docs"]) or len(ranked) != len(row["ranked_docs"]):
         raise ValueError("Candidate set changed")
+    # In-memory diagnostic only: replay never rewrites historical answer files.
+    row["replay_validation"] = {"schema": 1, "rejected_spans": rejected}
     return ranked
 
 
@@ -36,15 +62,22 @@ def historical_order(db, row, sources):
         return replay(db, row)
     if any(doc not in sources for doc in row["ranked_docs"]):
         raise ValueError("Missing or ambiguous historical document")
+
+    def rows(sql, *args):
+        return list(db.execute(sql, args))
+
+    spans, rejected = _valid_spans(rows, row["source_spans"])
     ids = [sources[doc] for doc in row["ranked_docs"]]
-    ids.extend(span["source"] for span in row["source_spans"])
-    return rerank_graph_sources(
-        lambda sql, *args: db.execute(sql, args),
+    ids.extend(span["source"] for span in spans)
+    ranked = rerank_graph_sources(
+        rows,
         row["question"],
         row["ranked_docs"],
         ids,
-        row["source_spans"],
+        spans,
     )
+    row["replay_validation"] = {"schema": 1, "rejected_spans": rejected}
+    return ranked
 
 
 def paired(pairs, before, after):

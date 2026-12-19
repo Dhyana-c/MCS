@@ -1,5 +1,7 @@
 # MCS 能力提升方案
 
+> 实验前方案。已验证的收益和未完成项见[评测](../evaluation.md)及[实验报告](../../bench/multihop_rag/reports/focus609.md)。下文的代码链接固定到方案所依据的提交。
+
 第一轮已实现，见[实测与限制](../../bench/multihop_rag/reports/focus609.md) · 方案基于提交 `0245403` · [统一接口与工程任务](engineering.md) · [历史排名](../../bench/multihop_rag/reports/retrieval_comparison_20261219.md)
 
 **建议先用现有图提高多跳证据找齐率，再决定需要补哪类知识。** 第一批改动只涉及评测、查询上下文和原文选择。暂不重建全库，不新增引擎，不启用永久纠错。下文保留实验前的目标，具体完成范围以实测报告为准。
@@ -37,10 +39,10 @@
 
 | 现有实现 | 保留 | 下一步 |
 | --- | --- | --- |
-| [QueryEngine](../../mcs/core/query_engine.py)、[Graph](../../mcs/core/graph.py) | 种子定位、向量与关键词混排、沿可见出边展开、来源回读 | 返回结构化的节点、来源和区间，渲染文本只用于展示 |
-| [MemoryAgent](../../mcs_agent/loop.py)、[QueryState](../../mcs_agent/focus.py)、[Attention](../../mcs_agent/attention.py) | 焦点切换、笔记、固定、恢复、有限收尾重试 | 共用一份查询状态。用证据缺口选择下一步，避免调用内层第二个搜索循环 |
-| [文档排名](../../mcs/core/ranking.py)、[追踪](../../mcs_agent/trace.py) | USED 优先、词法回填、首见顺序 | 将排序用于下一轮回读，独立记录每个阶段的文档列表 |
-| [Writer](../../mcs/core/ingest.py)、[端点修复](../../mcs/core/supplement.py) | 原文约束、候选复验、失败留待查 | 接入同一 WritePipeline 的抽取、消歧和补全阶段 |
+| [QueryEngine](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs/core/query_engine.py)、[Graph](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs/core/graph.py) | 种子定位、向量与关键词混排、沿可见出边展开、来源回读 | 返回结构化的节点、来源和区间，渲染文本只用于展示 |
+| [MemoryAgent](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs_agent/loop.py)、[QueryState](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs_agent/focus.py)、[Attention](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs_agent/attention.py) | 焦点切换、笔记、固定、恢复、有限收尾重试 | 共用一份查询状态。用证据缺口选择下一步，避免调用内层第二个搜索循环 |
+| [文档排名](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs/core/ranking.py)、[追踪](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs_agent/trace.py) | USED 优先、词法回填、首见顺序 | 将排序用于下一轮回读，独立记录每个阶段的文档列表 |
+| [Writer](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs/core/ingest.py)、[端点修复](https://github.com/Dhyana-c/MCS/blob/024540376f720bde396a85d5b2d4e09899f75028/mcs/core/supplement.py) | 原文约束、候选复验、失败留待查 | 接入同一 WritePipeline 的抽取、消歧和补全阶段 |
 
 图语义保持不变。新事实至少连接两个不同实体，初始双向。语义参与关系和可见出边分开存，压缩只改变导航。禁止实体直连、属性边和事实互斥边。事件保存有时间依据的事实，在独立事件表及时间索引中管理，不参与压缩。实体查事件随机抽样，明确时间条件走时间检索，时间先后不能自动裁决真假。
 

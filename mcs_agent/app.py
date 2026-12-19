@@ -84,7 +84,7 @@ def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
     def graph_expand(node_id: str = "__seed_root__") -> dict:
         """只读图谱可视化端点：转发到 ``agent.memory.graph_view``（缺省虚拟根）。
 
-        线程安全由 ``MemoryStore._submit`` 保证（路由线程不直接触碰 mcs / store）。
+        原生 Graph 的读取不持有写事务；并发写由 Graph 锁和 Store 关闭状态保护。
         优雅降级：注入的 agent 无 ``memory`` 或 ``memory`` 无 ``graph_view`` 时
         （如裸 fake agent）返回 503，不影响既有 ``/chat``。节点不存在 → 404。
         """

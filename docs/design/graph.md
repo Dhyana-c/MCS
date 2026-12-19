@@ -1,5 +1,7 @@
 # MCS 实现提案
 
+> 历史提案。现行说明见[图模型](../graph.md)和[多跳检索](../retrieval.md)。下文的代码链接固定到方案所依据的提交。
+
 评审稿 · 基于 main 613b7ba · 2026-12-17
 
 ## 1. 产品目标与实施顺序
@@ -66,9 +68,9 @@
 
 ### 1.3 发送前最后一道检查
 
-当前 [SessionContext](../../mcs_agent/context.py) 的 assemble 在折叠后仍可能返回 exhausted 视图，非工具消息和旧存根会继续累积。[loop.py](../../mcs_agent/loop.py) 另传工具 schema，收尾还有独立调用。[核心计数](../../mcs/core/token_budget.py) 可退回估算。仅设置 context_budget 无法得到端到端硬保证。
+当前 [SessionContext](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs_agent/context.py) 的 assemble 在折叠后仍可能返回 exhausted 视图，非工具消息和旧存根会继续累积。[loop.py](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs_agent/loop.py) 另传工具 schema，收尾还有独立调用。[核心计数](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs/core/token_budget.py) 可退回估算。仅设置 context_budget 无法得到端到端硬保证。
 
-新增共享 RequestBudget，覆盖核心 [LLMInterface](../../mcs/interfaces/llm.py)、Agent provider、收尾、结构化输出、重试、压缩和自定义适配器。计数点在供应商消息转换之后、真正发送之前。以不可变请求对象执行 prepare → count → authorize → send，任何改写、切模型或重试都重新检查。
+新增共享 RequestBudget，覆盖核心 [LLMInterface](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs/interfaces/llm.py)、Agent provider、收尾、结构化输出、重试、压缩和自定义适配器。计数点在供应商消息转换之后、真正发送之前。以不可变请求对象执行 prepare → count → authorize → send，任何改写、切模型或重试都重新检查。
 
 ```text
 I = 最终输入 Token 上界，含角色模板、工具 schema、历史调用参数、
@@ -278,10 +280,10 @@ I <= 输入限制，R <= 输出限制，I + R + S <= 总窗口 W
 
 ### 代码落点
 
-- [mcs_agent/context.py](../../mcs_agent/context.py)、[loop.py](../../mcs_agent/loop.py)、[builder.py](../../mcs_agent/builder.py) 分别负责有界投影、探索循环与策略配置。新增 query_state.py 和共享 request_budget.py。保留原始自定义提示和工具调用协议。
-- [mcs_agent/memory.py](../../mcs_agent/memory.py) 的 _neighbor_ids 和 _bfs_path 当前按无向查找。默认 associate、reason、核心遍历、种子入口、渲染与容量计数统一改用 visible_out。维护、合并、删除才读反向索引。图可视化显式区分原始与可见模式。MCP、只读工具集和跨世界工具同测。
-- [write_pipeline.py](../../mcs/core/write_pipeline.py) 当前在压缩和落盘前通知索引，同名兜底扫描全图。改为事务内写任务、提交后消费。替换按名称回挂为局部 ID。更新 [extract_concepts](../../mcs/prompts/extract_concepts.py) 的固定历史时间与去时间化规则，避免新旧两套事件重复写。
-- [fanout_reducer.py](../../mcs/plugins/maintenance/fanout_reducer.py) 的全图 snapshot、hub 重挂和同义合并不直接用于有向图存储。新增只读 planner 和局部 validator。旧实现保留到迁移完成。[SQLiteStore](../../mcs/stores/sqlite_store.py) 通过独立 schema 版本入口读写，拒绝旧程序误开新库。
+- [mcs_agent/context.py](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs_agent/context.py)、[loop.py](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs_agent/loop.py)、[builder.py](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs_agent/builder.py) 分别负责有界投影、探索循环与策略配置。新增 query_state.py 和共享 request_budget.py。保留原始自定义提示和工具调用协议。
+- [mcs_agent/memory.py](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs_agent/memory.py) 的 _neighbor_ids 和 _bfs_path 当前按无向查找。默认 associate、reason、核心遍历、种子入口、渲染与容量计数统一改用 visible_out。维护、合并、删除才读反向索引。图可视化显式区分原始与可见模式。MCP、只读工具集和跨世界工具同测。
+- [write_pipeline.py](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs/core/write_pipeline.py) 当前在压缩和落盘前通知索引，同名兜底扫描全图。改为事务内写任务、提交后消费。替换按名称回挂为局部 ID。更新 [extract_concepts](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs/prompts/extract_concepts.py) 的固定历史时间与去时间化规则，避免新旧两套事件重复写。
+- [fanout_reducer.py](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs/plugins/maintenance/fanout_reducer.py) 的全图 snapshot、hub 重挂和同义合并不直接用于有向图存储。新增只读 planner 和局部 validator。旧实现保留到迁移完成。[SQLiteStore](https://github.com/Dhyana-c/MCS/blob/613b7bad2c8f573bccd45d81580e989bcbc8d9e6/mcs/stores/sqlite_store.py) 通过独立 schema 版本入口读写，拒绝旧程序误开新库。
 
 ### 数据保护
 

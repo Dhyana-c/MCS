@@ -17,17 +17,17 @@ import json
 import logging
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from bench.golden_cage.data import load
 from bench.golden_cage.metrics import aggregate_metrics, retrieved_docs
 from bench.multihop_rag.builder import _make_mcs
+from bench.native_memory import NativeMemory
 from bench.plugins.doc_rerank import doc_rerank
-from mcs.entities.graph import EDGE_MUTEX
 from mcs_agent.llm import make_openai_llm_call
 from mcs_agent.loop import MemoryAgent
-from mcs_agent.memory import _SEED_ROOT, MemoryStore, _render_nodes
 from mcs_agent.tools import ToolsetConfig
 from mcs_agent.trace import ChatTrace
 
@@ -59,13 +59,8 @@ QUERY_SYSTEM_PROMPT = (
 )
 
 
-class CapturingMemory(MemoryStore):
-    """捕获 search / associate 实际触达的 Node（评测度量用，production 零改动）。
-
-    覆写 ``_do_search`` / ``_do_associate``（与当前 ``MemoryStore`` 签名一致，含
-    universe 轴），在渲染前把原始 Node 收进 ``self.records``。单 worker 线程顺序
-    执行，主线程在 ``chat()`` 返回后才读，无竞态。
-    """
+class CapturingMemory(NativeMemory):
+    """Capture the exact native IDs rendered to the agent for offline source metrics."""
 
     def __init__(self, build_fn: Callable[[], Any]) -> None:
         super().__init__(build_fn)
@@ -74,62 +69,37 @@ class CapturingMemory(MemoryStore):
     def reset(self) -> None:
         self.records = []
 
-    def _do_search(self, query: str, mode: str, universe: str) -> str:
-        mcs = self._mcs
-        nodes: list[Any] = []
-        if mode == "keyword":
-            nodes = [n for n in (mcs.query_engine.locate_seeds(query, universe=universe) or []) if n]
-            text = _render_nodes(list(nodes), "种子节点（keyword）")
-        elif mode == "direct":
-            nodes = [n for n in (mcs.store.get_out_hierarchy(_SEED_ROOT, universe=universe) or []) if n]
-            text = _render_nodes(nodes, "顶层种子（direct）")
-        else:
-            text = super()._do_search(query, mode, universe)
-        self.records.append({"tool": "search", "args": {"query": query, "mode": mode},
-                             "nodes": list(nodes)})
+    def search(self, query: str, mode: str = "keyword", universe: str = "__reality__") -> str:
+        text = self._graph.search(query, mode=mode, universe=universe)
+        self.records.append(
+            {
+                "tool": "search",
+                "args": {"query": query, "mode": mode, "universe": universe},
+                "nodes": self.capture(text),
+            }
+        )
         return text
 
-    def _do_associate(self, seed_id: str, limit: int) -> str:
-        text = super()._do_associate(seed_id, limit)
-        # D1：复算一跳邻居入 records['nodes']——super() 仅返回渲染文本、丢节点身份，
-        # 评测需节点身份映射来源文档（golden_cage hit@k）。与基类同口径（互斥前置 + cap 截断）。
-        self.records.append({"tool": "associate", "args": {"seed_id": seed_id},
-                             "nodes": self._capture_neighbor_nodes(seed_id, limit)})
+    def associate(self, seed_id: str, limit: int = 60) -> str:
+        text = self._graph.associate(seed_id, limit=limit)
+        self.records.append(
+            {
+                "tool": "associate",
+                "args": {"seed_id": seed_id, "limit": limit},
+                "nodes": self.capture(text),
+            }
+        )
         return text
-
-    def _capture_neighbor_nodes(self, seed_id: str, limit: int) -> list:
-        """复算 associate 一跳邻居（与基类 ``MemoryStore._do_associate`` 同口径）。
-
-        互斥前置 + ``cap=max(1,limit)`` 截断。供评测 records 捕获节点身份（D1）。
-        """
-        store = self._mcs.store
-        node = store.get_node(seed_id)
-        if node is None:
-            return []
-        mutex_ids: list[str] = []
-        assoc_ids: list[str] = []
-        seen: set[str] = set()
-        for e in store.get_relations(node.id):
-            other = e.target_id if e.source_id == node.id else e.source_id
-            if other == node.id or other in seen:
-                continue
-            seen.add(other)
-            (mutex_ids if e.type == EDGE_MUTEX else assoc_ids).append(other)
-        cap = max(1, limit)
-        shown_mutex = mutex_ids[:cap]
-        shown_assoc = assoc_ids[: cap - len(shown_mutex)]
-        ids = shown_mutex + shown_assoc
-        return [n for n in (store.get_node(i) for i in ids) if n is not None]
 
     def touched_nodes(self) -> list[Any]:
-        """本题探索触达的全部节点（按出现序去重）。"""
+        """Native records in first-touch order, deduplicated by stable native ID."""
         seen: set[str] = set()
         out: list[Any] = []
-        for r in self.records:
-            for n in r["nodes"]:
-                if n.id not in seen:
-                    seen.add(n.id)
-                    out.append(n)
+        for record in self.records:
+            for node in record["nodes"]:
+                if node.id not in seen:
+                    seen.add(node.id)
+                    out.append(node)
         return out
 
 
@@ -258,7 +228,7 @@ def write_report(out_dir: Path) -> dict:
     if not results_path.exists():
         print("无结果，跳过报告。")
         return {}
-    results = [json.loads(l) for l in results_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    results = [json.loads(line) for line in results_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     nulls = [r for r in results if r["type"] == "null_query"]
     metrics = aggregate_metrics(results, [2, 4, 10])  # null 由其内部单独分桶诊断

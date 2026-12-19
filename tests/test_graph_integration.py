@@ -498,61 +498,65 @@ def test_auto_split_uses_reviewed_routes_and_preserves_events():
         graph.shutdown()
 
 
-def test_shared_factory_plugin_database_preserves_schema_and_complete_context(tmp_path):
+def test_shared_factory_native_database_preserves_complete_context(tmp_path):
     import sqlite3
 
     import mcs_agent
     from mcs import create_mcs
-    from mcs.entities.graph import CLASS_FACT, Node
 
-    np = pytest.importorskip("numpy")
-    path = tmp_path / "plugin.db"
-    plugin = create_mcs(
-        llm="deepseek",
-        db_path=str(path),
-        plugin_configs={"deepseek_llm": {"api_key": "local-test"}},
-    )
+    path = tmp_path / "native.db"
+    facade = create_mcs(db_path=str(path))
     try:
-        plugin.store.add_node(Node("person", "小周", "员工"))
-        for i in range(65):
-            key = f"f{i}"
-            plugin.store.add_node(Node(key, "岗位", f"卫星通信任务{i}", node_class=CLASS_FACT))
-            plugin.store.add_edge("person", key)
-        plugin.store.save()
+        sentences = ["小周是员工"] + [f"岗位{i}执行卫星通信任务{i}" for i in range(65)]
+        result = facade.graph.ingest(
+            "。".join(sentences),
+            data={
+                "entities": [
+                    {"id": "person", "name": "小周", "quote": "小周"},
+                    *[
+                        {"id": f"t{i}", "name": f"岗位{i}", "quote": f"岗位{i}"}
+                        for i in range(65)
+                    ],
+                ],
+                "facts": [
+                    {
+                        "text": sentences[i + 1],
+                        "quote": sentences[i + 1],
+                        "refs": ["person", f"t{i}"],
+                    }
+                    for i in range(65)
+                ],
+                "events": [],
+            },
+        )
+        person = result["entities"]["person"]
     finally:
-        plugin.shutdown()
-
-    class Encoder:
-        fingerprint = "local"
-        dim = 2
-
-        def encode(self, texts):
-            return np.asarray([[1, 0] if "卫星" in s else [0, 1] for s in texts], dtype="<f4")
+        facade.shutdown()
 
     calls = []
 
     def respond(payload):
         calls.append(payload)
         if len(calls) == 1:
-            return action("associate", seed_id="person")
+            return action("associate", seed_id=person)
         return {"content": "员工 [R1]"}
 
     assert create_agent is mcs_agent.create_agent
-    agent = create_agent(
-        path, llm=provider(respond), budget=RequestBudget(counter=counter), embedding=Encoder()
-    )
+    agent = create_agent(path, llm=provider(respond), budget=RequestBudget(counter=counter))
     try:
-        assert "卫星通信" in agent.memory.search("卫星", mode="vector")
+        assert "卫星通信" in agent.memory.search("卫星", mode="keyword")
         assert agent.chat("核实岗位") == "员工 [R1]"
         text = calls[-1]["messages"][-1]["content"]
-        assert all(f"[id:f{i}]" in text for i in range(65))
+        fact_ids = set(result["facts"])
+        assert sum(key in text for key in fact_ids) == 65
         assert "learn" not in agent.dispatch
         assert "events_for" in agent.dispatch
     finally:
         agent.memory.shutdown()
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT count(*) FROM nodes WHERE id='person'").fetchone()[0] == 1
-        assert not db.execute("SELECT name FROM sqlite_master WHERE name='adjacency'").fetchone()
+        assert db.execute("SELECT count(*) FROM nodes WHERE id=?", (person,)).fetchone()[0] == 1
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='adjacency'").fetchone()
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='document_chunks'").fetchone()
 
 
 def test_agent_builder_opens_graph_and_web_view(tmp_path):

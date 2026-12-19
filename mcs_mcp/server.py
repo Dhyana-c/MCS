@@ -4,13 +4,13 @@
 
 - **后端走 mcs_agent**：``MCPServer`` 持有 ``MemoryAgent``（经 ``create_agent`` 构造）而非
   ``MCS`` 实例。``query`` → ``agent.chat``（ReAct 多步探索、返自然语言答复文本），
-  ``ingest`` → ``agent.memory.learn``（``MemoryStore`` 写图原语，不经 agent ReAct loop）。
+  ``ingest`` → ``agent.memory.learn``（原生 ``Graph`` 写图原语，不经 agent ReAct loop）。
   ``mcs_mcp`` 不直接 import ``mcs.query`` / ``mcs.ingest`` / ``mcs.presets`` / ``mcs.rendering``。
 - **LLM 复用 MCS yaml**：从 ``MCSConfig.plugin_configs`` 反推 ``LLMConfig``（识别
   ``{deepseek,ollama,claude}_llm`` 键），不新增配置文件、不要求 ``AGENT_LLM_*`` env。
-- **线程模型**：MCS 的线程亲和 + 串行由 ``MemoryStore`` 自带的单 worker 保证；``mcs_mcp``
-  外层仅 ``asyncio.to_thread`` 桥（不阻塞 stdio 事件循环），不自建 executor。
-- **shutdown**：进程退出调 ``agent.memory.shutdown()``（worker 内关 MCS + executor）。
+- **线程模型**：原生 Graph 用锁串行化写入并维护 Store 关闭状态；``mcs_mcp`` 外层仅
+  ``asyncio.to_thread`` 桥（不阻塞 stdio 事件循环），不自建 executor。
+- **shutdown**：进程退出调 ``agent.memory.shutdown()``，幂等关闭原生 Store。
 - **mcp 惰性 import**：``mcp`` 包仅在 ``build_fastmcp`` / ``main`` 内按需 import，缺失时报
   ``pip install mcs[mcp]``。``import mcs_mcp.server`` 在 mcp 未装时仍可导入（核心库不受影响）。
 
@@ -130,20 +130,19 @@ class MCPServer:
     """持有已构造的 ``MemoryAgent``；``query`` / ``ingest`` 委托 agent。
 
     工具处理（``run_query`` / ``run_ingest``）是同步阻塞调用（含多轮 LLM），MUST 经
-    ``asyncio.to_thread`` offload 出 stdio 事件循环（见 ``build_fastmcp``）。MCS 的线程亲和
-    + 串行由 ``MemoryStore`` 自带单 worker 保证，本类不自建 executor。
+    ``asyncio.to_thread`` offload 出 stdio 事件循环（见 ``build_fastmcp``）。原生 Graph
+    用锁串行化写入并维护 Store 关闭状态，本类不自建 executor。
     """
 
     def __init__(self, config_path: str) -> None:
         self._config_path = config_path
         mcs_config = MCSConfig.from_file(config_path)
         kwargs = _llm_config_from_mcs(mcs_config)  # 早失败（_McpConfigError）
-        # create_agent → AgentBuilder.build → MemoryStore(build_fn) 在 MemoryStore worker
-        # 线程内 build MCS（SQLite 亲和）。构造同步阻塞秒级，MUST 在 main 同步段调。
+        # create_agent → AgentBuilder.build 直接构造原生 Graph；同步段完成数据库初始化。
         self._agent: MemoryAgent = create_agent(**kwargs)
 
     @classmethod
-    def from_agent(cls, agent: MemoryAgent, config_path: str = "") -> "MCPServer":
+    def from_agent(cls, agent: MemoryAgent, config_path: str = "") -> MCPServer:
         """测试注入路径：直接注入已构造的 ``MemoryAgent``，绕过反推 + ``create_agent``。
 
         生产走 ``__init__(config_path)``（反推 LLM + ``create_agent``），测试走 ``from_agent``
@@ -165,7 +164,7 @@ class MCPServer:
 
     def run_ingest(self, text: str, work_id: str | None = None) -> str:
         """ingest 工具处理：``agent.memory.learn`` 写图（不经 agent ReAct loop；MCS 写管线内
-        LLM 抽取必然）。``learn`` 内部 ``_submit`` 串行化到 MemoryStore worker；同样需 offload。
+        LLM 抽取必然）。``learn`` 由 Graph 锁串行化；同样需 offload。
 
         ``work_id`` 非空按作品 universe 摄入（透传到 ``learn`` → ``IngestInput.work_id`` →
         ③b 作品叙事事件抽取）；为空走现实 str 归一化（现状不变）。
@@ -175,8 +174,7 @@ class MCPServer:
     # === 生命周期 ===
 
     def shutdown(self) -> None:
-        """进程退出调用。MUST 在 ``main`` 同步 finally 调。``agent.memory.shutdown`` 内：
-        worker 线程关 MCS（SQLite 亲和）→ ``executor.shutdown(wait=True)``。"""
+        """进程退出调用。MUST 在 ``main`` 同步 finally 调，幂等关闭原生 Graph Store。"""
         if self._agent is not None:
             try:
                 self._agent.memory.shutdown()

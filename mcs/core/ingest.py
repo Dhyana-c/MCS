@@ -8,7 +8,7 @@ import re
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from mcs.core.request_budget import BudgetError, TooLarge, request_scope
 from mcs.stores.graph_store import REALITY, digest, norm, uid
@@ -60,6 +60,33 @@ def event_interval(item):
             raise ValueError("Invalid event interval")
         precision = "range"
     return start, end, precision
+
+
+def structured_interval(value, universe):
+    """Normalize an explicit caller timestamp; never infer it from a document."""
+    if value is None:
+        return None, None, "unknown", "calendar"
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Invalid structured event timestamp")
+    value = value.strip()
+    try:
+        if len(value) <= 10:
+            start, end, precision = interval(value)
+            return start, end, precision, "calendar"
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        if universe == REALITY:
+            raise ValueError("Reality event timestamps must be ISO 8601") from None
+        return None, None, "narrative", "narrative"
+    # Aware values keep their instant. Naive values have the documented local-time
+    # meaning; storing both in UTC avoids mixed-offset lexicographic ordering.
+    parsed = parsed.astimezone(timezone.utc)
+    return (
+        parsed.isoformat(),
+        (parsed + timedelta(microseconds=1)).isoformat(),
+        "timestamp",
+        "calendar",
+    )
 
 
 def ranges(text, limit):
@@ -126,7 +153,8 @@ class Writer:
         finally:
             self._memo.reset(token)
 
-    def ask(self, system, text):
+    def complete(self, system, text):
+        """Return plain model text and usage for read-only native operations."""
         if self.llm is None:
             raise ValueError("No model configured")
         messages = [{"role": "system", "content": system}, {"role": "user", "content": text}]
@@ -144,6 +172,8 @@ class Writer:
                 if system == RESOLVE
                 else "review"
                 if system.startswith("独立复核")
+                else "generalize"
+                if system.startswith("只读归纳")
                 else "compact",
                 "input": usage.prompt_tokens if usage else None,
                 "output": usage.completion_tokens if usage else None,
@@ -153,7 +183,11 @@ class Writer:
         )
 
         emit("writer", usage=self.metrics[-1], messages=messages, output=answer.content)
-        raw = (answer.content or "").strip()
+        return answer.content or "", usage
+
+    def ask(self, system, text):
+        raw, _ = self.complete(system, text)
+        raw = raw.strip()
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[-1].removesuffix("```").strip()
         data = json.loads(raw)
@@ -276,6 +310,78 @@ class Writer:
         facts = self.choose(groups)
         return matched, facts
 
+    def _structured_event(self, db, source, body, universe, timestamp, anchor):
+        """Commit a direct, evidence-backed event inside the caller's transaction."""
+        start, end, precision, clock = structured_interval(timestamp, universe)
+        existing = db.execute(
+            """SELECT e.id FROM events e JOIN evidence v ON v.obj=e.id
+            WHERE v.source=? AND e.raw=? AND e.clock=? AND e.content=?""",
+            (source, timestamp, clock, body),
+        ).fetchone()
+        if existing:
+            return existing[0]
+        refs = [
+            r[0]
+            for r in db.execute(
+                """SELECT DISTINCT v.obj FROM evidence v JOIN nodes n ON n.id=v.obj
+                WHERE v.source=?""",
+                (source,),
+            )
+        ]
+        key = self.store.event(
+            universe, body, refs, clock, start, end, timestamp, precision, anchor
+        )
+        db.execute("INSERT INTO evidence VALUES(?,?,?,?)", (key, source, 0, len(body)))
+        db.execute(
+            "INSERT OR IGNORE INTO vector_jobs VALUES(?,?,'event')", (key, universe)
+        )
+        return key
+
+    def _endorsement_documents(self, db, universe, documents):
+        """Persist source-only documents inside the caller's atomic write."""
+        prepared = {}
+        for item in documents:
+            content = item.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("Invalid endorsement document")
+            doc = item.get("doc") or hashlib.sha256(content.encode()).hexdigest()
+            chunk = str(item.get("chunk", "0"))
+            sha = hashlib.sha256(content.encode()).hexdigest()
+            key = (doc, chunk)
+            if key in prepared:
+                if prepared[key][0] != sha:
+                    raise ValueError("Changed chunk requires a new document version")
+                continue
+            prepared[key] = (sha, content)
+        result = []
+        for (doc, chunk), (sha, content) in prepared.items():
+            existing = db.execute(
+                "SELECT id,hash FROM documents WHERE universe=? AND doc=? AND chunk=?",
+                (universe, doc, chunk),
+            ).fetchone()
+            if existing:
+                if existing[1] != sha:
+                    raise ValueError("Changed chunk requires a new document version")
+                result.append(existing[0])
+                continue
+            source = uid("S")
+            db.execute(
+                "INSERT INTO documents(id,universe,doc,chunk,hash,body) VALUES(?,?,?,?,?,?)",
+                (source, universe, doc, chunk, sha, content),
+            )
+            db.execute("INSERT INTO vector_jobs VALUES(?,?,'chunk')", (source, universe))
+            if run_id():
+                db.execute("INSERT OR IGNORE INTO source_runs VALUES(?,?)", (source, run_id()))
+            result.append(source)
+        return result
+
+    @staticmethod
+    def _endorse(db, objects, sources):
+        pairs = {(obj, source) for obj in objects for source in sources}
+        db.executemany(
+            "INSERT OR IGNORE INTO endorsements(obj,source) VALUES(?,?)", sorted(pairs)
+        )
+
     def ingest(
         self,
         body,
@@ -284,12 +390,15 @@ class Writer:
         universe=REALITY,
         *,
         data=None,
+        endorsements=(),
         bindings=None,
         clock="calendar",
         supplement=False,
         location=None,
         repair_rows=(),
         skip_collapsed=False,
+        structured_timestamp=None,
+        structured_anchor="structured",
     ):
         if not body.strip():
             raise ValueError("Empty document")
@@ -306,13 +415,44 @@ class Writer:
                 if existing[0][1] != sha:
                     raise ValueError("Changed chunk requires a new document version")
                 if not supplement:
-                    if location:
-                        with self.store.write() as db:
+                    with self.store.write() as db:
+                        if location:
                             db.execute(
                                 "INSERT OR IGNORE INTO source_locations VALUES(?,?,?)",
                                 (existing[0][0], *location),
                             )
-                    return {"source": existing[0][0], "duplicate": True}
+                        event = (
+                            self._structured_event(
+                                db,
+                                existing[0][0],
+                                body,
+                                universe,
+                                structured_timestamp,
+                                structured_anchor,
+                            )
+                            if structured_timestamp is not None
+                            else None
+                        )
+                        endorsement_sources = self._endorsement_documents(
+                            db, universe, endorsements
+                        )
+                        if endorsement_sources:
+                            objects = [
+                                row[0]
+                                for row in db.execute(
+                                    """SELECT DISTINCT v.obj FROM evidence v
+                                    JOIN nodes n ON n.id=v.obj
+                                    WHERE v.source=? AND n.kind IN ('entity','fact')""",
+                                    (existing[0][0],),
+                                )
+                            ]
+                            self._endorse(db, objects, endorsement_sources)
+                    result = {"source": existing[0][0], "duplicate": True}
+                    if structured_timestamp is not None:
+                        result["structured_event"] = event
+                    if endorsements:
+                        result["endorsement_sources"] = endorsement_sources
+                    return result
             elif supplement:
                 raise ValueError("Supplement requires the original source")
             if supplement and (data is None or data.get("events")):
@@ -358,6 +498,7 @@ class Writer:
             refs = {}
             written = []
             pending = 0
+            endorsement_sources = []
             with self.store.write() as db:
                 if not supplement:
                     db.execute(
@@ -365,6 +506,9 @@ class Writer:
                         (source, universe, doc, chunk, sha, body),
                     )
                     db.execute("INSERT INTO vector_jobs VALUES(?,?,'chunk')", (source, universe))
+                    endorsement_sources = self._endorsement_documents(
+                        db, universe, endorsements
+                    )
 
                 if run_id():
                     db.execute("INSERT OR IGNORE INTO source_runs VALUES(?,?)", (source, run_id()))
@@ -421,6 +565,8 @@ class Writer:
                                 "DELETE FROM pending WHERE rowid=? AND source=? AND raw=?",
                                 (failed["rowid"], source, failed["raw"]),
                             )
+                if endorsement_sources:
+                    self._endorse(db, [*refs.values(), *written], endorsement_sources)
                 events = []
                 for item in data["events"]:
                     start, end, precision = event_interval(item)
@@ -437,4 +583,18 @@ class Writer:
                     )
                     attach(key, item, "event")
                     events.append(key)
-            return dict(source=source, entities=refs, facts=written, events=events, pending=pending)
+                structured_event = (
+                    self._structured_event(
+                        db, source, body, universe, structured_timestamp, structured_anchor
+                    )
+                    if structured_timestamp is not None
+                    else None
+                )
+            result = dict(
+                source=source, entities=refs, facts=written, events=events, pending=pending
+            )
+            if structured_timestamp is not None:
+                result["structured_event"] = structured_event
+            if endorsements:
+                result["endorsement_sources"] = endorsement_sources
+            return result

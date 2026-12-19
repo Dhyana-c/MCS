@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from mcs_agent.loop import MemoryAgent
 
-
 # === fake memory（暴露 5 原语，供 loop 测试） ===
 
 
@@ -304,7 +303,7 @@ def test_chat_shutdown_terminates_gracefully():
     B1：in-flight 时 memory 关闭，下一轮工具调用撞 MemoryShuttingDown → _dispatch 捕获
     置 _shutting_down → chat 短路收尾（非 [error] 空转到 max_turns）。
     """
-    from mcs_agent.memory import MemoryShuttingDown
+    from mcs.core.errors import MemoryShuttingDown
 
     class ShuttingMemory:
         def search(self, q, mode="keyword", universe="__reality__"):
@@ -337,7 +336,7 @@ def test_chat_shutdown_terminates_gracefully():
 
 def test_chat_shutdown_multi_tool_call_stops_remaining():
     """B1：同轮多 tool_call，第一个抛 MemoryShuttingDown 后剩余 tool_call 不执行（内层 break）。"""
-    from mcs_agent.memory import MemoryShuttingDown
+    from mcs.core.errors import MemoryShuttingDown
 
     class ShuttingMemory:
         def __init__(self):

@@ -1,0 +1,173 @@
+"""Public contracts for the single-core native graph and legacy facade."""
+
+import json
+
+import pytest
+
+from mcs import Graph, create_agent, create_mcs
+from mcs.core.errors import MemoryShuttingDown
+from mcs.core.graph import Graph as NativeGraph
+from mcs.core.mcs import MCS
+from mcs.core.request_budget import RequestBudget
+from mcs.entities.config import MCSConfig
+from mcs.entities.decisions import IngestInput, SourceData
+from mcs.presets import Phase1Builder
+from mcs.stores.graph_store import storage_layout
+from tests.graph_helpers import counter, provider
+
+
+def test_create_mcs_builds_only_graph(tmp_path):
+    path = tmp_path / "facade.db"
+    mcs = create_mcs(db_path=str(path))
+    try:
+        assert isinstance(mcs.graph, NativeGraph)
+        assert mcs.graph.budget.strict is True
+        assert storage_layout(path) == "graph"
+        with pytest.raises(NotImplementedError, match="Legacy runtime plugins"):
+            _ = mcs.write_manager
+        with pytest.raises(NotImplementedError, match="Legacy runtime plugins"):
+            mcs.get_plugin("deepseek_llm")
+    finally:
+        mcs.shutdown()
+
+
+def test_unmappable_legacy_config_fails_before_creating_database(tmp_path):
+    path = tmp_path / "unsupported.db"
+    config = MCSConfig.knowledge_graph(write_llm="deepseek", read_llm="claude")
+    config.plugin_configs["sqlite_storage"]["path"] = str(path)
+    with pytest.raises(NotImplementedError, match="distinct read/write"):
+        Phase1Builder(config).build()
+    assert not path.exists()
+
+    config = MCSConfig.knowledge_graph()
+    config.prompt_overrides = {"extract_concepts": {"system": "custom"}}
+    config.plugin_configs["sqlite_storage"]["path"] = str(path)
+    with pytest.raises(NotImplementedError, match="prompt_overrides"):
+        Phase1Builder(config).build()
+    assert not path.exists()
+
+
+def test_legacy_ingest_exposes_native_commit_and_replays_event(tmp_path):
+    empty = {"entities": [], "facts": [], "events": []}
+    graph = Graph(
+        tmp_path / "write.db",
+        llm=provider(lambda _: {"content": json.dumps(empty)}),
+        budget=RequestBudget(counter=counter),
+    )
+    mcs = MCS(graph)
+    try:
+        data = IngestInput(content="一次结构化写入", timestamp="2026-01-02T03:04:05+08:00")
+        first = mcs.ingest(data)
+        second = mcs.ingest(data)
+        assert first.persisted and first.changed == [] and first.event_node is None
+        assert first.native_result.structured_event_id == second.native_result.structured_event_id
+        event = graph.store.rows(
+            "SELECT raw,start,end,content FROM events WHERE id=?",
+            first.native_result.structured_event_id,
+        )[0]
+        assert event["raw"] == data.timestamp and event["content"] == data.content
+        assert event["start"].endswith("+00:00")
+        assert graph.evidence(first.native_result.structured_event_id)[0]["quote"] == data.content
+        assert len(graph.store.rows("SELECT id FROM events")) == 1
+    finally:
+        mcs.shutdown()
+
+
+def test_legacy_source_endorses_entities_and_facts():
+    graph = Graph(":memory:")
+    graph.writer.ask = lambda *args: {
+        "entities": [
+            {"id": "a", "name": "张三", "quote": "张三"},
+            {"id": "b", "name": "甲", "quote": "甲"},
+        ],
+        "facts": [
+            {"text": "张三在甲工作", "refs": ["a", "b"], "quote": "张三在甲工作"}
+        ],
+        "events": [],
+    }
+    try:
+        ctx = MCS(graph).ingest(
+            IngestInput(
+                content="张三在甲工作。",
+                source=SourceData(
+                    name="原始档案", chunks=[{"content": "档案第一段", "chunk_id": "c1"}]
+                ),
+            )
+        )
+        source_ids = ctx.metadata["source_ids"]
+        assert len(source_ids) == 1
+        for key in [*ctx.native_result.entity_ids.values(), *ctx.native_result.fact_ids]:
+            evidence = graph.evidence(key)
+            assert any(
+                item["source"] == source_ids[0] and item["evidence_kind"] == "endorsement"
+                for item in evidence
+            )
+            assert any(item["evidence_kind"] == "quote" for item in evidence)
+            assert "档案第一段" in graph.read_source(key, scope="chunk")
+    finally:
+        graph.shutdown()
+
+
+def test_legacy_source_and_content_roll_back_together():
+    graph = Graph(":memory:")
+
+    def fail(*args):
+        raise RuntimeError("mock extraction failure")
+
+    graph.writer.ask = fail
+    try:
+        with pytest.raises(RuntimeError, match="mock extraction failure"):
+            MCS(graph).ingest(
+                IngestInput(
+                    content="主文抽取将失败",
+                    source=SourceData(name="原始档案", chunks=[{"content": "资料块"}]),
+                )
+            )
+        assert graph.store.rows("SELECT id FROM documents") == []
+        assert graph.store.rows("SELECT obj FROM endorsements") == []
+    finally:
+        graph.shutdown()
+
+
+def test_generalize_is_read_only_and_summary_is_deterministic(tmp_path):
+    graph = Graph(
+        tmp_path / "read.db",
+        llm=provider(lambda _: {"content": "共同主题"}),
+        budget=RequestBudget(counter=counter),
+    )
+    try:
+        assert graph.graph_summary() == ""
+        result = graph.ingest(
+            "甲是组织",
+            data={
+                "entities": [{"id": "a", "name": "甲", "quote": "甲"}],
+                "facts": [],
+                "events": [],
+            },
+        )
+        before = graph.store.db.total_changes
+        assert graph.generalize([result["entities"]["a"], "missing"], "组织") == "共同主题"
+        assert graph.store.db.total_changes == before
+        assert "实体 1" in graph.graph_summary()
+    finally:
+        graph.shutdown()
+    with pytest.raises(MemoryShuttingDown):
+        graph.search("甲")
+    graph.shutdown()  # Idempotent lifecycle for concurrent facade cleanup.
+
+
+def test_legacy_agent_parameters_still_build_native_graph(tmp_path):
+    agent = create_agent(
+        db_path=str(tmp_path / "legacy-agent.db"),
+        llm_provider="deepseek",
+        llm_model="deepseek-chat",
+        llm_api_key="test",
+    )
+    try:
+        assert isinstance(agent.memory, NativeGraph)
+        assert agent.memory.writer.llm is agent.llm
+        assert agent.request_budget.strict is True
+        assert agent.memory.budget is agent.request_budget
+        assert "learn" in agent.dispatch
+    finally:
+        agent.memory.shutdown()

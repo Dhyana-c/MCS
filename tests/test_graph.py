@@ -139,11 +139,6 @@ def test_atomic_rejection_and_legacy_protection(graph, tmp_path):
     db.close()
     with pytest.raises(ValueError):
         Graph(legacy)
-    from mcs.stores.sqlite_store import SQLiteStore
-
-    store = SQLiteStore({"path": str(tmp_path / "test.db")})
-    with pytest.raises(ValueError, match="graph"):
-        store.initialize()
 
 
 def test_output_limit_and_final_payload():
@@ -197,7 +192,9 @@ def test_focus_100_turns_with_restore():
 
 def test_strict_refusal_before_transport():
     calls = []
-    agent = create_agent(":memory:", llm=provider(calls.append))
+    agent = create_agent(
+        ":memory:", llm=provider(calls.append), budget=RequestBudget()
+    )
     assert "预算保护" in agent.chat("test")
     assert not calls
     agent.memory.shutdown()

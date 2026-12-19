@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """《黄金笼》评测数据集（golden_cage_corpus/qa.json）的构建与校验测试。"""
 
 import importlib.util

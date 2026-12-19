@@ -1,28 +1,20 @@
-"""记忆 agent 的工具注册表（可配置工具集）。
+"""MemoryAgent 的可配置工具注册表。
 
-12 个内置工具落成 ``ToolSpec`` 注册表 ``BUILTIN_TOOLS``，替代旧 ``loop.py`` 硬编码的
-``MEMORY_TOOLS`` 列表 + ``_dispatch`` if/elif。其中 5 个导航 / 写入工具（learn / search /
-associate / reason / recall）+ 1 个时间线视图工具（``timeline``，某 universe 事件层按
-时间升序、只读不落图）+ 1 个只读语义判断工具（``generalize``）+
-2 个写图语义重组工具（``split`` / ``merge``，调 MCS LLM 插件产方案 + 执行改图、过守门）+
-2 个跨 universe 工具（``get_cross_universe_edges`` 只读取桥 / ``link_cross_universe`` 建概念桥）+
-1 个原文回溯工具（``read_source``，节点 → 来源 chunk 原文、只读不改图）。
-只读判断工具不改图、不触发写 / 守门 / 裂变；``learn`` / ``split`` / ``merge`` 为写图工具
-（``readonly=False``，排除出只读召回白名单）。工具集经 ``ToolsetConfig`` 启用 / 禁用
-子集、按**工具名**覆盖参数。
-
-**导航 / 判断决策权交给 LLM**（不变）：LLM 决定选哪个工具、哪个种子、哪种模式、哪两个
-节点、对哪几个节点归纳。``handler`` 为纯函数（调 ``MemoryStore`` 原语、返回文本，
-不做 trace / 异常隔离）；timing + try/except + ``ToolCallTrace`` 保留在
-``MemoryAgent._dispatch`` 包装层（见 design D5 / 🟡#3）。
+当前 12 个内置工具覆盖 learn/search/associate/reason/recall/timeline/generalize、
+split/merge、跨 universe 操作和 read_source。工具 handler 只调用当前记忆门面的
+公共操作并返回文本；计时、异常隔离和
+``ToolCallTrace`` 由 ``MemoryAgent._dispatch`` 统一处理。导航、时间线、原文回溯、
+归纳、维护和跨 universe 操作均落到同一个原生 Graph，不存在第二套存储或查询引擎。
+``ToolsetConfig`` 按名称启用子集并覆盖参数，只读工具由 ``readonly`` 明确标识。
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
-from mcs.entities.graph import REALITY_UNIVERSE
+from mcs.stores.graph_store import REALITY as REALITY_UNIVERSE
 
 __all__ = [
     "ToolSpec",
@@ -49,7 +41,7 @@ def _search(memory: Any, args: dict) -> str:
 
 
 def _associate(memory: Any, args: dict) -> str:
-    # limit 从合并 args 取（支持 ToolsetConfig.params 覆盖）；缺省 60（同 MemoryStore.associate）
+    # limit 从合并 args 取（支持 ToolsetConfig.params 覆盖），缺省 60。
     return memory.associate(
         args.get("seed_id", ""),
         limit=args.get("limit", 60),
@@ -57,7 +49,7 @@ def _associate(memory: Any, args: dict) -> str:
 
 
 def _reason(memory: Any, args: dict) -> str:
-    # max_hops 从合并 args 取（支持 ToolsetConfig.params 覆盖）；缺省 6（同 MemoryStore.find_path）
+    # max_hops 从合并 args 取（支持 ToolsetConfig.params 覆盖），缺省 6。
     return memory.find_path(
         args.get("source_id", ""),
         args.get("target_id", ""),
@@ -102,7 +94,7 @@ def _read_source(memory: Any, args: dict) -> str:
 
 @dataclass
 class ToolSpec:
-    """单个工具：对 LLM 暴露的 schema + 分发到 MemoryStore 原语的纯 handler。
+    """单个工具：对 LLM 暴露的 schema + 分发到记忆门面公共操作的纯 handler。
 
     Args:
         name: 工具名（LLM 经 tool calling 引用；也是 dispatch_table / ToolsetConfig

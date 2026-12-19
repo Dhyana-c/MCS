@@ -105,47 +105,25 @@ def test_directory_cli_uses_product_pipeline(tmp_path, monkeypatch, capsys):
     assert '"pending_before": 1' in output and agent.memory.writer.ask.call_count == 2
 
 
-def test_plugin_pipeline_keeps_document_context(monkeypatch):
-    from mcs_agent.memory import MemoryStore
-
-    old = Mock()
-    monkeypatch.setattr("mcs_agent.memory.format_ingest_status", lambda ctx: "ok")
-    store = MemoryStore(lambda: old)
+def test_native_pipeline_keeps_document_context():
+    empty = {"entities": [], "facts": [], "events": []}
+    graph = Graph(
+        ":memory:",
+        llm=provider(lambda _: {"content": json.dumps(empty)}),
+        budget=RequestBudget(counter=counter),
+    )
     try:
-        state = store.ingest_documents([("article", "abcde")], chunk_chars=3)
-        assert state["processed_chunks"] == 2
-        assert [call.kwargs["chunk_id"] for call in old.ingest.call_args_list] == ["0", "1"]
-        assert all(call.kwargs["doc_id"] == "article" for call in old.ingest.call_args_list)
-        old.store.get_node.return_value = Mock(
-            extensions={"source_tracking": {"sources": [{"doc_id": "article"}]}}, content="abc"
+        results = graph.ingest_document("abcde", "article", chunk_chars=3)
+        assert len(results) == 2
+        rows = graph.store.rows(
+            "SELECT doc,chunk FROM documents ORDER BY cast(chunk AS integer)"
         )
-        old.store.get_node.return_value.name = "abc"
-        assert store.rank_sources("abc", ["node"], ["node"]) == (["article"], ["article"])
+        assert [tuple(row) for row in rows] == [("article", "0"), ("article", "1")]
+        source = results[0]["source"]
+        assert graph.rank_sources("abc", [source], [source]) == (["article"], ["article"])
+        assert graph.ingest_document("abcde", "article", chunk_chars=3)[0]["duplicate"]
     finally:
-        store.shutdown()
-
-
-def test_plugin_backfill_requires_matching_hash_and_never_overwrites():
-    import hashlib
-    import sqlite3
-    from types import SimpleNamespace
-
-    from mcs.plugins.preprocess.source_tracking import IdempotencyCheckPlugin
-
-    plugin = IdempotencyCheckPlugin()
-    conn = sqlite3.connect(":memory:")
-    plugin.storage = SimpleNamespace(conn=conn)
-    try:
-        conn.execute("CREATE TABLE document_chunks(doc_id,chunk_id,content_hash,content)")
-        conn.execute(
-            "INSERT INTO document_chunks VALUES('d','0',?,NULL)",
-            (hashlib.sha256(b"original").hexdigest(),),
-        )
-        assert plugin.restore_sources([("d", "0", "wrong")]) == 0
-        assert plugin.restore_sources([("d", "0", "original")]) == 1
-        assert plugin.restore_sources([("d", "0", "original")]) == 0
-    finally:
-        conn.close()
+        graph.shutdown()
 
 
 def test_bounded_finish_uses_legacy_retry(tmp_path):

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """bench.locomo 数据装载与三源合成测试（纯逻辑，不调真实 LLM）。
 
 覆盖：时间戳解析、换名词边界、dia_id 映射、caption 按 dia_id 移植、evidence 按换名
@@ -14,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from bench.locomo.data import (
-    CAPTION_VARIANT_FIELD,
     EXPECTED_CAPTION_COUNT,
     EXPECTED_CATEGORY_COUNTS,
     LoCoMoDataLoader,
@@ -27,7 +25,6 @@ from bench.locomo.data import (
     parse_timestamp,
     strip_audit_tags,
 )
-
 
 # ---------------------------------------------------------------------------
 # 纯函数
@@ -306,7 +303,9 @@ class TestSynthesis:
             if t["dia_id"] == "D1:2":
                 t["text"] = "DIFFERENT TEXT"
                 t["moondream_caption"] = "x"
-        bp = tmp_path / "b.json"; cp = tmp_path / "c.json"; vp = tmp_path / "v.json"
+        bp = tmp_path / "b.json"
+        cp = tmp_path / "c.json"
+        vp = tmp_path / "v.json"
         bp.write_text(json.dumps([base]), encoding="utf-8")
         cp.write_text(json.dumps([cap]), encoding="utf-8")
         vp.write_text(json.dumps([_synthetic_v1()]), encoding="utf-8")
@@ -317,7 +316,9 @@ class TestSynthesis:
     def test_category_drift_raises(self, tmp_path):
         # 类别分布不符 -> validate=True 报错
         base = _synthetic_base()
-        bp = tmp_path / "b.json"; cp = tmp_path / "c.json"; vp = tmp_path / "v.json"
+        bp = tmp_path / "b.json"
+        cp = tmp_path / "c.json"
+        vp = tmp_path / "v.json"
         bp.write_text(json.dumps([base]), encoding="utf-8")
         cp.write_text(json.dumps([_synthetic_caption()]), encoding="utf-8")
         vp.write_text(json.dumps([_synthetic_v1()]), encoding="utf-8")

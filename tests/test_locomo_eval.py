@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """bench.locomo 评测脚本测试（不调真实 LLM；agent / judge 均 mock）。
 
 覆盖：system prompt 构造、对话选择（conv-26 优先）、resume、QA 轨记录 schema、
@@ -11,8 +10,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-
-import pytest
 
 from bench.locomo import scripts as scripts_pkg  # noqa: F401  保证包可 import
 from bench.locomo.data import LoCoMoDoc, LoCoMoQA, LoCoMoSession, LoCoMoTurn
@@ -101,7 +98,7 @@ class TestRunAgentEval:
                 token_budget=100, max_turns=2,
             )
         assert stats["evaluated"] == 3
-        recs = [json.loads(l) for l in (out / f"qa_results_{doc.sample_id}.jsonl").read_text(encoding="utf-8").splitlines()]
+        recs = [json.loads(line) for line in (out / f"qa_results_{doc.sample_id}.jsonl").read_text(encoding="utf-8").splitlines()]
         assert len(recs) == 3
         r0 = recs[0]
         # 记录 schema
@@ -137,7 +134,7 @@ class TestRunAgentEval:
                 token_budget=100, max_turns=2, workers=3,
             )
         assert stats["evaluated"] == 6
-        recs = [json.loads(l) for l in (out / f"qa_results_{doc.sample_id}.jsonl")
+        recs = [json.loads(line) for line in (out / f"qa_results_{doc.sample_id}.jsonl")
                 .read_text(encoding="utf-8").splitlines()]
         assert len(recs) == 6
         assert {r["qid"] for r in recs} == {q.qid for q in doc.qa_list}  # 不重不漏
@@ -192,7 +189,7 @@ class TestRunAgentEval:
                 patch.object(ae, "judge_correct", return_value=True), \
                 patch.object(ae, "_make_mcs", return_value=MagicMock()):
             ae.run_agent_eval(doc, db, out, llm_call=lambda m, t: {}, token_budget=100, max_turns=2)
-        recs = [json.loads(l) for l in (out / f"qa_results_{doc.sample_id}.jsonl").read_text(encoding="utf-8").splitlines()]
+        recs = [json.loads(line) for line in (out / f"qa_results_{doc.sample_id}.jsonl").read_text(encoding="utf-8").splitlines()]
         assert "temporal_accept" in recs[0]  # cat-2 带
         assert "temporal_accept" not in recs[1]  # 非 temporal 不带
 
@@ -208,7 +205,7 @@ class TestRunAgentEval:
 
     def _retrieval_rows(self, out: Path, sample_id: str) -> list[dict]:
         p = out / f"retrieval_results_{sample_id}.jsonl"
-        return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def test_retrieval_rows_only_for_evidence_questions(self, tmp_path):
         """检索副轨：带 evidence 的题各一行；evidence 为空的题 MUST NOT 入轨。"""

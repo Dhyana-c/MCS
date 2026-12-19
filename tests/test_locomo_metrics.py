@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """bench.locomo 评测指标测试（纯函数，无 LLM；judge 单测 patch ``_call_judge_llm``）。"""
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from bench.locomo.metrics import (
     session_recall_at_k,
     temporal_offset_accept,
 )
-
 
 # ---------------------------------------------------------------------------
 # 检索轨 session 级 Recall@k

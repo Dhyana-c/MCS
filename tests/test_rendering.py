@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from mcs.rendering import format_ingest_status
 
-
 _UNSET = object()
 
 

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """bench.locomo 对话式 ingest 建图测试（不调真实 LLM）。
 
 覆盖：会话拼接格式、ingest 调用契约（``work_id`` / ``timestamp`` / ``chunk_id``）、
@@ -8,12 +7,10 @@ resume（db 已存在则跳过）、``work_id``→③b 门控（谈话中的事�
 
 from __future__ import annotations
 
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-
-from mcs.entities.decisions import IngestInput, WorkEventDraft
 
 from bench.locomo.builder import (
     build_all_graphs,
@@ -23,6 +20,9 @@ from bench.locomo.builder import (
     selfcheck_graph,
 )
 from bench.locomo.data import LoCoMoDoc, LoCoMoSession, LoCoMoTurn
+from mcs.core.graph import Graph
+from mcs.core.mcs import MCS
+from mcs.entities.decisions import IngestInput
 
 
 def _session(session_id: int, turns: list[tuple[str, str, str | None]], ts_iso: str = "2023-05-08T13:56:00") -> LoCoMoSession:
@@ -122,16 +122,18 @@ class TestIngestDocSessions:
 
     def test_returns_narrative_event_counts(self):
         mcs = MagicMock()
-        # 每会话抽 2、0 个叙事事件
-        mcs.ingest.side_effect = [MagicMock(work_event_nodes=[1, 2]), MagicMock(work_event_nodes=[])]
+        mcs.ingest.side_effect = [
+            SimpleNamespace(native_result=SimpleNamespace(event_ids=["T1", "T2"])),
+            SimpleNamespace(native_result=SimpleNamespace(event_ids=[])),
+        ]
         counts = ingest_doc_sessions(mcs, _doc())
         assert counts == [2, 0]
 
-    def test_save_full_called_once(self):
+    def test_ingest_does_not_require_legacy_lifecycle(self):
         mcs = MagicMock()
-        mcs.ingest.return_value = MagicMock(work_event_nodes=[])
+        mcs.ingest.return_value = SimpleNamespace(native_result=SimpleNamespace(event_ids=[]))
         ingest_doc_sessions(mcs, _doc())
-        mcs.store.save_full.assert_called_once()
+        assert not mcs.store.method_calls
 
 
 # ---------------------------------------------------------------------------
@@ -155,17 +157,33 @@ class TestBuildLocomoGraphResume:
         db.write_bytes(b"")
         with patch("bench.locomo.builder._make_mcs") as mk:
             fake = MagicMock()
-            fake.ingest.return_value = MagicMock(work_event_nodes=[])
+            fake.ingest.return_value = SimpleNamespace(native_result=SimpleNamespace(event_ids=[]))
             mk.return_value = fake
             stats = build_locomo_graph(doc, db_dir=tmp_path, force=True)
         assert stats["skipped"] is False
         mk.assert_called_once()
+        fake.shutdown.assert_called_once()
+
+    def test_force_refuses_legacy_plugin_db(self, tmp_path):
+        import sqlite3
+
+        doc = _doc()
+        db = tmp_path / f"locomo_{doc.sample_id}.db"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE nodes(node_class TEXT)")
+        conn.execute("CREATE TABLE edges(id TEXT)")
+        conn.close()
+        with patch("bench.locomo.builder._make_mcs") as mk:
+            with pytest.raises(ValueError, match="Refusing to delete"):
+                build_locomo_graph(doc, db_dir=tmp_path, force=True)
+        assert db.exists()
+        mk.assert_not_called()
 
     def test_builds_when_absent(self, tmp_path):
         doc = _doc()
         with patch("bench.locomo.builder._make_mcs") as mk:
             fake = MagicMock()
-            fake.ingest.return_value = MagicMock(work_event_nodes=[MagicMock()])
+            fake.ingest.return_value = SimpleNamespace(native_result=SimpleNamespace(event_ids=["T1"]))
             mk.return_value = fake
             stats = build_locomo_graph(doc, db_dir=tmp_path)
         assert stats["skipped"] is False
@@ -178,7 +196,7 @@ def test_build_all_graphs_pilot_first(tmp_path):
     docs = [_doc("conv-30"), _doc("conv-26"), _doc("conv-41")]
     with patch("bench.locomo.builder._make_mcs") as mk:
         fake = MagicMock()
-        fake.ingest.return_value = MagicMock(work_event_nodes=[])
+        fake.ingest.return_value = SimpleNamespace(native_result=SimpleNamespace(event_ids=[]))
         mk.return_value = fake
         stats = build_all_graphs(docs, db_dir=tmp_path, sample_ids={"conv-30", "conv-26"})
     # conv-26 试点排最前
@@ -186,65 +204,84 @@ def test_build_all_graphs_pilot_first(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# work_id → ③b 门控（mcs_with_mock_llm，验证双轨事件不变量）
+# Native events: one validated extraction, explicit universe and evidence.
 # ---------------------------------------------------------------------------
 
 
-class TestWorkEventGating:
-    def test_work_id_triggers_extract_work_events(self, mcs_with_mock_llm, mock_llm):
-        mock_llm.call_log.clear()
-        mcs_with_mock_llm.ingest(
-            IngestInput(content="Sarah went to a support group yesterday.",
-                        work_id="conv-26", timestamp="2023-05-08T13:56:00")
-        )
-        purposes = [c["purpose"] for c in mock_llm.call_log]
-        assert "extract_work_events" in purposes  # work_id 非空 → ③b 触发
+@pytest.fixture
+def native_mcs():
+    mcs = MCS(Graph(":memory:"))
+    text = "Sarah went to a support group yesterday."
+    data = {
+        "entities": [
+            {"id": "s", "name": "Sarah", "quote": "Sarah"},
+            {"id": "g", "name": "support group", "quote": "support group"},
+        ],
+        "facts": [],
+        "events": [
+            {
+                "text": text,
+                "refs": ["s", "g"],
+                "quote": text,
+                "time": "yesterday",
+                "date": None,
+            }
+        ],
+    }
+    mcs.graph.writer.ask = Mock(return_value=data)
+    yield mcs
+    mcs.shutdown()
 
-    def test_no_work_id_skips_extract_work_events(self, mcs_with_mock_llm, mock_llm):
-        mock_llm.call_log.clear()
-        mcs_with_mock_llm.ingest("Sarah went to a support group yesterday.")  # 无 work_id
-        purposes = [c["purpose"] for c in mock_llm.call_log]
-        assert "extract_work_events" not in purposes  # 无 work_id → ③b 不触发
 
-    def test_dual_track_universes(self, mcs_with_mock_llm, mock_llm):
-        # 让 ③b 产 1 条叙事事件
-        mock_llm.set_response(
-            "extract_work_events",
-            [WorkEventDraft(name="Sarah 去互助会", content="Sarah attended a support group.",
-                            narr_timestamp="2023-05-07", participants=["Sarah"])],
+class TestNativeEventUniverse:
+    def test_work_id_places_native_events_in_work_universe(self, native_mcs):
+        ctx = native_mcs.ingest(
+            IngestInput(
+                content="Sarah went to a support group yesterday.",
+                work_id="conv-26",
+                timestamp="2023-05-08T13:56:00",
+            )
         )
-        ctx = mcs_with_mock_llm.ingest(
-            IngestInput(content="Sarah went to a support group yesterday.",
-                        work_id="conv-26", timestamp="2023-05-08T13:56:00")
+        assert ctx.native_result.universe == "conv-26"
+        rows = native_mcs.store.rows("SELECT universe FROM active_events")
+        assert len(rows) == 2  # Extracted event + explicit structured event.
+        assert {row[0] for row in rows} == {"conv-26"}
+
+    def test_no_work_id_uses_reality_universe(self, native_mcs):
+        ctx = native_mcs.ingest("Sarah went to a support group yesterday.")
+        assert ctx.native_result.universe == "__reality__"
+        rows = native_mcs.store.rows("SELECT universe FROM active_events")
+        assert {row[0] for row in rows} == {"__reality__"}
+
+    def test_events_share_atomic_source_evidence(self, native_mcs):
+        ctx = native_mcs.ingest(
+            IngestInput(content="Sarah went to a support group yesterday.", work_id="conv-26")
         )
-        # 当下事件（摄入行为）落 __reality__
-        assert ctx.event_node.universe == "__reality__"
-        # 谈话中的事件（③b）落对话 universe
-        assert len(ctx.work_event_nodes) >= 1
-        for ev in ctx.work_event_nodes:
-            assert ev.universe == "conv-26"
-            assert ev.node_class == "事件"
+        result = ctx.native_result
+        for key in [*result.event_ids, result.structured_event_id]:
+            evidence = native_mcs.graph.evidence(key)
+            assert len(evidence) == 1
+            assert evidence[0]["source"] == result.source_id
 
 
 class TestSelfcheckGraph:
-    def test_reports_narrative_and_ingest_counts(self, mcs_with_mock_llm, mock_llm):
-        # 2 条叙事事件：一条 ISO（可排序）、一条 "yesterday"（不可排序）
-        mock_llm.set_response("extract_work_events", [
-            WorkEventDraft(name="e1", content="c1", narr_timestamp="2023-05-07", participants=[]),
-            WorkEventDraft(name="e2", content="c2", narr_timestamp="yesterday", participants=[]),
-        ])
-        mcs_with_mock_llm.ingest(IngestInput(
-            content="Sarah went to a group yesterday.",
-            work_id="conv-26", timestamp="2023-05-08T13:56:00"))
-        sc = selfcheck_graph(mcs_with_mock_llm, "conv-26")
+    def test_reports_narrative_and_ingest_counts(self, native_mcs):
+        native_mcs.ingest(
+            IngestInput(
+                content="Sarah went to a support group yesterday.",
+                work_id="conv-26",
+                timestamp="2023-05-08T13:56:00",
+            )
+        )
+        sc = selfcheck_graph(native_mcs, "conv-26")
         assert sc["narrative_events"] == 2
-        assert sc["ingest_events"] == 1  # 当下事件落 __reality__
-        assert sc["sortable_ratio"] == 0.5  # 仅 ISO 那条可排序
-        assert set(sc["timestamp_samples"]) == {"2023-05-07", "yesterday"}  # 形态抽样供人工核对
+        assert sc["ingest_events"] == 0
+        assert sc["sortable_ratio"] == 0.5
+        assert set(sc["timestamp_samples"]) == {"2023-05-08T13:56:00", "yesterday"}
         assert sc["universe_ok"] is True
 
-    def test_empty_graph_safe(self, mcs_with_mock_llm):
-        sc = selfcheck_graph(mcs_with_mock_llm, "conv-empty")
+    def test_empty_graph_safe(self, native_mcs):
+        sc = selfcheck_graph(native_mcs, "conv-empty")
         assert sc["narrative_events"] == 0
         assert sc["sortable_ratio"] == 0.0
         assert sc["universe_ok"] is True

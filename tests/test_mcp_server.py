@@ -6,7 +6,7 @@
   shutdown——此时 mcs_mcp 是被测对象、agent 是 collaborator 替身（非「mock 启动服务」）。
 - **构造期早失败**：测 ``_llm_config_from_mcs`` 反推（无 LLM / provider 不支持 / 多歧义 / write_llm 消歧）。
 - **B 类**（真实 agent loop）：``CallableAgentLLM``（项目内置注入适配器）+ 真实 ``MemoryAgent`` +
-  最小 ``MemoryStore`` 测 implicit termination 链路（不 mock 掉 agent）。
+  最小 ``原生记忆门面`` 测 implicit termination 链路（不 mock 掉 agent）。
 
 ``build_fastmcp`` + ``call_tool`` / ``list_tools`` 做传输层 smoke（内存、无需真实 stdio）。
 """
@@ -18,21 +18,21 @@ from typing import Any
 
 import pytest
 
+from mcs.core.graph import Graph
 from mcs.entities.config import MCSConfig
 from mcs_mcp.server import (
     MCPServer,
-    _McpConfigError,
     _llm_config_from_mcs,
+    _McpConfigError,
     build_fastmcp,
     main,
 )
-
 
 # ── A 类 collaborator 替身 ─────────────────────────────────────────────────
 
 
 class _FakeMemory:
-    """MemoryStore 替身：``learn`` 返固定串、``shutdown`` 记录调用。"""
+    """原生记忆门面 替身：``learn`` 返固定串、``shutdown`` 记录调用。"""
 
     def __init__(
         self,
@@ -144,6 +144,21 @@ def test_run_ingest_delegates_to_memory_learn():
     out = server.run_ingest("some text")
     assert out == "已写入：3 个概念"
     assert mem.learn_calls == ["some text"]
+
+
+def test_run_ingest_real_graph_returns_legacy_status():
+    graph = Graph(":memory:")
+    graph.writer.ask = lambda *args: {
+        "entities": [{"id": "a", "name": "张三", "quote": "张三"}],
+        "facts": [],
+        "events": [],
+    }
+    try:
+        server = MCPServer.from_agent(_FakeAgent(memory=graph))
+        result = server.run_ingest("张三")
+        assert result == "已写入：抽取概念 1、新增/合并节点 +1、persisted=yes"
+    finally:
+        graph.shutdown()
 
 
 def test_run_ingest_passes_work_id_to_learn():
@@ -291,34 +306,19 @@ def test_single_candidate_no_warn_when_write_llm_empty(caplog):
 # ── B 类：真实 MemoryAgent + CallableAgentLLM 链路（不 mock agent loop） ────
 
 
-class _MinimalFakeStore:
-    def get_graph_meta(self, key: str) -> str:
-        return ""
-
-
-class _MinimalFakeMCS:
-    """仅支持 graph_summary 调用链的最小 MCS（implicit termination 不调其他原语）。"""
-
-    def __init__(self) -> None:
-        self.store = _MinimalFakeStore()
-
-    def shutdown(self) -> None:
-        pass
-
-
 def test_query_implicit_termination_via_real_loop():
     """B 类：脚本化 LLM 首轮无 tool_calls → 真实 MemoryAgent 直接答复 → run_query 透传。
 
     验证 mcs_mcp 走真实 agent loop（``CallableAgentLLM`` 注入、非 mock 掉 agent）。
     memory 用最小 fake（implicit termination 不调 search/learn 等原语，仅需 graph_summary）。
     """
+    from mcs import Graph
     from mcs_agent.loop import MemoryAgent
-    from mcs_agent.memory import MemoryStore
 
     def llm_call(messages, tools):
         return {"content": "real-agent final answer", "tool_calls": []}
 
-    memory = MemoryStore(build_fn=lambda: _MinimalFakeMCS())
+    memory = Graph(":memory:")
     try:
         agent = MemoryAgent(memory, llm_call, max_turns=4)
         server = MCPServer.from_agent(agent)
@@ -407,66 +407,32 @@ def test_core_imports_unaffected_by_missing_mcp_and_yaml():
 # ── 核心修复针对性测试（mcp-via-agent D6 / D7） ─────────────────────────────
 
 
-def test_memory_store_init_failure_shuts_down_executor(monkeypatch):
-    """``MemoryStore.__init__`` 的 build_fn 抛 → 异常传播 + ``executor.shutdown(wait=False)`` 被调。
-
-    防构造失败时 worker + executor 无引用靠 GC 泄漏（mcp-via-agent D6）。build_fn 在 worker
-    内抛是构造失败最高频路径（坏 yaml / 坏 sqlite path）。
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from mcs_agent.memory import MemoryStore
-
-    shutdown_calls: list[dict] = []
-    orig_shutdown = ThreadPoolExecutor.shutdown
-
-    def tracking_shutdown(self, *args, **kwargs):
-        shutdown_calls.append({"args": args, "kwargs": kwargs})
-        return orig_shutdown(self, *args, **kwargs)
-
-    monkeypatch.setattr(ThreadPoolExecutor, "shutdown", tracking_shutdown)
-
-    def boom():
-        raise RuntimeError("build failed")
-
-    with pytest.raises(RuntimeError, match="build failed"):
-        MemoryStore(boom)
-    # 兜底调了 executor.shutdown(wait=False)——worker + executor 被释放
-    assert any(c["kwargs"].get("wait") is False for c in shutdown_calls)
-
-
-def test_builder_build_step3_failure_shuts_down_memory(monkeypatch, tmp_path):
-    """``AgentBuilder.build`` 步骤 3（构造 backend）抛 → ``memory.shutdown()`` 被调（防泄漏，D6）。
-
-    monkeypatch ``AGENT_LLM_REGISTRY`` 注入构造即抛的 backend 类，断言异常传播且已建的
-    MemoryStore 被 shutdown（不靠 GC）。
-    """
+def test_builder_agent_failure_shuts_down_graph(monkeypatch, tmp_path):
+    """Graph 建成后 agent 组装失败，必须立即关闭原生 Store。"""
     from mcs_agent import builder as builder_mod
     from mcs_agent.builder import create_agent
 
-    class _BoomBackend:
-        def __init__(self, *a, **k):
-            raise RuntimeError("backend construction failed")
+    class _BoomAgent:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("agent construction failed")
 
-    monkeypatch.setitem(builder_mod.AGENT_LLM_REGISTRY, "deepseek", _BoomBackend)
-
+    monkeypatch.setattr(builder_mod, "MemoryAgent", _BoomAgent)
     shutdown_calls = [0]
-    orig = builder_mod.MemoryStore.shutdown
+    original = builder_mod.Graph.shutdown
 
     def tracking_shutdown(self):
         shutdown_calls[0] += 1
-        return orig(self)
+        return original(self)
 
-    monkeypatch.setattr(builder_mod.MemoryStore, "shutdown", tracking_shutdown)
-
-    with pytest.raises(RuntimeError, match="backend construction failed"):
+    monkeypatch.setattr(builder_mod.Graph, "shutdown", tracking_shutdown)
+    with pytest.raises(RuntimeError, match="agent construction failed"):
         create_agent(
             db_path=str(tmp_path / "t.db"),
             llm_provider="deepseek",
             llm_model="m",
             llm_api_key="k",
         )
-    assert shutdown_calls[0] == 1  # 步骤 3 失败 → memory.shutdown 被调一次
+    assert shutdown_calls[0] == 1
 
 
 def test_openai_adapter_get_client_lock_prevents_double_init(monkeypatch):

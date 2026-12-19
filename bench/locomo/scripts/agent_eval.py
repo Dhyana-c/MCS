@@ -1,3 +1,4 @@
+# ruff: noqa: E402 -- direct script execution installs the project root first.
 """LoCoMo agent 评测（QA 轨 + 检索副轨，D5/D6/D7）。
 
 **同一套图、同一次跑服务两轨**（语料与问题统一用 V2 人名）：
@@ -31,9 +32,10 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 _BENCH = Path(__file__).resolve().parent.parent  # bench/locomo
 _ROOT = _BENCH.parents[1]
@@ -87,19 +89,26 @@ class LoCoMoCapturingMemory(CapturingMemory):
     与基类同样：单题独占一个实例（借还池），``reset()`` 后 ``records`` 只属本题。
     """
 
-    def _do_timeline(self, universe: str, limit: int) -> str:
-        text = super()._do_timeline(universe, limit)
-        ids = _ID_MARKER_RE.findall(text)
-        nodes = [n for n in self._mcs.store.get_nodes(ids) if n is not None] if ids else []
-        self.records.append({"tool": "timeline", "args": {"universe": universe},
-                             "nodes": nodes})
+    def timeline(self, universe: str, limit: int = 0) -> str:
+        text = self._graph.timeline(universe=universe, limit=limit or 100)
+        self.records.append(
+            {
+                "tool": "timeline",
+                "args": {"universe": universe, "limit": limit},
+                "nodes": self.capture(text),
+            }
+        )
         return text
 
-    def _do_read_source(self, node_id: str) -> str:
-        text = super()._do_read_source(node_id)
-        node = self._mcs.store.get_node(node_id)
-        self.records.append({"tool": "read_source", "args": {"node_id": node_id},
-                             "nodes": [node] if node is not None else []})
+    def read_source(self, node_id: str) -> str:
+        text = self._graph.read_source(node_id)
+        self.records.append(
+            {
+                "tool": "read_source",
+                "args": {"node_id": node_id},
+                "nodes": self.observations([node_id]) + self.capture(text),
+            }
+        )
         return text
 
 
@@ -213,11 +222,10 @@ def run_agent_eval(
     v2（32K+按轮折叠2）折叠掉早期检索细节 multi-hop -17.9pt；v3（32K+不按轮折叠）上下
     文攒超预算触发**兜底链全量折叠（含近轮）**，agent 盲转、中途正确率崩到 31%。
 
-    ``workers > 1`` 时线程池并发逐题，**每 worker 一个独立 MemoryStore**（对象池借还）：
-    QA 工具集全只读，SQLite 多连接并发读安全；工具执行内嵌的管线 LLM 调用
-    （select_facts 等）是每题耗时大头，若共享单 MemoryStore 会挤在其单 worker 队列里
-    串行（实测加速比只有 ~2×）——独立 store 才能把串行段打散、并发收益近线性。
-    结果写入加锁；熔断为**全局失败计数**（并发下无"连续"语义）。
+    ``workers > 1`` 时线程池并发逐题，**每 worker 一个独立的原生 MCS/Graph 连接**
+    （对象池借还）。QA 工具集只读，SQLite 使用独立连接并发读；结果写入加锁，熔断采用
+    **全局失败计数**（并发下无“连续”语义）。每个对象只由借到它的线程独占，避免检索
+    触达记录和 Agent 轨迹跨题串联。
     """
     if not db_path.exists():
         raise SystemExit(f"未找到图库 {db_path}（先跑建图）")
@@ -264,7 +272,7 @@ def run_agent_eval(
     sys_prompt = build_query_system_prompt(doc)
 
     def _eval_one(q: LoCoMoQA) -> dict[str, Any]:
-        """评一题：从池借独立 MemoryStore + 独立 agent/traces（线程安全）。
+        """评一题：从池借独立原生记忆门面 + 独立 agent/traces（线程安全）。
 
         store 在 get / put 之间为本线程独占，``reset()`` + ``touched_nodes()`` 都在
         这段内完成——检索轨记录只含本题触达，无跨题 / 跨线程串味。

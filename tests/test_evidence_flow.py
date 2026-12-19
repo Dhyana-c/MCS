@@ -163,36 +163,6 @@ def test_quality_is_independent_of_answers(g):
     assert not connected([{1}, set()])
 
 
-def test_plugin_read_source_keeps_chunk_coordinates_across_worker():
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from mcs_agent.memory import MemoryStore
-
-    backend = Mock()
-    sources = [dict(doc_id="company", chunk_id=str(i)) for i in range(2)]
-    backend.store.get_node.return_value = SimpleNamespace(
-        name="company", content="factory", extensions={"source_tracking": {"sources": sources}}
-    )
-    backend.store.conn.execute.return_value.fetchone.side_effect = [
-        ("x" * 1800,),
-        ("[id:fake] text",),
-    ]
-    store = MemoryStore(lambda: backend)
-    try:
-        assert store.source_candidates(["real"], "factory", "")[0]["source"] == "real"
-        with provenance.capture() as obs:
-            text = store.read_source("real")
-        assert obs.ids == ["real", "real"]
-        assert [s["chunk"] for s in obs.spans] == ["0", "1"]
-        assert [text[s["offset"] : s["offset"] + s["end"]] for s in obs.spans] == [
-            "x" * 1500,
-            "[id:fake] text",
-        ]
-    finally:
-        store.shutdown()
-
-
 def test_replay_ranks_only_candidates_and_only_pins_reads(g):
     from bench.multihop_rag.replay_sources import paired, replay
 
@@ -212,9 +182,19 @@ def test_replay_ranks_only_candidates_and_only_pins_reads(g):
         evidence={"R1": "[id:fake]"},
     )
     assert replay(g.store.db, row) == ["second", "first"]
-    row["observations"]["R2"] = dict(tool="read_source", ids=ids[:1], spans=[dict(source=ids[0])])
-    row["evidence"]["R2"] = "original"
+    with provenance.capture() as observed:
+        original = g.read_source(ids[0])
+    row["observations"]["R2"] = dict(
+        tool="read_source", ids=ids[:1], spans=observed.spans
+    )
+    row["evidence"]["R2"] = original
     assert replay(g.store.db, row) == ["first", "second"]
+    for field, value in (("digest", "bad"), ("version", "stale"), ("start", -1)):
+        invalid = dict(observed.spans[0])
+        invalid[field] = value
+        row["observations"]["R2"]["spans"] = [invalid]
+        assert replay(g.store.db, row) == ["second", "first"]
+        assert row["replay_validation"] == {"schema": 1, "rejected_spans": 1}
     old = dict(gold=["second"], type="comparison_query", ranked=["first"])
     new = dict(old, ranked=["first", "second"])
     assert paired([(old, new)], "ranked", "ranked")["all_hit"]["ci95"] == [1, 1]

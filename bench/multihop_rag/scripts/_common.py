@@ -119,36 +119,15 @@ def load_graph(
 
 
 def health_check(mcs, token_budget: int) -> None:
-    """打印 dual-edge 体检（节点 / 边 / 不变量 / 重复事实边）。"""
-    from collections import Counter
+    """Print native structural diagnostics and bounded-neighborhood pressure."""
+    from mcs.diagnostics.graph_quality import diagnose_graph
 
-    from mcs.core.token_budget import TokenBudget
-
-    store = mcs.store
-    nodes = store.get_all_nodes()
-    edges = store.get_all_edges()
-    assoc = [e for e in edges if e.type == "关联"]
-    mutex = [e for e in edges if e.type == "互斥"]
-    classes: dict[str, int] = {}
-    for n in nodes:
-        classes[n.node_class] = classes.get(n.node_class, 0) + 1
-    print("\n" + "=" * 60 + "\n统一图模型 体检\n" + "=" * 60)
+    report = diagnose_graph(mcs.store)
+    print("\n" + "=" * 60 + "\nNative Graph 体检\n" + "=" * 60)
+    report.print_summary()
+    violations = len(mcs.pressure())
     print(
-        f"节点 {len(nodes)} {classes}  边 {len(edges)}"
-        f"（关联 {len(assoc)} / 互斥 {len(mutex)}）"
+        f"有界邻域预算 view_bytes={token_budget}: "
+        f"{'✓ 全过' if not violations else f'⚠ {violations} 个待维护中心'}"
     )
-    tb = TokenBudget(token_budget)
-    viol = sum(
-        1
-        for n in nodes
-        if tb.estimate_node(n)
-        + sum(tb.estimate_node(k) for k in store.get_out_hierarchy(n.id))
-        > tb.T
-    )
-    print(f"fanout 口径不变量 ≤ T={token_budget}: {'✓ 全过' if not viol else f'⚠ {viol} 违反'}")
-    dup = sum(
-        v - 1
-        for v in Counter((e.source_id, e.target_id) for e in assoc).values()
-        if v > 1
-    )
-    print(f"重复关联边: {dup}")
+    print("重复关联边: 0（adjacency 主键保证）")

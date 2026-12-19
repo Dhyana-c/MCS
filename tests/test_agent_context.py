@@ -16,7 +16,6 @@ from mcs_agent.context import CONTEXT_MANAGEMENT_PROMPT
 from mcs_agent.loop import LANGUAGE_FOLLOW_PROMPT, MemoryAgent
 from mcs_agent.trace import ChatTrace
 
-
 # === fakes ===
 
 

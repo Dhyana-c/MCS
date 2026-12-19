@@ -8,7 +8,7 @@ design D8）。本函数保留为薄别名，返回旧口径 ``llm_call(messages
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 from mcs_agent.llms.openai import OpenAIAgentLLM
 

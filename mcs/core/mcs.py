@@ -1,244 +1,145 @@
-"""MCS 顶层编排器 — 瘦门面设计。
-
-MCS 类只暴露双管线（writer/reader）和定向插件管理，不再持有 Config 或执行初始化逻辑。
-所有组装工作由 Builder 一次 build() 完成。
-
-参见 openspec/specs/mcs-builder/spec.md "MCS 类双 PluginManager 架构"。
-"""
+"""Legacy MCS facade backed exclusively by the native :class:`Graph`."""
 
 from __future__ import annotations
 
-import logging
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any
 
-if TYPE_CHECKING:
-    from mcs.core.plugin import Plugin
-    from mcs.core.plugin_manager import PluginManager
-    from mcs.core.query_engine import QueryEngine
-    from mcs.core.store import StoreInterface
-    from mcs.core.write_pipeline import WritePipeline
-    from mcs.entities.decisions import IngestInput
-
-logger = logging.getLogger(__name__)
+from mcs.core.contracts import WriteContext
+from mcs.core.graph import Graph
+from mcs.entities.decisions import IngestInput
+from mcs.stores.graph_store import REALITY
 
 
 class MCS:
-    """顶层编排器 — 瘦门面。
+    """Keep the established facade while delegating all behavior to one Graph."""
 
-    只暴露双管线和定向插件管理。所有初始化由 Builder 完成，
-    构造后即可直接使用 ingest() 和 query()。
-    """
+    def __init__(self, graph: Graph):
+        self._graph = graph
+        # The native store is intentionally exposed for diagnostics and migration.
+        self.store = graph.store
 
-    def __init__(
-        self,
-        write_pipeline: "WritePipeline",
-        query_engine: "QueryEngine",
-        store: "StoreInterface",
-        write_manager: "PluginManager",
-        read_manager: "PluginManager",
-    ):
-        """构造 MCS 实例。
+    @property
+    def graph(self) -> Graph:
+        return self._graph
 
-        Args:
-            write_pipeline: 已组装好的写入管线
-            query_engine: 已组装好的查询引擎
-            store: 存储实例
-            write_manager: 写入侧插件管理器
-            read_manager: 读取侧插件管理器
+    def __getattr__(self, name: str) -> Any:
+        # Native query, evidence, revision and lifecycle methods remain available
+        # through the old aggregate without maintaining forwarding duplicates.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._graph, name)
+
+    def ingest(self, data: str | IngestInput, **metadata: Any) -> Any:
+        """Return a WriteContext-shaped result containing a native CommitResult.
+
+        No legacy Node objects are manufactured. Native source/entity/fact/event
+        identifiers live in ``ctx.native_result`` and ``metadata['native_result']``.
         """
-        self.write_pipeline = write_pipeline
-        self.query_engine = query_engine
-        self.store = store
-        self.write_manager = write_manager
-        self.read_manager = read_manager
+        from mcs.core.provenance import manifest
 
-    # === 公共 API ===
+        if isinstance(data, str):
+            data = IngestInput(content=data)
+        if not isinstance(data, IngestInput):
+            raise TypeError("ingest expects text or IngestInput")
+        merged = {**data.metadata, **metadata}
+        universe = data.work_id or REALITY
+        doc = merged.get("doc_id", merged.get("doc"))
+        chunk = str(merged.get("chunk_id", merged.get("chunk", "0")))
+        version = merged.get("version")
+        kwargs = {"doc": doc, "chunk": chunk}
+        if version is not None:
+            original, versioned_doc = manifest(
+                self._graph.store, data.content, doc, universe, version, [data.content]
+            )
+            kwargs.update(doc=versioned_doc, location=(original, 0))
 
-    def ingest(self, data: str | "IngestInput", **metadata: Any) -> Any:
-        """执行写入管线。返回最终的 WriteContext。
-
-        入参接受 ``str | IngestInput``（``str`` 经兼容垫片归一化为
-        ``IngestInput(content=text)``，老调用零改动）。
-        """
-        return self.write_pipeline.ingest(data, **metadata)
-
-    def run_compaction(self, changed_nodes: list[Any]) -> None:
-        """public 守门入口：转发 ``write_pipeline.run_compaction``，供外部图手术
-        （如 agent 层 ``split`` / ``merge`` 工具）改图后过守门、保核心不变量。
-
-        ingest 内部阶段⑥仍直接走 ``write_pipeline._run_compaction``；本方法仅为
-        外部图手术暴露入口。``changed_nodes`` 为本次手术新建 / 修改的节点列表。
-        """
-        self.write_pipeline.run_compaction(changed_nodes)
-
-    # === 维护 ===
-
-    def run_maintenance(self, force: bool = False) -> list[str]:
-        """执行后台维护扫描（去重 / 压缩 / 摘要等）。
-
-        遍历两个 PluginManager 中所有 ``MAINTENANCE`` 类型插件，
-        仅执行 ``should_run()`` 返回 True 的那些。当 ``force=True``
-        时忽略 ``should_run()`` 全部执行。
-
-        返回实际执行的插件名称列表。
-
-        触发时机建议：
-        - 写入后（ingest 返回后）
-        - 定时器（外部调度器控制频率和算力预算）
-        - 手动（force=True 强制全扫）
-
-        维护插件的算力预算由插件自身控制（如 DedupMaintenance
-        通过 token_budget 参数守门；FanoutReducerPlugin 由
-        should_run 判断是否触发）。
-        """
-        from mcs.core.plugin import PluginType
-
-        ran: list[str] = []
-        seen_names: set[str] = set()
-
-        # read-repair deferred 收敛：纯查询不 ingest 场景下，read-repair 合并产物
-        # 层级超 T 时挂入 ``store.pending_compaction_nodes``（QueryEngine._try_read_repair
-        # 写）。维护入口先消费它——走 write_pipeline 压缩链（fanout_reducer）收敛，
-        # 与 ingest 阶段⑥同路径（spec unified-graph-schema「超 T 挂起交写/维护」）。
-        # pending 为空时跳过（不调 run_compaction，省一次 should_run 扫描）。
-        pending = getattr(self.store, "pending_compaction_nodes", None)
-        if pending:
-            try:
-                self.write_pipeline.run_compaction([])
-                ran.append("read_repair_deferred")
-            except Exception:
-                logger.error(
-                    "消费 read-repair deferred 失败，已跳过（其余维护插件继续）",
-                    exc_info=True,
+        endorsements = []
+        if data.source is not None:
+            if data.source.target_ids:
+                raise NotImplementedError(
+                    "Legacy source endorsement targets have no native equivalent; "
+                    "ingest evidence-backed facts instead"
+                )
+            chunks = data.source.chunks or [{"content": data.source.name}]
+            for index, item in enumerate(chunks):
+                content = item.get("content", "")
+                if not content.strip():
+                    continue
+                endorsements.append(
+                    {
+                        "content": content,
+                        "doc": data.source.name,
+                        "chunk": str(item.get("chunk_id", index)),
+                    }
                 )
 
-        for manager in (self.write_manager, self.read_manager):
-            for plugin in manager.get_all(PluginType.MAINTENANCE):
-                if plugin.get_name() in seen_names:
-                    continue
-                seen_names.add(plugin.get_name())
-                if force or plugin.should_run():
-                    try:
-                        plugin.execute(store=self.store)
-                        ran.append(plugin.get_name())
-                    except Exception:
-                        logger.error(
-                            "维护插件 %s 执行失败，已跳过（其余插件继续）",
-                            plugin.get_name(),
-                            exc_info=True,
-                        )
-        return ran
+        result = self._graph.commit_structured(
+            data.content,
+            timestamp=data.timestamp,
+            work_id=data.work_id,
+            event_name=data.event_name,
+            endorsements=endorsements,
+            **kwargs,
+        )
+        context = WriteContext(
+            user_input=data.content,
+            processed=data.content,
+            persisted=True,
+            metadata=merged,
+            target_universe=universe,
+        )
+        context.native_result = result
+        context.metadata["native_result"] = result
+        context.metadata["source_ids"] = result.raw_result.get("endorsement_sources", [])
+        return context
 
-    # === 插件注册/注销 ===
+    def run_compaction(self, changed_nodes: list[Any]) -> dict:
+        """Apply native bounded maintenance to changed native IDs or legacy shapes."""
+        centers = {getattr(node, "id", node) for node in changed_nodes}
+        return self._graph.maintain(apply=True, centers=centers)
 
-    def register_plugin(self, plugin: "Plugin", target: Literal["writer", "reader"]) -> None:
-        """向指定管线注册插件。
+    def run_maintenance(self, force: bool = False) -> dict:
+        """Dry-run by default; ``force=True`` explicitly authorizes paid review."""
+        return self._graph.maintain(apply=force)
 
-        Args:
-            plugin: 插件实例
-            target: 目标管线，"writer" 或 "reader"
-        """
-        if target == "writer":
-            self.write_manager.register(plugin)
-        else:
-            self.read_manager.register(plugin)
+    @staticmethod
+    def _plugin_removed(*args, **kwargs):
+        raise NotImplementedError(
+            "Legacy runtime plugins were removed from the single Graph core. "
+            "Use native Graph configuration or a source-backed revision proposal."
+        )
 
-    def register_shared_plugin(self, plugin: "Plugin") -> None:
-        """将同一插件实例注册到 write_manager 和 read_manager 两侧。
+    register_plugin = _plugin_removed
+    register_shared_plugin = _plugin_removed
+    unregister_plugin = _plugin_removed
+    get_plugin = _plugin_removed
 
-        用于测试中注入 mock LLM 等场景。同一插件实例注册到不同 manager
-        不会触发 ValueError（跨 manager 的同名注册是允许的）。
-        """
-        self.write_manager.register(plugin)
-        self.read_manager.register(plugin)
+    @property
+    def write_pipeline(self):
+        self._plugin_removed()
 
-    def unregister_plugin(self, name: str, target: Literal["writer", "reader"]) -> bool:
-        """从指定管线注销插件。
+    @property
+    def query_engine(self):
+        self._plugin_removed()
 
-        Args:
-            name: 插件名称
-            target: 目标管线，"writer" 或 "reader"
+    @property
+    def write_manager(self):
+        self._plugin_removed()
 
-        Returns:
-            True 如果成功移除，False 如果插件不存在
-        """
-        if target == "writer":
-            return self.write_manager.unregister(name)
-        else:
-            return self.read_manager.unregister(name)
-
-    def get_plugin(self, name: str) -> "Plugin | None":
-        """按名称查找插件实例（优先从 write_manager 查找）。"""
-        plugin = self.write_manager.get_by_name(name)
-        if plugin is not None:
-            return plugin
-        return self.read_manager.get_by_name(name)
-
-    # === 可视化 ===
+    @property
+    def read_manager(self):
+        self._plugin_removed()
 
     def show(self) -> str:
-        """以 Markdown 流程图展示写管线 + 读侧插件清单。
-
-        读查询编排已退役（见 ``retire-framework-query-pipeline``）——不再有 Reader Pipeline
-        5 阶段 mermaid；``read_manager`` 仍列出（ENTRY/TRIM/INDEX/LLM 等导航/遍历插件可观测）。
-        """
-        lines = []
-
-        # Writer Pipeline
-        lines.append("## Writer Pipeline\n")
-        lines.append("```mermaid")
-        lines.append("flowchart TD")
-        lines.append("    A[① Preprocess] --> B[② Related Nodes]")
-        lines.append("    B --> C[③ Extract Concepts]")
-        lines.append("    C --> D[④ Judge Relations]")
-        lines.append("    D --> E[⑤ Apply Decisions]")
-        lines.append("    E --> F[⑥ Compaction]")
-        lines.append("    F --> G[⑦ Auto Persist]")
-        lines.append("```\n")
-
-        # Writer plugins
-        write_plugins = self._format_plugins(self.write_manager)
-        if write_plugins:
-            lines.append(f"**Plugins:** {', '.join(write_plugins)}\n")
-        else:
-            lines.append("**Plugins:** (none)\n")
-
-        # Read plugins（read_manager 仍持有 ENTRY/TRIM/INDEX/LLM 等导航/遍历插件）
-        lines.append("## Read Plugins\n")
-        read_plugins = self._format_plugins(self.read_manager)
-        if read_plugins:
-            lines.append(f"**Plugins:** {', '.join(read_plugins)}\n")
-        else:
-            lines.append("**Plugins:** (none)\n")
-
-        return "\n".join(lines)
-
-    def _format_plugins(self, manager: "PluginManager") -> list[str]:
-        """格式化插件列表为 name(type) 形式。"""
-        from mcs.core.plugin import PluginType
-
-        result = []
-        for name, plugin in manager._plugins.items():
-            ptype = plugin.get_type().value
-            result.append(f"{name}({ptype})")
-        return result
-
-    # === 生命周期 ===
+        return """## Native Graph
+```mermaid
+flowchart TD
+    A[原文与结构化输入] --> B[Writer 校验与原子提交]
+    B --> C[实体 / 事实 / 事件 / 来源]
+    C --> D[search / associate / timeline / read_source]
+    C --> E[propose / maintain / revisions]
+```
+"""
 
     def shutdown(self) -> None:
-        """关闭所有插件和存储，共享插件只 shutdown 一次。"""
-        # 收集所有插件实例（去重，因为共享插件在两个 manager 中是同一实例）
-        all_plugins: dict[str, Plugin] = {}
-        for name, plugin in self.write_manager._plugins.items():
-            all_plugins[name] = plugin
-        for name, plugin in self.read_manager._plugins.items():
-            if name not in all_plugins:
-                all_plugins[name] = plugin
-
-        # 按顺序 shutdown（每个插件只一次）
-        for plugin in all_plugins.values():
-            plugin.shutdown()
-
-        # 关闭 Store
-        if hasattr(self.store, "shutdown"):
-            self.store.shutdown()
+        self._graph.shutdown()

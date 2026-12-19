@@ -121,6 +121,47 @@ def test_entity_merge_split_and_rollback(g):
     assert not g.store.rows("PRAGMA foreign_key_check")
 
 
+def test_merge_and_undo_preserve_endorsements(g):
+    first = g.ingest(
+        "甲",
+        data={
+            "entities": [{"id": "a", "name": "甲", "quote": "甲"}],
+            "facts": [],
+            "events": [],
+        },
+        endorsements=[{"content": "原始档案", "doc": "档案", "chunk": "0"}],
+    )
+    second = g.ingest(
+        "乙",
+        data={
+            "entities": [{"id": "b", "name": "乙", "quote": "乙"}],
+            "facts": [],
+            "events": [],
+        },
+    )
+    old = first["entities"]["a"]
+    new = second["entities"]["b"]
+    endorsed = first["endorsement_sources"][0]
+    revision = g.revisions.propose(
+        new,
+        "merge",
+        {"other": old},
+        [first["source"], second["source"]],
+        "same entity",
+    )
+    assert g.revisions.review(revision) == "applied"
+    assert g.store.rows("SELECT source FROM endorsements WHERE obj=?", old) == []
+    assert [r[0] for r in g.store.rows("SELECT source FROM endorsements WHERE obj=?", new)] == [
+        endorsed
+    ]
+
+    g.revisions.undo(revision)
+    assert [r[0] for r in g.store.rows("SELECT source FROM endorsements WHERE obj=?", old)] == [
+        endorsed
+    ]
+    assert g.store.rows("SELECT source FROM endorsements WHERE obj=?", new) == []
+
+
 def test_agent_revises_from_live_refs_and_replays(tmp_path):
     traces = []
     log = tmp_path / "trace.db"

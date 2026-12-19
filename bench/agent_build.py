@@ -9,8 +9,8 @@
    可用；``timestamp`` 用文档自带时间（保持语料内时间语义）。
 
 守护栏：agent 未调 ``learn`` 的文档在 chat 结束后强制补写（记 ``forced=True``），
-保证语料完整性——agent 的自主性体现在写入决策与修图（search 复查、merge/split 收口），
-不允许静默丢文档。断点续跑：按 ``document_chunks`` 里已入库的 doc_id 跳过。
+保证语料完整性——agent 可决定何时写入并用 ``search`` 复查，不允许静默丢文档。
+每次原生写入同步提交；断点续跑按 ``documents`` 中已入库的 doc 跳过。
 """
 
 from __future__ import annotations
@@ -19,30 +19,26 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from bench.multihop_rag.builder import _make_mcs
+from bench.native_memory import NativeMemory
 from mcs.entities.decisions import IngestInput
 from mcs.rendering import format_ingest_status
 from mcs_agent.llm import make_openai_llm_call
 from mcs_agent.loop import MemoryAgent
-from mcs_agent.memory import MemoryStore
 from mcs_agent.tools import ToolsetConfig
 from mcs_agent.trace import ChatTrace
 
 logger = logging.getLogger(__name__)
 
-BUILD_TOOLS = ["learn", "search", "merge", "split"]
+BUILD_TOOLS = ["learn", "search"]
 
 
-class BuildMemory(MemoryStore):
-    """建图用 MemoryStore：learn 写入钉死的文档原文并注入 doc 级溯源。
-
-    评测侧包装（production 零改动）：``set_scene`` 钉住当前文档后，``_do_learn``
-    忽略 LLM 传入的 text，把原文经 ``mcs.ingest(IngestInput, doc_id=...)`` 入图
-    （worker 线程内执行）。同文档重复 learn 直接返回已写入提示（幂等）。
-    """
+class BuildMemory(NativeMemory):
+    """Pin each benchmark document's original text and native source coordinates."""
 
     def __init__(self, build_fn: Callable[[], Any]) -> None:
         super().__init__(build_fn)
@@ -53,14 +49,14 @@ class BuildMemory(MemoryStore):
         self.learn_calls = 0
 
     def set_scene(self, doc_id: str, text: str, timestamp: str) -> None:
-        """钉住当前文档（chat 前调用；chat 返回后才会换文档，无竞态）。"""
         self._scene_doc = doc_id
         self._scene_text = text
         self._scene_ts = timestamp
         self.scene_written = False
         self.learn_calls = 0
 
-    def _do_learn(self, text: str, work_id: str | None = None) -> str:  # noqa: ARG002（钉死文档原文，忽略 LLM 转述 / work_id——golden_cage 现实语料）
+    def learn(self, text: str, work_id: str | None = None) -> str:
+        del text, work_id  # The model cannot replace or truncate the pinned original.
         self.learn_calls += 1
         if self.scene_written:
             return f"[已写入] 「{self._scene_doc}」本轮已入图，无需重复 learn。"
@@ -73,21 +69,23 @@ class BuildMemory(MemoryStore):
         self.scene_written = True
         return format_ingest_status(wctx)
 
-    def save_full(self) -> None:
-        """全量持久化（worker 线程内执行，反映守门重组的边删除/重挂）。"""
-        self._submit(lambda: self._mcs.store.save_full())
-
 
 def built_titles(db: Path) -> set[str]:
-    """已入库文档 title（断点续跑口径，与 multihop `_built_titles` 一致）。"""
-    if not db.exists():
+    """Read native document titles without creating or modifying the database."""
+    if not db.exists() or not db.stat().st_size:
         return set()
-    conn = sqlite3.connect(str(db))
+    from mcs.stores.graph_store import storage_layout
+
+    layout = storage_layout(db)
+    if layout == "plugin":
+        raise ValueError("Legacy benchmark database; migrate it before resuming")
+    if layout is None:
+        return set()
+    uri = db.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
     try:
-        rows = conn.execute("SELECT DISTINCT doc_id FROM document_chunks").fetchall()
+        rows = conn.execute("SELECT DISTINCT doc FROM documents").fetchall()
         return {r[0] for r in rows}
-    except sqlite3.OperationalError:  # 空库尚无 document_chunks 表
-        return set()
     finally:
         conn.close()
 
@@ -203,17 +201,9 @@ def agent_build_graph(
                 print(f"  进度 {i}/{len(todo)}  用时 {el/60:.1f}min  "
                       f"均 {el/max(1,i):.0f}s/文档  强制补写 {forced}  "
                       f"预计剩 {el/max(1,i)*(len(todo)-i)/60:.0f}min", flush=True)
-            if i % save_every == 0:
-                try:
-                    memory.save_full()
-                except Exception:
-                    logger.warning("save_full 失败 @doc %d，继续", i)
+            _ = save_every  # Retained CLI compatibility; native writes commit per document.
     finally:
         fh.close()
-        try:
-            memory.save_full()
-        except Exception:
-            logger.warning("最终 save_full 失败")
         memory.shutdown()
 
     stats = {"total": len(items), "written": written, "forced": forced,

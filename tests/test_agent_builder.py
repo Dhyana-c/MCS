@@ -1,6 +1,6 @@
 """构造体系测试：AgentBuilder / create_agent / AgentConfig（不连真实 LLM API）。
 
-build() 只构造 MemoryStore（建 SQLite）+ LLM backend 实例（不调 API），故无需真实 key。
+build() 只构造原生 Graph（建 SQLite）+ LLM backend 实例（不调 API），故无需真实 key。
 """
 
 from __future__ import annotations
@@ -11,10 +11,13 @@ import tempfile
 import pytest
 import yaml
 
+from mcs import Graph
 from mcs.entities.config import MCSConfig
 from mcs_agent.builder import AgentBuilder, AgentConfig, LLMConfig, create_agent
+from mcs_agent.graph_tools import PROMPT
 from mcs_agent.llms import OpenAIAgentLLM
-from mcs_agent.tools import BUILTIN_TOOLS, ToolsetConfig
+from mcs_agent.loop import MemoryAgent
+from mcs_agent.tools import ToolsetConfig
 
 
 @pytest.fixture
@@ -50,12 +53,43 @@ def test_missing_graph_source_raises():
 
 
 def test_unknown_provider_raises():
-    cfg = AgentConfig(llm=LLMConfig(provider="openai", model="m", api_key="k"), db_path="x.db")
+    cfg = AgentConfig(llm=LLMConfig(provider="unknown", model="m", api_key="k"), db_path="x.db")
     with pytest.raises(ValueError, match="未知 LLM provider"):
         AgentBuilder(cfg).build()
 
 
-# === 统一 llm 喂 agent + MCS（plugin key 防护的核心断言） ===
+def test_openai_provider_builds_native_graph(tmp_db):
+    agent = create_agent(
+        db_path=tmp_db, llm_provider="openai", llm_model="gpt-test", llm_api_key="k"
+    )
+    try:
+        assert isinstance(agent.memory, Graph)
+        assert isinstance(agent.memory.writer.llm, OpenAIAgentLLM)
+        assert agent.memory.writer.llm.base_url == "https://api.openai.com/v1"
+    finally:
+        agent.memory.shutdown()
+
+
+# === 统一 llm 喂 agent + Graph（后端配置的核心断言） ===
+
+
+def test_direct_memory_agent_uses_native_tools_and_prompt():
+    graph = Graph(":memory:")
+    try:
+        agent = MemoryAgent(graph, lambda *_: {})
+        assert {"split", "merge", "get_cross_universe_edges", "link_cross_universe"}.isdisjoint(
+            agent.dispatch
+        )
+        assert "events_for" in agent.dispatch
+        assert PROMPT in agent.system_prompt
+        search = next(s["function"] for s in agent.schemas if s["function"]["name"] == "search")
+        assert search["parameters"]["properties"]["mode"]["enum"] == [
+            "keyword",
+            "vector",
+            "hybrid",
+        ]
+    finally:
+        graph.shutdown()
 
 
 def test_factory_unified_llm_reaches_mcs_plugin(tmp_db):
@@ -65,12 +99,14 @@ def test_factory_unified_llm_reaches_mcs_plugin(tmp_db):
         db_path=tmp_db, llm_provider="deepseek", llm_model="deepseek-chat", llm_api_key="sk-real"
     )
     try:
-        plugin = agent.memory._mcs.write_manager._plugins["deepseek_llm"]
+        plugin = agent.memory.writer.llm
         assert plugin.api_key == "sk-real"
         assert plugin.model == "deepseek-chat"
         assert plugin.base_url == "https://api.deepseek.com"  # provider 默认 base_url 填充
-        assert set(agent.dispatch) == set(BUILTIN_TOOLS)
-        assert len(agent.schemas) == len(BUILTIN_TOOLS)
+        expected = {"search", "associate", "reason", "timeline", "recall", "read_source", "learn", "events_for"}
+        assert set(agent.dispatch) == expected
+        assert len(agent.schemas) == len(expected)
+        assert PROMPT in agent.system_prompt
     finally:
         agent.memory.shutdown()
 
@@ -94,7 +130,7 @@ def test_factory_custom_base_url(tmp_db):
         db_path=tmp_db, llm_provider="deepseek", llm_model="m", llm_api_key="k", llm_base_url="http://my:8080/v1"
     )
     try:
-        plugin = agent.memory._mcs.write_manager._plugins["deepseek_llm"]
+        plugin = agent.memory.writer.llm
         assert plugin.base_url == "http://my:8080/v1"  # 用户 base_url 覆盖默认
     finally:
         agent.memory.shutdown()
@@ -122,7 +158,7 @@ def test_claude_auth_token_sown_into_mcs(tmp_db):
         llm_api_key="sk", llm_auth_token="bt",
     )
     try:
-        cl = agent.memory._mcs.write_manager._plugins["claude_llm"]
+        cl = agent.memory.writer.llm
         assert cl.auth_token == "bt"  # auth_token 同源种入 MCS（claude_llm auth_token 优先）
     finally:
         agent.memory.shutdown()
@@ -146,13 +182,13 @@ def test_claude_agent_backend_uses_auth_token(tmp_db):
 
 
 def test_db_path_rebuild_existing(tmp_db):
-    """同 db_path 二次 build 不崩（SQLiteStore 自动加载已有数据，非空重建）。"""
+    """同 db_path 二次 build 直接重开同一个原生 Graph。"""
     a1 = create_agent(db_path=tmp_db, llm_provider="deepseek", llm_model="m", llm_api_key="k")
     a1.memory.shutdown()
     a2 = create_agent(db_path=tmp_db, llm_provider="deepseek", llm_model="m", llm_api_key="k")
     try:
-        assert a2.memory._mcs is not None
-        assert a2.memory._mcs.store is not None
+        assert isinstance(a2.memory, Graph)
+        assert a2.memory.store is not None
     finally:
         a2.memory.shutdown()
 
@@ -178,11 +214,12 @@ def test_from_file_unified_llm_reaches_mcs(tmp_path, tmp_db):
     )
     agent = AgentBuilder(AgentConfig.from_file(agent_yaml)).build()
     try:
-        plugin = agent.memory._mcs.write_manager._plugins["deepseek_llm"]
+        plugin = agent.memory.writer.llm
         assert plugin.api_key == "sk-yaml"
         assert plugin.model == "deepseek-chat"
-        assert set(agent.dispatch) == set(BUILTIN_TOOLS)
-        assert len(agent.schemas) == len(BUILTIN_TOOLS)
+        expected = {"search", "associate", "reason", "timeline", "recall", "read_source", "learn", "events_for"}
+        assert set(agent.dispatch) == expected
+        assert len(agent.schemas) == len(expected)
     finally:
         agent.memory.shutdown()
 
@@ -236,9 +273,10 @@ def test_mcs_config_escape_split_source(tmp_db):
     try:
         # agent chat 后端取自统一 llm（deepseek → OpenAIAgentLLM）
         assert isinstance(agent.llm, OpenAIAgentLLM)
-        # MCS 侧取自 mcs_config（claude_llm 在、deepseek_llm 不在）
-        plugins = agent.memory._mcs.write_manager._plugins
-        assert "claude_llm" in plugins
-        assert "deepseek_llm" not in plugins
+        # Graph 写入后端取自 mcs_config，agent chat 后端保持 deepseek。
+        from mcs_agent.llms import AnthropicAgentLLM
+
+        assert isinstance(agent.memory.writer.llm, AnthropicAgentLLM)
+        assert agent.memory.writer.llm is not agent.llm
     finally:
         agent.memory.shutdown()

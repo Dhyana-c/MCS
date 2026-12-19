@@ -1,132 +1,77 @@
-"""wiki_example.py — 演示使用 existing_context 的多轮查询。
-
-展示调用层（如 RAG/agent）如何通过将上一轮结果作为
-``existing_context`` 传回来保留跨轮上下文，使第二轮查询
-不必再支付种子定位的开销。
-
-默认以 mock 模式运行；设置 ``MCS_LLM_MODE=real`` 使用 DeepSeek。
-"""
+"""演示原生 Graph 的文档分块、连续检索和有向路径查询。"""
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 _root = Path(__file__).resolve().parent.parent
 if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
-
-def _load_dotenv() -> None:
-    """从项目根目录的 ``.env`` 文件加载 ``DEEPSEEK_API_KEY`` 等。"""
-    env_path = _root / ".env"
-    if not env_path.exists():
-        return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
-_load_dotenv()
-
-from mcs import MCS, MCSConfig  # noqa: E402
-from mcs.entities.decisions import ConceptDraft, Decision  # noqa: E402
+from mcs import MCS, Graph, MCSConfig, RequestBudget  # noqa: E402
+from mcs.stores.graph_store import norm  # noqa: E402
 
 WIKI_CHUNKS = [
     {
         "doc_id": "ai-wiki",
         "chunk_id": "ch1",
         "section_title": "1. 人工智能",
-        "text": "人工智能是一门研究让机器表现出类似人类智能的学科。",
+        "text": "人工智能是一门研究机器智能的学科。",
+        "names": ["人工智能", "机器智能"],
     },
     {
         "doc_id": "ai-wiki",
         "chunk_id": "ch2",
         "section_title": "2. 机器学习",
-        "text": "机器学习是人工智能的一个子领域，研究如何让计算机从数据中学习。",
+        "text": "机器学习是人工智能的一个子领域。",
+        "names": ["机器学习", "人工智能"],
     },
     {
         "doc_id": "ai-wiki",
         "chunk_id": "ch3",
         "section_title": "3. 深度学习",
-        "text": "深度学习是机器学习的一个分支，使用多层神经网络。",
+        "text": "深度学习是机器学习的一个分支。",
+        "names": ["深度学习", "机器学习"],
     },
 ]
 
 
 def build_mock_mcs() -> MCS:
-    from mcs.core.builder import MCSBuilder
-    from mcs.entities.config import MCSConfig
-    from tests.conftest import MockLLM
+    mcs = MCS(Graph(":memory:"))
+    responses = {
+        chunk["text"]: {
+            "entities": [
+                {"id": f"e{i}", "name": name, "quote": name}
+                for i, name in enumerate(chunk["names"])
+            ],
+            "facts": [{"text": chunk["text"], "refs": ["e0", "e1"], "quote": chunk["text"]}],
+            "events": [],
+        }
+        for chunk in WIKI_CHUNKS
+    }
+    mcs.graph.writer.llm = SimpleNamespace(model="deterministic-example")
+    mcs.graph.writer.ask = lambda _system, text: copy.deepcopy(responses[text])
 
-    config = MCSConfig(
-        mode="example_mock",
-        token_budget=8000,
-        max_rounds=2,
-        max_accumulated_nodes=20,
-        shared_plugins=["summary"],
-        write_plugins=[],
-        read_plugins=[
-            "alias_index",
-            "alias_entry",
-            "hub_fallback",
-            "priority_trim",
-        ],
-        write_llm="mock_llm",
-        read_llm="mock_llm",
-    )
+    def resolve(data, universe, anchored=None):
+        """Reuse exact names in this scripted fixture, never in production code."""
+        matches = dict(anchored or {})
+        for item in data["entities"]:
+            if item["id"] in matches:
+                continue
+            rows = mcs.graph.store.rows(
+                "SELECT entity FROM aliases WHERE universe=? AND name=? LIMIT 2",
+                universe,
+                norm(item["name"]),
+            )
+            if len(rows) == 1:
+                matches[item["id"]] = rows[0][0]
+        return matches, {}
 
-    mock_llm = MockLLM()
-
-    counter = {"i": 0}
-    drafts = [
-        ConceptDraft(name="人工智能", content="研究让机器表现智能的学科。"),
-        ConceptDraft(name="机器学习", content="让计算机从数据中学习的领域。"),
-        ConceptDraft(name="深度学习", content="使用多层神经网络的机器学习方法。"),
-    ]
-
-    def _extract(_nodes_in, _free_args):
-        d = drafts[counter["i"] % len(drafts)]
-        counter["i"] += 1
-        return [d]
-
-    def _judge(_nodes_in, _free_args):
-        idx = (counter["i"] - 1) % len(drafts)
-        return [Decision(action="create", concept=drafts[idx], edges_to=[])]
-
-    mock_llm.set_response("extract_concepts", _extract)
-    mock_llm.set_response("judge_relations", _judge)
-    mock_llm.set_response("decide_directions", [])
-
-    # 使用 Builder 构建 MCS
-    from mcs.presets import get_phase1_plugin_registry
-
-    registry = get_phase1_plugin_registry()
-    registry["mock_llm"] = MockLLM
-
-    class _MockBuilder(MCSBuilder):
-        def __init__(self, config, mock_llm):
-            super().__init__(config)
-            self._mock_llm = mock_llm
-            self._registry = registry
-
-        def get_plugin_class(self, name: str):
-            return self._registry.get(name)
-
-    builder = _MockBuilder(config, mock_llm)
-    mcs = builder.build()
-
-    # 使用脚本化的 mock_llm
-    mcs.unregister_plugin("mock_llm", target="writer")
-    mcs.unregister_plugin("mock_llm", target="reader")
-    mcs.register_shared_plugin(mock_llm)
-
+    mcs.graph.writer.resolve = resolve
     return mcs
 
 
@@ -136,48 +81,42 @@ def build_real_mcs() -> MCS:
     api_key = os.environ.get("DEEPSEEK_API_KEY", "")
     if not api_key:
         raise SystemExit("DEEPSEEK_API_KEY env var not set; cannot run real mode.")
-    model = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
     config = MCSConfig.knowledge_graph(write_llm="deepseek", read_llm="deepseek")
-    config.plugin_configs.setdefault("deepseek_llm", {}).update(
-        {"api_key": api_key, "model": model}
-    )
-    config.plugin_configs.setdefault("sqlite_storage", {})["path"] = ":memory:"
-    print(f"  (using DeepSeek model={model})")
-    builder = Phase1Builder(config)
-    return builder.build()
+    config.plugin_configs["deepseek_llm"] = {
+        "api_key": api_key,
+        "model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
+    }
+    config.plugin_configs["sqlite_storage"] = {"path": ":memory:"}
+    return Phase1Builder(config, budget=RequestBudget(strict=False)).build()
 
 
 def main() -> None:
     mode = os.environ.get("MCS_LLM_MODE", "mock").lower()
     print(f"== MCS wiki_example demo (mode={mode}) ==")
+    mcs = build_real_mcs() if mode == "real" else build_mock_mcs()
+    ids: dict[str, str] = {}
+    try:
+        print(f"\n-- Ingesting {len(WIKI_CHUNKS)} chunks --")
+        for chunk in WIKI_CHUNKS:
+            ctx = mcs.ingest(
+                chunk["text"],
+                doc_id=chunk["doc_id"],
+                chunk_id=chunk["chunk_id"],
+                section_title=chunk["section_title"],
+            )
+            result = ctx.native_result
+            ids[chunk["names"][0]] = result.entity_ids["e0"]
+            print(f"  {chunk['chunk_id']}: source={result.source_id} entities={result.entity_ids}")
 
-    if mode == "real":
-        mcs = build_real_mcs()
-    else:
-        mcs = build_mock_mcs()
+        for turn, query in [("Turn 1", "机器学习"), ("Turn 2", "深度学习")]:
+            print(f"\n-- {turn}: native search {query!r} --")
+            print(mcs.search(query, mode="keyword"))
 
-    print(f"\n-- Ingesting {len(WIKI_CHUNKS)} chunks --")
-    for chunk in WIKI_CHUNKS:
-        ctx = mcs.ingest(
-            chunk["text"],
-            doc_id=chunk["doc_id"],
-            chunk_id=chunk["chunk_id"],
-            section_title=chunk["section_title"],
-        )
-        names = [n.name for n in ctx.changed]
-        print(f"  {chunk['chunk_id']}: {names}")
-
-    # 读查询由记忆 agent 驱动（见 mcs_agent，agent 自持工作集处理多轮延续）；
-    # 框架侧最低层入口是 locate_seeds（jieba 切词 + 字面匹配名 / 别名）→ List[Node]。
-    for turn, q in [("Turn 1", "什么是机器学习？"),
-                    ("Turn 2", "它和深度学习什么关系？")]:
-        print(f"\n-- {turn}: {q!r} --")
-        nodes = mcs.query_engine.locate_seeds(q) or []
-        print(f"  → {len(nodes)} seed nodes")
-        for n in nodes:
-            print(f"    - {n.name}")
-
-    mcs.shutdown()
+        if "机器学习" in ids and "深度学习" in ids:
+            print("\n-- Directed relationship path --")
+            print(mcs.find_path(ids["机器学习"], ids["深度学习"]))
+    finally:
+        mcs.shutdown()
 
 
 if __name__ == "__main__":

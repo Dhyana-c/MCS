@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from mcs.entities.graph import CLASS_CONCEPT, CLASS_EVENT, CLASS_SOURCE
+from mcs.entities.graph import CLASS_CONCEPT
 
 ActionType = Literal["merge", "create", "no_op"]
 

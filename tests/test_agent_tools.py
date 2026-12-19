@@ -6,8 +6,7 @@ mock LLM（脚本化 callable）+ fake memory，不依赖真实 API / 真实 MCS
 from __future__ import annotations
 
 from mcs_agent.loop import MemoryAgent
-from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolSpec, ToolsetConfig, build_toolset
-
+from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, ToolSpec, build_toolset
 
 # === ToolSpec / BUILTIN_TOOLS / MEMORY_TOOLS 别名 ===
 
@@ -49,7 +48,6 @@ def test_docstring_tool_count_matches_reality():
     import re as _re
 
     from mcs_agent import loop as _loop
-    from mcs_agent import memory as _memory
     from mcs_agent import tools as _tools
 
     expected = len(BUILTIN_TOOLS)  # 当前 12
@@ -60,13 +58,6 @@ def test_docstring_tool_count_matches_reality():
     assert m is not None, "tools.py 模块 docstring 缺「N 个内置工具」计数"
     assert int(m.group(1)) == expected, f"tools.py docstring 计数 {m.group(1)} != 实际 {expected}"
     assert "read_source" in tools_doc, "tools.py docstring 明细漏 read_source"
-
-    # MemoryStore 类 docstring：含「N 个原语」、且明细列了 read_source
-    store_doc = _memory.MemoryStore.__doc__ or ""
-    m2 = _re.search(r"(\d+) 个原语", store_doc)
-    assert m2 is not None, "MemoryStore docstring 缺「N 个原语」计数"
-    assert int(m2.group(1)) == expected, f"memory.py docstring 计数 {m2.group(1)} != 实际 {expected}"
-    assert "read_source" in store_doc, "MemoryStore docstring 明细漏 read_source"
 
     # MemoryAgent / loop.py：tools=None 注释与 enabled docstring 应含正确计数
     loop_blob = _loop.__doc__ or ""
@@ -279,12 +270,8 @@ def test_learn_handler_passes_work_id():
 
 
 def test_retired_arbitration_is_unavailable_even_with_legacy_config():
-    from mcs.prompts import DEFAULT_PROMPTS
     from mcs_agent.loop import DEFAULT_SYSTEM_PROMPT
-    from mcs_agent.memory import MemoryStore
 
-    assert "adjudicate" not in DEFAULT_PROMPTS
-    assert not hasattr(MemoryStore, "arbitrate")
     assert "arbitrate" not in DEFAULT_SYSTEM_PROMPT
     cfg = ToolsetConfig(enabled=["arbitrate", "timeline", "recall"])
     agent = MemoryAgent(object(), lambda *_: {}, tools=cfg)

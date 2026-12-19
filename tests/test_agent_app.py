@@ -172,7 +172,12 @@ def test_app_import_without_fastapi_gives_friendly_hint():
         "    print('IMPORT_ERROR::' + str(e))\n"
     )
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
     )
     out = result.stdout
     assert "IMPORT_ERROR::" in out, (

@@ -11,10 +11,13 @@ import types
 import pytest
 
 from mcs_agent.llms import AGENT_LLM_REGISTRY, PROVIDER_TO_MCS_LLM, CallableAgentLLM, OpenAIAgentLLM
-from mcs_agent.llms.anthropic import AnthropicAgentLLM, _openai_tools_to_anthropic, _openai_to_anthropic
+from mcs_agent.llms.anthropic import (
+    AnthropicAgentLLM,
+    _openai_to_anthropic,
+    _openai_tools_to_anthropic,
+)
 from mcs_agent.llms.base import AgentLLMInterface, AssistantMessage
 from mcs_agent.trace import LLMCallTrace
-
 
 # === AssistantMessage ===
 

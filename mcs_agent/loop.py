@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from mcs.core.errors import MemoryShuttingDown
 from mcs.core.request_budget import BudgetError, RequestBudget
 from mcs_agent.attention import IDS
 from mcs_agent.context import (
@@ -33,7 +34,6 @@ from mcs_agent.context import (
 )
 from mcs_agent.focus import bounded_chat, run_focus
 from mcs_agent.llms import AgentLLMInterface, CallableAgentLLM
-from mcs_agent.memory import MemoryShuttingDown
 from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, build_toolset
 from mcs_agent.trace import ChatTrace, LLMCallTrace, ToolCallTrace
 
@@ -129,7 +129,7 @@ class MemoryAgent:
     """ReAct 记忆 agent。LLM 经 tool calling 调导航工具探索记忆图。
 
     Args:
-        memory: 暴露 learn/search/associate/find_path/recall/generalize 的对象（通常是 ``MemoryStore``）。
+        memory: 暴露 learn/search/associate/find_path/recall/generalize 的对象（通常是 ``Graph``）。
         llm: ``(messages, tools) -> dict`` 裸 callable（自动包 ``CallableAgentLLM``）或 ``AgentLLMInterface`` 后端。
         tools: 工具集配置（启用子集 / 覆盖参数）；None = 全部 12 个内置工具。
         system_prompt: 系统提示词。
@@ -167,15 +167,21 @@ class MemoryAgent:
         self.llm: AgentLLMInterface = (
             llm if isinstance(llm, AgentLLMInterface) else CallableAgentLLM(llm)
         )
-        # 工具集：build_toolset 产 (schemas_for_llm, dispatch)；tools=None → 全 12 内置
+        self.request_budget = request_budget
         self.schemas, self.dispatch = build_toolset(BUILTIN_TOOLS, tools)
-        self.system_prompt = (
-            _default_system_prompt(set(self.dispatch)) if system_prompt is None else system_prompt
-        )
+        from mcs.core.graph import Graph
+
+        if isinstance(memory, Graph):
+            from mcs_agent.graph_tools import configure_graph_tools, graph_prompt
+
+            configure_graph_tools(self, tools or ToolsetConfig())
+            default_prompt = graph_prompt(set(self.dispatch))
+        else:
+            default_prompt = _default_system_prompt(set(self.dispatch))
+        self.system_prompt = default_prompt if system_prompt is None else system_prompt
         self.max_turns = max_turns
         self.summary_budget = summary_budget
         self.on_trace = on_trace
-        self.request_budget = request_budget
         self.evidence_guidance = evidence_guidance
         self.context_budget = context_budget
         self.fold_after_turns = fold_after_turns

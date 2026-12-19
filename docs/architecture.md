@@ -1,8 +1,6 @@
-# MCS 架构总览
+# MCS 架构总览（历史实现）
 
-> 本文档是 MCS 的**理解性文档**，解释"为什么"和"怎么理解"。契约性定义（SHALL/MUST）见
-> `openspec/specs/` 下的 capability spec；**完整、权威的图模型与算法设计见
-> [graph-model-design.md](graph-model-design.md)**。本文不与二者逐字重复，只给系统级的全景。
+> 本页记录旧插件架构，保留原图和章节供查阅。当前设计见[核心理念](concepts.md)、[图模型](graph.md)和[多跳检索](retrieval.md)。
 
 ## 系统定位
 
@@ -271,7 +269,7 @@ tests/        # 测试套件
 
 ## 进一步阅读
 
-- [graph-model-design.md](graph-model-design.md) — 完整、权威的图模型与核心算法设计
+- [graph-model-design.md](graph-model-design.md) — 旧图模型与核心算法设计
 - [getting-started.md](getting-started.md) — 5 分钟上手
 - [plugin-system.md](plugin-system.md) — 13 类插件逐一说明 + 自定义插件开发
 - [api-reference.md](api-reference.md) — 公开方法 / 数据类 / Builder / MCP 工具

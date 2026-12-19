@@ -118,12 +118,19 @@ def manifest(store, text, name, universe, version, parts):
 
 def evidence(store, node_id, limit=5, offset=0):
     if node_id.startswith("S"):
-        base = "SELECT id AS source,0 AS start,length(body) AS end FROM documents WHERE id=?"
+        base = "SELECT id AS source,0 AS start,length(body) AS end,'document' AS kind FROM documents WHERE id=?"
     else:
-        base = "SELECT source,start,end FROM evidence WHERE obj=?"
+        # Endorsements are whole-document provenance, not exact extraction quotes.
+        # Keep them separate from the evidence table used by resolver/ranking queries.
+        base = """SELECT source,start,end,kind FROM (
+              SELECT obj,source,start,end,'quote' AS kind FROM evidence
+              UNION ALL
+              SELECT e.obj,e.source,0,length(d.body),'endorsement' AS kind
+              FROM endorsements e JOIN documents d ON d.id=e.source
+          ) WHERE obj=?"""
     rows = store.rows(
         f"""SELECT d.id,d.doc,d.chunk,d.body,e.start,e.end,
-              o.id,o.name,o.version,o.hash,l.pos,d.hash
+              o.id,o.name,o.version,o.hash,l.pos,d.hash,e.kind
           FROM ({base}) e JOIN documents d ON d.id=e.source
           LEFT JOIN source_locations l ON l.source=d.id LEFT JOIN originals o ON o.id=l.original
           ORDER BY d.doc,l.pos,d.id,e.start,e.end LIMIT ? OFFSET ?""",
@@ -132,13 +139,14 @@ def evidence(store, node_id, limit=5, offset=0):
         offset,
     )
     result = []
-    for key, doc, chunk, body, a, b, oid, name, version, sha, pos, local_sha in rows:
+    for key, doc, chunk, body, a, b, oid, name, version, sha, pos, local_sha, kind in rows:
         if not 0 <= a < b <= len(body) or hashlib.sha256(body.encode()).hexdigest() != local_sha:
             raise ValueError("Corrupt source or evidence range")
         quote = body[a:b]
         result.append(
             dict(
                 source=key,
+                evidence_kind=kind,
                 source_runs=[
                     r[0]
                     for r in store.rows(

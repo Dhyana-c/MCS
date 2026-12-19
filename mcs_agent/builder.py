@@ -23,17 +23,14 @@ from mcs.core.graph import Graph
 from mcs.core.index import Embedding
 from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
-from mcs.presets import Phase1Builder, create_mcs
+from mcs.presets import Phase1Builder
 from mcs.stores.graph_store import storage_layout
-from mcs_agent.graph_tools import PROMPT, configure_graph_tools
 from mcs_agent.llms import (
     AGENT_LLM_REGISTRY,
-    PROVIDER_TO_MCS_LLM,
     AgentLLMInterface,
     OpenAIAgentLLM,
 )
 from mcs_agent.loop import MemoryAgent
-from mcs_agent.memory import MemoryStore
 from mcs_agent.tools import ToolsetConfig
 from mcs_agent.trace import ChatTrace
 
@@ -86,7 +83,7 @@ class AgentConfig:
             tool-calling 救不了）。
         mcs_config: 完整 MCSConfig（逃逸口，优先；自带 MCS LLM）。与 db_path 同给则覆盖其
             sqlite path。
-        db_path: 存储路径（统一 llm 走 create_mcs 时用；加载已有 db 数据由 SQLiteStore 自动完成）。
+        db_path: 原生 Graph SQLite 路径；已有原生库直接打开，旧库须先一次性迁移。
         tools: 工具集配置（启用子集 / 覆盖参数）；默认启用全部内置工具。
         max_turns: 单次 chat 最大 LLM 轮次。
         summary_budget: 注入 system prompt 的图摘要字符预算。
@@ -191,37 +188,33 @@ class AgentBuilder:
 
     def build(self) -> MemoryAgent:
         cfg = self.config
-
-        # 步骤 0：前置校验（两条独立判据，任一命中即清晰报错）
         if cfg.llm is None:
-            raise ValueError(
-                "agent chat 无 LLM 后端：AgentConfig.llm 缺失"
-                "（mcs_config 的 LLM 无 tool-calling，不能作 agent chat 后端）"
-            )
-        if cfg.llm.provider not in AGENT_LLM_REGISTRY and not (
-            cfg.llm.provider == "openai" and (cfg.request_budget or cfg.storage == "graph")
-        ):
+            raise ValueError("agent chat 无 LLM 后端：AgentConfig.llm 缺失")
+        if cfg.llm.provider not in AGENT_LLM_REGISTRY and cfg.llm.provider != "openai":
             raise ValueError(
                 f"未知 LLM provider: {cfg.llm.provider!r}；可用: {sorted(AGENT_LLM_REGISTRY)}"
             )
         if cfg.mcs_config is None and cfg.db_path is None:
             raise ValueError("无图谱来源：AgentConfig 需 db_path 或 mcs_config")
+        if cfg.storage not in (None, "graph"):
+            raise ValueError("Plugin storage is migration-only; create_agent always uses Graph")
 
         path = cfg.db_path
         if path is None and cfg.mcs_config:
             path = cfg.mcs_config.plugin_configs.get("sqlite_storage", {}).get("path")
-        if cfg.storage not in (None, "graph", "plugin"):
-            raise ValueError("Unknown storage layout")
-        existing = storage_layout(path)
-        if existing and cfg.storage and existing != cfg.storage:
-            raise ValueError("Database layout does not match storage configuration")
-        graph_layout = (existing or cfg.storage or "plugin") == "graph"
+        if not path:
+            raise ValueError("Graph storage requires a database path")
+        if storage_layout(path) == "plugin":
+            raise ValueError(
+                "Legacy database detected; run `python -m mcs migrate --source OLD --target NEW`"
+            )
+
         llm = cfg.llm
         endpoint = llm.base_url or _PROVIDER_DEFAULT_BASE_URL.get(llm.provider)
         adapter = AGENT_LLM_REGISTRY.get(llm.provider, OpenAIAgentLLM)
         if cfg.thinking and (llm.provider == "claude" or cfg.backend is not None):
             raise ValueError("thinking requires a built-in OpenAI-compatible adapter")
-        memory = None if graph_layout else MemoryStore(self._build_fn(cfg))
+        memory = None
         try:
             backend = cfg.backend or adapter(
                 llm.model,
@@ -230,11 +223,21 @@ class AgentBuilder:
                 auth_token=llm.auth_token,
                 **({"thinking": cfg.thinking} if cfg.thinking else {}),
             )
-            budget = cfg.request_budget
-            if graph_layout:
-                if not path:
-                    raise ValueError("Graph storage requires a database path")
-                budget = budget or RequestBudget(strict=cfg.storage == "graph")
+            budget = cfg.request_budget or RequestBudget()
+            if cfg.mcs_config is not None:
+                native_config = self._with_db_path(cfg.mcs_config, path)
+                memory = Phase1Builder(native_config, budget=budget).build().graph
+                # Agent budget and trace settings govern this instance even when the
+                # legacy config supplied a separate native writer backend.
+                memory.budget = budget
+                memory.writer.budget = budget
+                memory.trace_path = cfg.trace_path
+                memory.auto_revise = cfg.auto_revise
+                memory.auto_split = cfg.auto_split
+                memory.index.encoder = cfg.embedding
+                memory.view_bytes = cfg.view_bytes
+                memory.index.hop_bytes = min(memory.index.hop_bytes, cfg.view_bytes)
+            else:
                 memory = Graph(
                     path,
                     llm=backend,
@@ -245,30 +248,23 @@ class AgentBuilder:
                     trace_path=cfg.trace_path,
                     auto_revise=cfg.auto_revise,
                 )
-            else:
-                memory.set_embedding(cfg.embedding)
-            tools = cfg.tools
-            if graph_layout:
-                enabled = ["search", "associate", "reason", "timeline", "recall", "read_source"]
-                if cfg.allow_learn:
-                    enabled.append("learn")
-                tools = ToolsetConfig(enabled=enabled, params=cfg.tools.params)
-            elif not cfg.allow_learn:
-                allowed = [
-                    "search",
-                    "associate",
-                    "reason",
-                    "timeline",
-                    "recall",
-                    "read_source",
-                    "get_cross_universe_edges",
-                ]
-                tools = ToolsetConfig(
-                    enabled=[
-                        k for k in allowed if cfg.tools.enabled is None or k in cfg.tools.enabled
-                    ],
-                    params=cfg.tools.params,
-                )
+            enabled = [
+                "search",
+                "associate",
+                "reason",
+                "timeline",
+                "recall",
+                "read_source",
+                "events_for",
+            ]
+            if cfg.auto_revise:
+                enabled.append("revise")
+            if cfg.allow_learn:
+                enabled.append("learn")
+            enabled = [
+                name for name in enabled if cfg.tools.enabled is None or name in cfg.tools.enabled
+            ]
+            tools = ToolsetConfig(enabled=enabled, params=cfg.tools.params)
             agent = MemoryAgent(
                 memory,
                 backend,
@@ -276,17 +272,13 @@ class AgentBuilder:
                 context_budget=cfg.context_budget,
                 request_budget=budget,
                 evidence_guidance=cfg.evidence_guidance,
-                system_prompt=cfg.system_prompt or (PROMPT if graph_layout else None),
+                system_prompt=cfg.system_prompt,
                 max_turns=cfg.max_turns,
                 summary_budget=cfg.summary_budget,
                 on_trace=cfg.on_trace,
             )
-            if graph_layout or budget or cfg.embedding:
-                configure_graph_tools(agent, cfg.tools, plugin=not graph_layout)
             return agent
         except Exception:
-            # 兜底：步骤 3/4 失败时关已建的 MemoryStore（持 MCS+worker+SQLite），防 GC 泄漏
-            # （核心代码绝对正确，见 mcp-via-agent design D6）。
             try:
                 if memory is not None:
                     memory.shutdown()
@@ -307,39 +299,6 @@ class AgentBuilder:
         pc = dict(mcs_config.plugin_configs)
         pc["sqlite_storage"] = {**pc.get("sqlite_storage", {}), "path": db_path}
         return dataclasses.replace(mcs_config, plugin_configs=pc)
-
-    def _build_fn(self, cfg: AgentConfig) -> Callable[[], object]:
-        """按 resolve 顺序定 MCS build_fn（mcs_config 优先，否则统一 llm 走 create_mcs）。"""
-        if cfg.mcs_config is not None:
-            mcs_config = self._with_db_path(cfg.mcs_config, cfg.db_path)
-
-            def build_fn(_cfg: MCSConfig = mcs_config) -> object:
-                return Phase1Builder(_cfg).build()
-
-            return build_fn
-
-        # 统一 llm 走 create_mcs（llm 已校验非 None，mcs_config is None ⇒ db_path 非 None）
-        llm = cfg.llm
-        assert llm is not None  # 步骤 0 已保证（type checker 收窄）
-        provider_short = PROVIDER_TO_MCS_LLM.get(llm.provider, "deepseek")
-        plugin_key = f"{provider_short}_llm"  # ⚠️ 完整插件名，非 provider 键（design D6 警告）
-        base_url = llm.base_url or _PROVIDER_DEFAULT_BASE_URL.get(llm.provider)
-        seed: dict = {"model": llm.model, "api_key": llm.api_key, "base_url": base_url}
-        if llm.provider == "claude" and llm.auth_token is not None:
-            seed["auth_token"] = llm.auth_token
-
-        db_path = cfg.db_path
-
-        def build_fn(
-            _short: str = provider_short,
-            _db: str | None = db_path,
-            _key: str = plugin_key,
-            _seed: dict = seed,
-        ) -> object:
-            return create_mcs(llm=_short, db_path=_db, plugin_configs={_key: _seed})
-
-        return build_fn
-
 
 def create_agent(
     db_path: str | None = None,
@@ -378,13 +337,15 @@ def create_agent(
         raise ValueError("Pass only one request budget")
     if provider and llm_provider and provider != llm_provider:
         raise ValueError("Conflicting providers")
-    integrated = llm is not None or model is not None or provider is not None or storage == "graph"
+    native_options = llm is not None or model is not None or provider is not None or storage == "graph"
+    integrated = native_options or llm_provider is not None or llm_model is not None
     selected = provider or llm_provider or ("deepseek" if integrated else None)
-    if integrated and llm is None and not (model or llm_model):
+    if selected is None:
+        raise ValueError("provider or a directly injected llm is required")
+    if llm is None and not (model or llm_model):
         raise ValueError("model is required")
-    if not storage and integrated and not mcs_config and not storage_layout(db_path):
-        storage = "graph"
-    writable = allow_learn if allow_learn is not None else not integrated
+    storage = "graph"
+    writable = allow_learn if allow_learn is not None else not native_options
     cfg = AgentConfig(
         llm=LLMConfig(
             selected,
@@ -408,11 +369,11 @@ def create_agent(
         mcs_config=mcs_config,
         db_path=db_path,
         tools=tools or ToolsetConfig(),
-        request_budget=budget or request_budget or (RequestBudget() if integrated else None),
+        request_budget=budget or request_budget or RequestBudget(),
         context_budget=context_budget,
         max_turns=max_turns if max_turns is not None else (12 if integrated else 8),
         summary_budget=summary_budget,
-        system_prompt=system_prompt or None,
+        system_prompt=system_prompt,
         on_trace=on_trace,
     )
     return AgentBuilder(cfg).build()
