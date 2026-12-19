@@ -114,7 +114,7 @@ def chunk_baseline(g, q):
 def score(g, q, reply, trace):
     answer = re.sub(r"\[R\d+\]", "", reply).strip()
     gold = {e.url for e in q.evidence_list}
-    cited = set()
+    cited = {}
     full = set()
 
     spans = []
@@ -125,26 +125,59 @@ def score(g, q, reply, trace):
                 "SELECT doc,chunk,body FROM documents WHERE id=?", key
             ):
                 prefix = f"{url}/{chunk} "
-                if not excerpt.startswith(prefix):
-                    continue
-                excerpt = excerpt[len(prefix) :]
                 excerpt = re.sub(r"\n\[next offset=\d+\]$", "", excerpt)
-                pos = body.find(excerpt)
+                coordinates = "chunk"
+                source_body = body
+                if excerpt.startswith(prefix):
+                    excerpt = excerpt[len(prefix) :]
+                    pos = body.find(excerpt)
+                elif excerpt.startswith("{"):
+                    header, _, excerpt = excerpt.partition("\n")
+                    try:
+                        meta = json.loads(header)
+                    except ValueError:
+                        continue
+                    if not isinstance(meta, dict) or meta.get("source") != key:
+                        continue
+                    coordinates = meta.get("view_coordinates")
+                    if coordinates == "document":
+                        original = g.store.rows(
+                            "SELECT o.body FROM source_locations l JOIN originals o ON o.id=l.original WHERE l.source=?",
+                            key,
+                        )
+                        if not original:
+                            continue
+                        source_body = original[0][0]
+                    elif coordinates != "chunk":
+                        continue
+                    pos = meta.get("view_start")
+                    if (
+                        type(pos) is not int
+                        or pos < 0
+                        or source_body[pos : pos + len(excerpt)] != excerpt
+                        or meta.get("view_end") != pos + len(excerpt)
+                    ):
+                        continue
+                else:
+                    continue
                 if pos < 0 or not excerpt:
                     continue
-                spans.append(dict(source=key, start=pos, end=pos + len(excerpt)))
+                spans.append(
+                    dict(source=key, coordinates=coordinates, start=pos, end=pos + len(excerpt))
+                )
                 for i, e in enumerate(q.evidence_list):
                     if e.url != url or not e.fact:
                         continue
-                    for hit in re.finditer(re.escape(e.fact), body):
+                    for hit in re.finditer(re.escape(e.fact), source_body):
                         common = min(pos + len(excerpt), hit.end()) - max(pos, hit.start())
                         overlap[i] = max(overlap[i], common / len(e.fact))
-                cited.add(url)
+                cited[url] = None
                 if body in excerpt:
                     full.add(url)
 
     coverage = gold_spans(g, q)
     return dict(
+        citation_formats=["plain", "structured"],
         source_spans=spans,
         best_cited_overlap=overlap,
         gold_span_coverage=mean(coverage) if coverage else None,
@@ -163,10 +196,38 @@ def score(g, q, reply, trace):
         and normalize(answer) == normalize(q.answer),
         gold=sorted(gold),
         cited=sorted(cited),
+        ranked=list(cited),
         full_chunks_from=sorted(full),
         cited_recall=recall_at_k(sorted(cited), gold, len(cited)) if gold else None,
         full_chunk_recall=len(full & gold) / len(gold) if gold else None,
     )
+
+
+def answer_question(agent, q, traces, model=None):
+    import copy
+
+    local = copy.copy(agent)
+    traces.clear()
+    local.on_trace = traces.append
+    start = time.perf_counter()
+    local.system_prompt = (
+        getattr(local, "system_prompt", "")
+        + "\nVerify each relevant article by calling read_source on its original S source ID. Return only a short answer in English followed by [R#] citations. If the sources do not establish the answer, return Insufficient information."
+    )
+    reply = local.chat(q.query)
+    if model is not None and model.blocked:
+        from mcs.core.request_budget import BudgetError
+
+        raise BudgetError("Global budget or endpoint failure")
+    result = score(agent.memory, q, reply, traces[-1])
+    result["evidence"] = traces[-1].evidence
+    result["ranked_docs"] = traces[-1].ranked_docs
+    result["ranked_used"] = traces[-1].ranked_used
+    result["seconds"] = time.perf_counter() - start
+    ranks = chunk_baseline(agent.memory, q)
+    result["gold_chunk_ranks_at_5"] = ranks
+    result["chunk_recall_at_5"] = mean(rank is not None for rank in ranks) if ranks else None
+    return result
 
 
 def evaluate(agent, traces, questions, report, maintain, save):
@@ -178,17 +239,7 @@ def evaluate(agent, traces, questions, report, maintain, save):
         data = report[stage] = dict(graph=snapshot(g), answers=results)
         save()
         for q in questions:
-            traces.clear()
-            start = time.perf_counter()
-            reply = agent.chat(
-                q.query
-                + "\nVerify each relevant article by calling read_source on its original S source ID. Cite the full chunks containing the supporting statements. Return only the short answer in English followed by [R#] citations to the original sources."
-            )
-            result = score(g, q, reply, traces[-1])
-            result["seconds"] = time.perf_counter() - start
-            ranks = chunk_baseline(g, q)
-            result["gold_chunk_ranks_at_5"] = ranks
-            result["chunk_recall_at_5"] = mean(rank is not None for rank in ranks)
+            result = answer_question(agent, q, traces)
             results.append(result)
             save()
         data["mean"] = {

@@ -20,9 +20,11 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from mcs.core.request_budget import RequestBudget
+from mcs_agent.attention import IDS
 from mcs_agent.context import (
     CONTEXT_MANAGEMENT_PROMPT,
     SessionContext,
@@ -178,6 +180,30 @@ class MemoryAgent:
         self.pin_cap_ratio = pin_cap_ratio
         self.token_counter = token_counter
 
+    def _publish_trace(self, trace, query, records):
+        """Run the same document ranking and trace callback for either storage adapter."""
+        if self.on_trace is None:
+            return
+        try:
+            if hasattr(self.memory, "rank_sources"):
+                observed = dict.fromkeys(key for ids in records.values() for key in ids)
+                selected = []
+                for ref in trace.used_refs:
+                    if ref in records:
+                        selected.extend(records[ref])
+                    elif ref.startswith("[id:") and ref[4:-1] in observed:
+                        selected.append(ref[4:-1])
+                if observed:
+                    trace.ranked_docs, trace.ranked_used = self.memory.rank_sources(
+                        query, observed, selected
+                    )
+        except Exception:
+            logger.warning("Document ranking failed", exc_info=True)
+        try:
+            self.on_trace(trace)
+        except Exception:
+            logger.warning("on_trace callback failed", exc_info=True)
+
     def chat(self, user_message: str) -> str:
         """跑一轮 ReAct：LLM 决定调工具或给最终答案，返回最终答复文本。
 
@@ -194,6 +220,7 @@ class MemoryAgent:
         llm_traces: list[LLMCallTrace] = []
         tool_traces: list[ToolCallTrace] = []
 
+        observations={}
         ctx: SessionContext | None = None
         system = self._build_system(self._fetch_summary())
         if self.context_budget is not None:
@@ -249,6 +276,8 @@ class MemoryAgent:
                     result = ctx.refuse(tool_call, len(messages), turn)
                 else:
                     result, tc_trace = self._dispatch(tool_call)
+                    if self.on_trace:
+                        observations[f"#{len(observations)+1}"]=IDS.findall(result)
                     if tc_trace is not None:
                         tool_traces.append(tc_trace)
                     if ctx is not None:
@@ -313,11 +342,7 @@ class MemoryAgent:
             used_refs=used_refs,
         )
 
-        if self.on_trace is not None:
-            try:
-                self.on_trace(chat_trace)
-            except Exception:
-                logger.warning("on_trace callback failed", exc_info=True)
+        self._publish_trace(chat_trace,user_message,observations)
 
         return reply
 

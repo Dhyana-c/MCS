@@ -49,6 +49,10 @@ def test_metrics_require_cited_original(graph):
     assert result["cited_sentence_recall"] == result["cited_recall"] == 0.5
     trace.evidence.pop("R1")
     assert score(graph, q, "Yes [R2]", trace)["cited_recall"] == 0
+    trace.evidence = {"R3": graph.read_source(r["source"], scope="chunk")}
+    assert score(graph, q, "Yes [R3]", trace)["cited_sentence_recall"] == 0.5
+    trace.evidence["R3"] += "fabricated"
+    assert score(graph, q, "Yes [R3]", trace)["cited_recall"] == 0
     trace.termination = "budget"
     assert not score(graph, q, "yes", trace)["exact"]
 

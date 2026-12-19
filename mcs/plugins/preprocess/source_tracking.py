@@ -16,17 +16,17 @@ import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
-logger = logging.getLogger(__name__)
-
 from mcs.core.plugin import PluginType
 from mcs.interfaces.node_extension import NodeExtensionInterface
 from mcs.interfaces.storage_schema_ext import StorageSchemaExtensionInterface
 from mcs.interfaces.write_preprocess_plugin import WritePreprocessPluginInterface
 
+logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from mcs.core.plugin_manager import PluginContext
     from mcs.core.store import StoreInterface
-    from mcs.core.write_pipeline import WriteContext
+    from mcs.core.write_pipeline import WriteContext, WritePipeline
     from mcs.entities.graph import Node
 
 
@@ -350,6 +350,22 @@ class IdempotencyCheckPlugin(WritePreprocessPluginInterface):
         return text
 
     # === 公共 API：幂等检查 ===
+
+    def restore_sources(self, chunks):
+        """Fill absent source text only for matching (doc_id, chunk_id, SHA-256)."""
+        conn = getattr(self.storage, "conn", None)
+        if conn is None:
+            raise ValueError("Source recovery requires SQLite storage")
+        restored = 0
+        with conn:
+            for doc_id, chunk_id, text in chunks:
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                restored += conn.execute(
+                    "UPDATE document_chunks SET content=? WHERE doc_id=? AND chunk_id=? "
+                    "AND content_hash=? AND (content IS NULL OR content='')",
+                    (text, doc_id, chunk_id, digest),
+                ).rowcount
+        return restored
 
     def is_ingested(
         self, doc_id: str, chunk_id: str, content_hash: str

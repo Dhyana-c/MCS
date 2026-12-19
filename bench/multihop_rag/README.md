@@ -14,6 +14,18 @@
 
 `usage.json` 按抽取、消歧、查询累计供应商返回的输入与输出，推理计数包含在输出内。每次请求先预留 50,000 token，再按服务端用量结算。未能确认用量的请求保留预留数。因此 `charged` 是本地保护计数，不能用它推断账户余额。切勿把密钥写入脚本或报告。
 
+### 补关系和语义判分
+
+以下命令从已完整回读的基线做 SQLite 备份，保留抽题 ID 和基线用量。仅在新目录补关系，自动答题和判分。中断后追加 `--resume`。
+
+```powershell
+.venv\Scripts\python.exe -m bench.multihop_rag.full_eval bench/multihop_rag/outputs/full609-seed42-repair --repair-from bench/multihop_rag/outputs/full609-seed42 --workers 16 --resolve-workers 8 --query-workers 8
+```
+
+建图和修复分别调用产品的 `Graph.ingest_documents` 和 `Graph.repair_pending`。修复期间关闭向量召回，复用原文已知 ID、别名和参与者一致的事实候选，由配置的模型消歧。答题前补齐本地向量索引。答题只收到问题和工具结果。单独的判分请求才包含标准答案、标准证据和模型答案。正常终止且得到肯定判决才计对，判分格式失败单列。使用同一个模型自评有偏差。
+
+报告中的 `ranked_docs` 是触达节点按来源聚合后词法排序，`ranked_used` 优先放模型声明使用的来源，`evidence_retrieval` 只计能在原文校验的引用。三者复用旧版 `aggregate_metrics`，无答案题单列。历史报告仅抽有答案题，样本、模型及建图方式也不同。不要把 Hit@10 当作答案准确率。
+
 ## 实体、事实和事件建图评测
 
 在项目根目录设置环境变量 `MCS_API_KEY`、`MCS_BASE_URL` 和 `MCS_MODEL`，启动本机 BGE-M3 服务（端口 11345）。下面的命令会把所选公开文章发送给配置的模型，使用全新的输出目录。
@@ -131,8 +143,7 @@ python -m bench.multihop_rag --db ./multihop_bench.db --rerank --rerank-top-n 10
 第一次出现的节点决定，未必是该文档最相关的代表。实测节点级把 recall@10 从 0.140 提到 0.226，
 仍远低于离线 POC 的 0.81——差距主因就是这层粒度错配。
 
-`--doc-rerank` 是 **bench 专用的文档级重排**（`bench/plugins/doc_rerank.py`，**不进核心插件链、
-不改 mcs 核心**）：把召回节点按 `doc_id` 反向聚合成候选文档，对每篇文档用查询对「文档级文本」
+`--doc-rerank` 沿用文档级重排（`mcs/core/ranking.py`，和 Agent 共用词法评分）：把召回节点按 `doc_id` 反向聚合成候选文档，对每篇文档用查询对「文档级文本」
 （`doc_id` 标题 + 该文档下召回节点的 name/content/statements 聚合）直接打**词法**分、排序、截断。
 排序对象 = 评测对象 = 文档，绕过映射稀释。与节点级 `--rerank` **正交**，默认 opt-in。
 

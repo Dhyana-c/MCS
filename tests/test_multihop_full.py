@@ -68,7 +68,7 @@ def test_full_build_readback_and_no_repeat(tmp_path, monkeypatch):
 
 
 def test_quarantine_preserves_grounded_rows_only():
-    from bench.multihop_rag.full_eval import isolate_invalid
+    from mcs.core.bulk import isolate_invalid
     from mcs.core.ingest import validate
 
     text, data = company(2)
@@ -110,7 +110,7 @@ def test_recheck_changed_candidates(tmp_path):
 
 
 def test_parallel_waves_keep_each_document_order():
-    from bench.multihop_rag.full_eval import batches
+    from mcs.core.bulk import batches
 
     jobs = [(n, d) for d in "abcd" for n in range(4)]
     waves = list(batches(jobs, 3))
@@ -166,7 +166,7 @@ def test_bulk_centers_then_final_views(tmp_path):
 
 
 def test_unparseable_chunk_retains_text_without_claims(tmp_path):
-    from bench.multihop_rag.full_eval import extract
+    from mcs.core.bulk import extract
 
     writer = SimpleNamespace(
         ask=Mock(side_effect=ValueError("invalid")), budget=RequestBudget(strict=False)

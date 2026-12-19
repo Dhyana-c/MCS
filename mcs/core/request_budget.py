@@ -6,7 +6,8 @@ import json
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from threading import Lock
 
 
 class BudgetError(ValueError):
@@ -58,24 +59,27 @@ class RequestBudget:
 class Ledger:
     config: RequestBudget
     spent: int = 0
+    lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
     def check(self, payload: dict, *, charge: bool = False) -> int:
         cost = self.config.cost(payload)
-        if _working.get() and cost + self.config.margin > self.config.working:
+        working = _working.get()
+        if working and cost + self.config.margin > min(self.config.working, working):
             raise TooLarge("请求超出日常工作预算")
-        if self.spent + cost > self.config.total:
-            raise TooLarge("查询累计预算已用尽")
-        if charge:
-            self.spent += cost
+        with self.lock:
+            if self.spent + cost > self.config.total:
+                raise TooLarge("查询累计预算已用尽")
+            if charge:
+                self.spent += cost
         return cost
 
 
-_working = ContextVar("mcs_working", default=False)
+_working = ContextVar("mcs_working", default=0)
 
 
 @contextmanager
-def working_scope(enabled=True):
-    token = _working.set(enabled)
+def working_scope(enabled=True, limit=None):
+    token = _working.set((limit or 2**63) if enabled else 0)
     try:
         yield
     finally:
@@ -123,4 +127,5 @@ def settle(reserved: int, prompt: int | None, completion: int | None) -> None:
     if not reserved or ledger is None:
         return
     if type(prompt) is int and prompt > 0 and type(completion) is int and completion >= 0:
-        ledger.spent += prompt + completion - reserved
+        with ledger.lock:
+            ledger.spent += prompt + completion - reserved

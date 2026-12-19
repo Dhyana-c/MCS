@@ -165,12 +165,33 @@ class Graph:
                     self.index.refresh(16)
             return result
 
-    def ingest_document(self, text, doc, universe=REALITY, chunk_chars=2400, *, version=None):
+    def ingest_documents(
+        self,
+        documents,
+        *,
+        checkpoint,
+        chunk_chars=2400,
+        workers=1,
+        resolve_workers=1,
+        progress=None,
+    ):
+        """Ingest (document ID, text) pairs with resumable, validated extraction."""
+        from .bulk import ingest_documents
+
+        return ingest_documents(
+            self, documents, checkpoint, chunk_chars, workers, resolve_workers, progress
+        )
+
+    def _document_parts(self, text, doc, universe, chunk_chars, version):
         if chunk_chars < 1 or not text.strip():
             raise ValueError("Invalid document")
+        parts = list(ranges(text, chunk_chars))
+        original, doc = provenance.manifest(self.store, text, doc, universe, version, parts)
+        return parts, original, doc
+
+    def ingest_document(self, text, doc, universe=REALITY, chunk_chars=2400, *, version=None):
         with audit.recording(self.trace_path, "document"), self.lock, request_scope(self.budget):
-            parts = list(ranges(text, chunk_chars))
-            original, doc = provenance.manifest(self.store, text, doc, universe, version, parts)
+            parts, original, doc = self._document_parts(text, doc, universe, chunk_chars, version)
             result = []
             pos = 0
             for i, part in enumerate(parts):
@@ -211,23 +232,45 @@ class Graph:
                 "已有实体沿用其 ID。新实体使用局部 ID。不要生成事件，events 必须为空。",
                 request,
             )
-            available = {r["id"] for r in known if r["kind"] == "entity"}
-            for item in data["entities"]:
-                if item["id"] in available:
-                    key = item["id"]
-                    if not self.store.rows(
-                        "SELECT 1 FROM aliases WHERE entity=? AND name=?", key, norm(item["name"])
-                    ):
-                        raise ValueError("Supplement changed an existing entity identity")
-            return self.ingest(
-                doc["body"],
-                doc=doc["doc"],
-                chunk=doc["chunk"],
-                universe=doc["universe"],
-                data=data,
-                supplement=True,
-                repair_rows=pending,
-            )
+            return self._write_supplement(doc, data, pending)
+
+    def repair_pending(self, source=None, *, workers=1, limit=None, checkpoint=None, progress=None):
+        """Request model-backed endpoint recovery for pending facts."""
+        from .supplement import repair_pending
+
+        return repair_pending(
+            self, source, workers=workers, limit=limit, checkpoint=checkpoint, progress=progress
+        )
+
+    def _write_supplement(self, doc, data, pending, *, strict_pending=False):
+        if strict_pending:
+            allowed = [json.loads(r["raw"]) for r in pending]
+            for fact in data["facts"]:
+                if not any(
+                    all(fact.get(k) == r.get(k) for k in ("text", "quote")) for r in allowed
+                ):
+                    raise ValueError("Repair is not bound to a pending fact")
+        for item in data["entities"]:
+            key = item["id"]
+            if self.store.rows("SELECT 1 FROM nodes WHERE id=?", key):
+                if not self.store.rows(
+                    """SELECT 1 FROM aliases a JOIN evidence e ON e.obj=a.entity
+                    WHERE a.entity=? AND a.name=? AND e.source=?""",
+                    key,
+                    norm(item["name"]),
+                    doc["id"],
+                ):
+                    raise ValueError("Supplement changed an existing entity identity")
+        return self.ingest(
+            doc["body"],
+            doc=doc["doc"],
+            chunk=doc["chunk"],
+            universe=doc["universe"],
+            data=data,
+            supplement=True,
+            repair_rows=pending,
+            skip_collapsed=strict_pending,
+        )
 
     def _identity(self, key):
         """Bind ambiguous names to the actual original participants, even after cuts."""
@@ -252,12 +295,32 @@ class Graph:
             return ""
         return " [同名待区分：" + "、".join(f"{n}={k}" for n, k in matches) + "]"
 
+    def rank_sources(self, query, observed, used):
+        """Map only observed graph IDs back to source documents."""
+        from .ranking import combine_documents
+
+        items = self.store.rows(
+            """
+            WITH ids AS (SELECT key AS seq,value AS id FROM json_each(?))
+            SELECT DISTINCT i.id,d.doc,coalesce(n.name||' '||n.content,v.content,substr(d.body,1,100)) AS text
+            FROM ids i
+            LEFT JOIN evidence e ON e.obj=i.id
+            JOIN documents d ON d.id=coalesce(e.source,i.id)
+            LEFT JOIN nodes n ON n.id=i.id
+            LEFT JOIN events v ON v.id=i.id
+            ORDER BY i.seq,d.doc""",
+            json.dumps(list(observed)),
+        )
+        return combine_documents(items, query, used)
+
     def search(self, query, mode="hybrid", universe=REALITY, kind="all", limit=12, offset=0):
         limit, offset = bounds(limit, offset)
         k = offset + limit + 1
         kinds = ["entity", "fact", "event"] if kind == "all" else [kind]
         if mode not in {"keyword", "vector", "hybrid"}:
             raise ValueError("Unknown search mode")
+        from .ranking import add_ranking
+
         matches = defaultdict(float)
         degraded = False
         for category in kinds:
@@ -268,8 +331,7 @@ class Graph:
                     dense = self.index.candidates(
                         [query], universe, category, k, contextual=True, goal=query_context.get()[0]
                     )[0]
-                for pos, (key, _) in enumerate(dense):
-                    matches[key] += 1 / (60 + pos)
+                add_ranking(matches, (key for key, _ in dense))
                 if not dense:
                     degraded = True
                 elif mode == "vector":
@@ -325,8 +387,7 @@ class Graph:
                     *params,
                     k,
                 )
-            for pos, r in enumerate(rows):
-                matches[r[0]] += 1 / (60 + pos)
+            add_ranking(matches, (r[0] for r in rows))
         keys = sorted(matches, key=lambda key: (-matches[key], key))[offset:k]
         audit.emit(
             "candidates", query=query, mode=mode, kind=kind, ranked=[(k, matches[k]) for k in keys]

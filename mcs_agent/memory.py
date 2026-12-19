@@ -369,8 +369,60 @@ class MemoryStore:
 
         return self._submit(sample)
 
-    def ingest_document(self, text, doc, universe=REALITY_UNIVERSE):
-        return [self.learn(text, work_id=universe if universe != REALITY_UNIVERSE else None)]
+    def ingest_document(
+        self, text, doc, universe=REALITY_UNIVERSE, chunk_chars=2400, *, version=None
+    ):
+        """Keep the plugin writer's native idempotency and source tracking."""
+        from mcs.core.ingest import ranges
+
+        if not text.strip() or chunk_chars < 1:
+            raise ValueError("Invalid document")
+        if not doc:
+            return [self.learn(text, work_id=universe if universe != REALITY_UNIVERSE else None)]
+
+        def ingest():
+            results = []
+            for i, chunk in enumerate(ranges(text, chunk_chars)):
+                item = (
+                    chunk
+                    if universe == REALITY_UNIVERSE
+                    else IngestInput(content=chunk, work_id=universe)
+                )
+                ctx = self._mcs.ingest(
+                    item,
+                    doc_id=doc if version is None else f"{doc}@{version}",
+                    chunk_id=str(i),
+                    section_title=doc,
+                )
+                results.append(format_ingest_status(ctx))
+            return results
+
+        return self._submit(ingest)
+
+    def ingest_documents(
+        self,
+        documents,
+        *,
+        checkpoint=None,
+        chunk_chars=2400,
+        workers=1,
+        resolve_workers=1,
+        progress=None,
+    ):
+        # The plugin pipeline tracks committed chunks in document_chunks on its own worker.
+        if workers != 1 or resolve_workers != 1:
+            raise ValueError("Plugin storage uses a single writer")
+        state = dict(articles=0, processed_chunks=0)
+        for doc, text in documents:
+            chunks = self.ingest_document(text, doc, chunk_chars=chunk_chars)
+            state.update(
+                articles=state["articles"] + 1,
+                processed_chunks=state["processed_chunks"] + len(chunks),
+                last_doc=doc,
+            )
+            if progress:
+                progress(state.copy())
+        return state
 
     def _do_search(self, query: str, mode: str, universe: str) -> str:
         if self.index and mode in {"hybrid", "vector"}:
@@ -381,9 +433,9 @@ class MemoryStore:
                         n.id for n in self._mcs.query_engine.locate_seeds(query, universe=universe)
                     ]
                     scores = {}
-                    for ranking in (keys, lexical):
-                        for pos, key in enumerate(ranking):
-                            scores[key] = scores.get(key, 0) + 1 / (60 + pos)
+                    from mcs.core.ranking import add_ranking
+                    for ranking in (keys,lexical):
+                        add_ranking(scores,ranking)
                     keys = sorted(scores, key=scores.get, reverse=True)[:12]
                 return _render_nodes(self._mcs.store.get_nodes(keys), "种子节点（" + mode + "）")
             mode = "keyword"
@@ -560,6 +612,28 @@ class MemoryStore:
         return self._submit(self._do_timeline, universe, limit)
 
     # === read_source（原文回溯：节点 → 来源 chunk 原文，绕开 lean 归纳丢精度） ===
+
+    def restore_sources(self, chunks):
+        """Backfill verified original chunks in plugin databases without running extraction."""
+        def restore():
+            plugin = self._mcs.get_plugin("idempotency_check")
+            if plugin is None:
+                raise ValueError("Source recovery requires idempotency_check")
+            return plugin.restore_sources(chunks)
+
+        return self._submit(restore)
+
+    def rank_sources(self, query, observed, used):
+        from mcs.core.ranking import _node_text, _source_doc_ids, combine_documents
+
+        def collect():
+            for key in observed:
+                node = self._mcs.store.get_node(key)
+                if node:
+                    for doc in _source_doc_ids(node):
+                        yield key, doc, _node_text(node)
+
+        return self._submit(lambda: combine_documents(collect(), query, used))
 
     def _do_read_source(self, node_id: str) -> str:
         """读节点 ``source_tracking.sources`` → 查 ``document_chunks.content`` 返回原文。

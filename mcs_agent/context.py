@@ -27,8 +27,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 from mcs.core.calibrated_estimator import CalibratedEstimator
 from mcs_agent.trace import ContextEvent
@@ -39,7 +39,7 @@ _ID_RE = re.compile(r"\[id:([^\]\s]+)\]")
 _PIN_RE = re.compile(r"^\s*(PIN|UNPIN):\s*(.+?)\s*$", re.MULTILINE)
 _FINISH_RE = re.compile(r"^\s*FINISH\s*$", re.MULTILINE)
 _USED_RE = re.compile(r"^\s*USED:\s*(.+?)\s*$", re.MULTILINE)
-_REF_RE = re.compile(r"#\d+|\[id:[^\]\s]+\]")
+_REF_RE = re.compile(r"\[R\d+\]|#\d+|\[id:[^\]\s]+\]")
 # 管理标记行（PIN/UNPIN/USED/FINISH）从最终答复剥离
 _MARKER_LINE_RE = re.compile(r"^\s*(?:(?:PIN|UNPIN|USED):.*|FINISH)\s*$\n?", re.MULTILINE)
 
@@ -186,12 +186,15 @@ class SessionContext:
 
     # ── 标记解析（pin / FINISH）──────────────────────────────────
 
+    @staticmethod
+    def pin_commands(content):
+        for m in _PIN_RE.finditer(content):
+            yield m.group(1), [int(x) for x in re.findall(r"#(\d+)", m.group(2)) if len(x) < 10]
+
     def apply_pins(self, content: str, history: list[dict]) -> None:
         """解析 assistant 文本中的 PIN/UNPIN 标记并应用（含防御上限检查）。"""
         cap = self.budget * self.pin_cap_ratio
-        for m in _PIN_RE.finditer(content):
-            verb = m.group(1)
-            nos = [int(x) for x in re.findall(r"#(\d+)", m.group(2))]
+        for verb, nos in self.pin_commands(content):
             for no in nos:
                 rec = next(
                     (r for r in self.records if r.stub_no == no and not r.evicted), None
@@ -219,7 +222,8 @@ class SessionContext:
                 rec.pinned = True
                 self.events.append(ContextEvent(kind="pin", stub_no=no))
 
-    def parse_finish(self, content: str) -> tuple[str, str, list[str]]:
+    @staticmethod
+    def parse_finish(content: str) -> tuple[str, str, list[str]]:
         """解析最终答复：返回（剥离管理标记后的答复, 终止类型, USED 引用列表）。
 
         FINISH 命中 → ``finish``；否则 ``implicit``（宽松接受，不为格式合规浪费轮次）。

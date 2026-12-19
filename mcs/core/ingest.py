@@ -139,7 +139,7 @@ class Writer:
                 "stage": "extract"
                 if system == EXTRACT
                 else "supplement"
-                if system.startswith(EXTRACT)
+                if system.startswith((EXTRACT, "补全事实端点"))
                 else "resolve"
                 if system == RESOLVE
                 else "review"
@@ -289,6 +289,7 @@ class Writer:
         supplement=False,
         location=None,
         repair_rows=(),
+        skip_collapsed=False,
     ):
         if not body.strip():
             raise ValueError("Empty document")
@@ -401,6 +402,8 @@ class Writer:
                     keys = {refs[x] for x in item["refs"]}
                     if len(keys) < 2:
                         if supplement:
+                            if skip_collapsed and repair_rows:
+                                continue
                             raise ValueError("Supplement lacks distinct endpoints")
                         db.execute(
                             "INSERT INTO pending VALUES(?,?,?)",

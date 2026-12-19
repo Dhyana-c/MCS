@@ -103,3 +103,19 @@ def run(db, model, key, count_request):
 - 多份原文需要综合时，在模型提前给出答案后最多增加一次无工具复核请求，仍受总预算和轮次限制。优先展示显式保护项及首份原文，最多四份。若该请求因预算不足无法发送，保留明确标记为未复核的初稿。此机制不能保证模型理解每个例外，也不会根据自然语言自动推断所有必查项。
 
 ChatTrace.context_events 中的 restore 表示模型主动按编号回查，auto_restore 表示完整展示了程序选中的原文视图，partial_restore 表示仍有内容因长度被截断。展示成功不能证明模型已使用该证据。duplicate_evidence、cache_hit 和 pending_check 分别记录重复结果、原文复用和提前作答后的补查。
+
+## 批量导入与端点修复
+
+先配置 MCS_MODEL、MCS_API_KEY 和 MCS_BASE_URL。目录模式读取当前层的 UTF-8 文本和 Markdown 文件，以文件名作唯一文档 ID。下面两条命令分别演示导入和补全。二者都会调用模型，按语料大小设置总预算。
+
+```powershell
+python -m mcs ingest ./articles --db memory.db --checkpoint ./jobs/import --workers 6 --resolve-workers 3 --vectors --allow-estimate --total 2000000
+python -m mcs supplement --repair-pending --db memory.db --checkpoint ./jobs/repair --workers 6 --vectors --allow-estimate --total 2000000
+```
+
+- 对图存储，`agent.memory.ingest_documents([(doc_id, text)], checkpoint=...)` 复用单篇的原文登记、分块、校验和写入。抽取和消歧可以并发，提交时重新核对候选。无效条目保存在 quarantine 目录。需要同时补全本次导入的文档时，在 ingest 后加 `--repair-pending`。
+- `agent.memory.repair_pending(source=None, workers=1, limit=None, checkpoint=None)` 默认处理全库缺失端点的事实。可传单个来源编号或编号列表，或在 supplement 后传一个 S 编号。按来源每批最多 16 条，要求原文、命题和引用一致，合并后端点仍不足的事实保留待查。此操作不改事件。普通 supplement 仍能从单段原文补抽遗漏的公共实体和事实。
+- 同一任务复用同一私有目录。文件可能包含原文、模型输出和实体标识。修复固定首次选取的任务集合；新增文档或重试未解决项时用新目录。请勿并行启动多个写入进程。单次命令的调用预算由并发线程共享，再次启动会重新计量。
+- 插件库沿用 MCS 写入管线及其来源追踪和幂等插件，目录导入使用单线程。插件库没有原生图的 pending 表。两种库共用 MemoryAgent、检索排序和证据交付。设置请求预算后，context_budget 可进一步收紧日常请求，完整节点可以使用预留窗口。显式 USED 引用可在 ChatTrace.used_refs 查看，ranked_docs 和 ranked_used 分别记录按词法和证据优先排序的文档。
+
+旧插件库如有 document_chunks 记录但缺少原文，可在备份后调用 `agent.memory.restore_sources([(doc_id, chunk_id, text)])`。使用建库时相同的分块和编码，逐项校验 UTF-8 SHA-256。只有编号和哈希一致且尚无正文时才更新，返回实际恢复条数。该操作不会重新抽取、补写关系或修改已有原文。

@@ -91,6 +91,14 @@ def main():
         help="Allow source-backed, independently reviewed edits",
     )
     p.add_argument("--trace-db", help="Opt in to local recording of query, source and model text")
+    p.add_argument(
+        "--repair-pending",
+        action="store_true",
+        help="Use the model to recover pending fact endpoints after ingest or instead of a general supplement",
+    )
+    p.add_argument("--checkpoint", type=Path, help="Private batch checkpoint directory")
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--resolve-workers", type=int, default=1)
     p.add_argument("--version")
     p.add_argument("--html", type=Path, help="Export replay or history to a new local HTML file")
     p.add_argument(
@@ -138,10 +146,18 @@ def main():
         args.action
         in ("ingest", "query", "evaluate", "supplement", "history", "undo", "review", "source")
         and not args.value
+        and not (args.action == "supplement" and args.repair_pending)
     ):
         p.error("Missing file, query or source ID")
     if args.action not in ("ingest", "evaluate") and not Path(args.db).is_file():
         p.error("Database not found")
+    directory = args.action == "ingest" and Path(args.value).is_dir()
+    if directory and (not args.checkpoint or args.version):
+        p.error("Directory ingest requires --checkpoint and does not support --version")
+    if args.repair_pending and args.action not in ("ingest", "supplement"):
+        p.error("--repair-pending requires ingest or supplement")
+    if storage_layout(args.db) == "plugin" and args.repair_pending:
+        p.error("Pending endpoint repair requires a graph database")
     if storage_layout(args.db) == "plugin" and args.action in (
         "plan",
         "history",
@@ -213,13 +229,47 @@ def main():
                 print(graph.revisions.review(args.value))
             elif args.action == "ingest":
                 file = Path(args.value)
-                print(
-                    json.dumps(
-                        graph.ingest_document(
-                            file.read_bytes().decode("utf-8"), file.name, version=args.version
+                if directory:
+                    paths = sorted(
+                        f
+                        for f in file.iterdir()
+                        if f.is_file() and f.suffix.lower() in {".txt", ".md"}
+                    )
+                    if not paths:
+                        p.error("No .txt or .md files found")
+                    print(
+                        json.dumps(
+                            graph.ingest_documents(
+                                ((f.name, f.read_bytes().decode("utf-8")) for f in paths),
+                                checkpoint=args.checkpoint,
+                                workers=args.workers,
+                                resolve_workers=args.resolve_workers,
+                            )
                         )
                     )
-                )
+                    if args.repair_pending:
+                        sources = [
+                            r[0]
+                            for r in graph.store.rows(
+                                "SELECT id FROM documents WHERE doc IN (SELECT value FROM json_each(?))",
+                                json.dumps([f.name for f in paths]),
+                            )
+                        ]
+                else:
+                    chunks = graph.ingest_document(
+                        file.read_bytes().decode("utf-8"), file.name, version=args.version
+                    )
+                    print(json.dumps(chunks))
+                    if args.repair_pending:
+                        sources = [c["source"] for c in chunks]
+                if args.repair_pending:
+                    print(
+                        json.dumps(
+                            graph.repair_pending(
+                                sources, workers=args.workers, checkpoint=args.checkpoint
+                            )
+                        )
+                    )
             elif args.action == "query":
                 print(agent.chat(args.value))
                 print(
@@ -239,6 +289,14 @@ def main():
                 evaluate(agent, Path(args.value), args.limit, traces)
             elif args.action == "maintain":
                 print(json.dumps(graph.maintain(args.limit, apply=True, rounds=args.split_rounds)))
+            elif args.repair_pending:
+                print(
+                    json.dumps(
+                        graph.repair_pending(
+                            args.value, workers=args.workers, checkpoint=args.checkpoint
+                        )
+                    )
+                )
             else:
                 print(json.dumps(graph.supplement(args.value)))
             print(

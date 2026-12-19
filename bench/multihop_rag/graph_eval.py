@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from mcs import Embedding, RequestBudget, create_agent
+from mcs.core.checkpoint import replace_checkpoint
 from mcs.core.request_budget import request_scope
 
 from .data import MultiHopDataLoader
@@ -54,18 +55,6 @@ class Meter:
 
     def usage(self):
         return dict(calls=self.calls, texts=self.texts, errors=self.errors)
-
-
-def replace_checkpoint(tmp, target):
-    # Windows denies replacement while a reader briefly holds the destination.
-    for attempt in range(12):
-        try:
-            tmp.replace(target)
-            return
-        except PermissionError:
-            if attempt == 11:
-                raise
-            time.sleep(min(0.01 * 2**attempt, 1))
 
 
 def save(folder, report):

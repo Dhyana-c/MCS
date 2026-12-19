@@ -1,37 +1,28 @@
-"""Checkpointed full-corpus run. Only extraction is speculative. Resolve and write in corpus order."""
+"""Checkpointed full-corpus run. Shared graph ingest, optional endpoint repair, answer and grading."""
 
 import argparse
 import hashlib
-import json
 import os
 import random
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import mean
 
 from mcs import Embedding, RequestBudget, create_agent
-from mcs.core.ingest import EXTRACT, RESOLVE, ranges, validate
-from mcs.core.provenance import manifest
-from mcs.core.request_budget import BudgetError, request_scope
-from mcs.stores.graph_store import REALITY
+from mcs.core.checkpoint import read, write
+from mcs.core.ingest import EXTRACT, RESOLVE
+from mcs.core.request_budget import BudgetError
+from mcs.core.supplement import REPAIR
 from mcs_agent.llms import OpenAIAgentLLM
 
 from .data import MultiHopDataLoader
-from .graph_eval import Meter, replace_checkpoint, save
-from .graph_metrics import chunk_baseline, score, snapshot
-
-
-def write(path, value):
-    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf8")
-    replace_checkpoint(tmp, path)
-
-
-def read(path):
-    return json.loads(path.read_text(encoding="utf8"))
+from .graph_eval import Meter, save
+from .graph_metrics import answer_question, snapshot
+from .metrics import aggregate_metrics
+from .repair import JUDGE, grade, repair
 
 
 class CachedMeter(Meter):
@@ -88,7 +79,9 @@ class CappedModel(OpenAIAgentLLM):
 
     def chat(self, messages, tools):
         system = messages[0]["content"]
-        kind = "extract" if system == EXTRACT else "resolve" if system == RESOLVE else "query"
+        kind = {EXTRACT: "extract", RESOLVE: "resolve", REPAIR: "repair", JUDGE: "grade"}.get(
+            system, "query"
+        )
         for attempt in range(5):
             with self.lock:
                 if self.blocked or self.counts["charged"] + 50000 > self.cap:
@@ -127,166 +120,11 @@ class CappedModel(OpenAIAgentLLM):
             return result
 
 
-def isolate_invalid(text, data):
-    """Quarantine unsupported claims and their dependents, never relax source validation."""
-    accepted = {"entities": [], "facts": [], "events": []}
-    rejected = []
-    for section in accepted:
-        items = data.get(section)
-        if not isinstance(items, list):
-            raise ValueError("Incomplete extraction")
-        for item in items:
-            accepted[section].append(item)
-            try:
-                validate(text, accepted)
-                if section == "entities" and (
-                    not all(isinstance(a, str) for a in item.get("aliases", []))
-                    or not isinstance(item.get("description") or "", str)
-                ):
-                    raise ValueError("Invalid identity")
-                if not isinstance(item.get("anchor") or "", str):
-                    raise ValueError("Invalid anchor")
-            except (ValueError, TypeError, AttributeError, KeyError, OverflowError) as exc:
-                accepted[section].pop()
-                rejected.append(dict(section=section, item=item, error=str(exc)[:120]))
-    if rejected:
-        accepted["rejected"] = rejected
-    return accepted
-
-
-def extract(writer, text, path):
-    if path.exists():
-        result = read(path)
-        validate(text, result)
-        return result
-    prompt = text
-    best = None
-    for attempt in range(4):
-        try:
-            with request_scope(writer.budget):
-                data = writer.ask(EXTRACT, prompt)
-            result = isolate_invalid(text, data)
-            if result.get("rejected"):
-                if best is None or len(result["rejected"]) < len(best["rejected"]):
-                    best = result
-                if attempt < 1 or not best["entities"] and attempt < 3:
-                    raise ValueError("Invalid evidence")
-                result = best
-            validate(text, result)
-            write(path, result)
-            return result
-        except BudgetError:
-            raise
-        except (ValueError, KeyError, TypeError, OverflowError) as exc:
-            if attempt == 3:
-                if best is None:
-                    # Preserve the source for retrieval, without asserting any claims.
-                    best = dict(
-                        entities=[],
-                        facts=[],
-                        events=[],
-                        rejected=[
-                            dict(section="unparsed_chunk", error=type(exc).__name__, attempts=4)
-                        ],
-                    )
-                write(path, best)
-                return best
-            prompt = f"重新抽取。上次未通过校验 ({type(exc).__name__})。只输出合法 JSON；quote 从原文连续复制，time 必须出现在自己的 quote 中。所有 refs 必须已声明。原文如下：\n{text}"
-
-
-def batches(jobs, width):
-    """At most one chunk per article per wave, preserving order inside the article."""
-    docs = {}
-    for job in jobs:
-        docs.setdefault(job[1], deque()).append(job)
-    active = deque(docs.values())
-    while active:
-        queues = [active.popleft() for _ in range(min(width, len(active)))]
-        yield [q.popleft() for q in queues]
-        active.extendleft(q for q in reversed(queues) if q)
-
-
-def speculate(writer, future):
-    data = future.result()
-    memo = {}
-    with request_scope(writer.budget), writer.reuse_decisions(memo):
-        writer.resolve(data, REALITY)
-    return data, memo
-
-
-def prepared(g, jobs, folder, workers, width):
-    waves = iter(batches(jobs, width))
-    with ThreadPoolExecutor(workers) as reads, ThreadPoolExecutor(width) as choices:
-        waiting = deque()
-        while True:
-            while len(waiting) * width < max(workers * 4, width * 3):
-                wave = next(waves, None)
-                if not wave:
-                    break
-                items = []
-                for job in wave:
-                    part = job[0]
-                    path = folder / "cache" / (hashlib.sha256(part.encode()).hexdigest() + ".json")
-                    items.append((job, reads.submit(extract, g.writer, part, path)))
-                waiting.append(items)
-            if not waiting:
-                return
-            items = waiting.popleft()
-            if len(items) == 1:
-                job, future = items[0]
-                yield job, future.result(), {}
-                continue
-            # No graph writes until the whole read-only wave has finished.
-            futures = [choices.submit(speculate, g.writer, f) for _, f in items]
-            ready = [f.result() for f in futures]
-            for (job, _), (data, memo) in zip(items, ready, strict=True):
-                yield job, data, memo
-
-
 def build(g, docs, args, report):
     folder = args.folder
-    jobs = []
-    for d in docs:
-        text = f"{d.title}\n{d.source} | {d.published_at}\n{d.body}"
-        parts = list(ranges(text, args.chunk))
-        original, doc = manifest(g.store, text, d.url, REALITY, None, parts)
-        done = {k for (k,) in g.store.rows("SELECT chunk FROM documents WHERE doc=?", doc)}
-        pos = 0
-        for i, part in enumerate(parts):
-            if str(i) not in done:
-                jobs.append((part, doc, str(i), original, pos))
-            pos += len(part)
-    report["remaining"] = len(jobs)
-    save(folder, report)
-    width = getattr(args, "resolve_workers", 1)
-    if width > 1 and g.index.encoder:
-        missing = g.store.rows(
-            """SELECT j.obj FROM vector_jobs j JOIN nodes n ON n.id=j.obj
-            LEFT JOIN vectors v ON v.obj=j.obj AND v.model=? WHERE v.obj IS NULL""",
-            g.index.encoder.fingerprint,
-        )
-        g.index.prepare_centers([k for (k,) in missing])
-    for (part, doc, chunk, original, pos), data, memo in prepared(
-        g, jobs, folder, args.workers, width
-    ):
-        if data.get("rejected"):
-            folder.joinpath("quarantine").mkdir(exist_ok=True)
-            write(
-                folder / "quarantine" / f"{original}-{chunk}.json",
-                dict(doc=doc, chunk=chunk, rejected=data["rejected"]),
-            )
-        with g.writer.reuse_decisions(memo):
-            g.ingest(
-                part,
-                doc=doc,
-                chunk=chunk,
-                location=(original, pos),
-                data=data,
-                defer_neighborhoods=width > 1,
-            )
-        report["remaining"] -= 1
-        report["last_doc"] = doc
-        report["last_chunk"] = chunk
+
+    def progress(state):
+        report.update(state)
         report["usage"] = (
             dict(g.writer.llm.counts)
             if isinstance(g.writer.llm, CappedModel)
@@ -298,6 +136,16 @@ def build(g, docs, args, report):
                 "SELECT count(*) FROM (SELECT d.doc FROM documents d JOIN originals o ON d.doc=o.doc GROUP BY d.doc HAVING count(*)=json_array_length(o.lengths))"
             )[0][0]
         save(folder, report)
+
+    documents = ((d.url, f"{d.title}\n{d.source} | {d.published_at}\n{d.body}") for d in docs)
+    g.ingest_documents(
+        documents,
+        checkpoint=folder,
+        chunk_chars=args.chunk,
+        workers=args.workers,
+        resolve_workers=getattr(args, "resolve_workers", 1),
+        progress=progress,
+    )
     for d in docs:
         body = "".join(
             r[0]
@@ -317,12 +165,6 @@ def build(g, docs, args, report):
             for item in read(path)["rejected"]
         )
     )
-    if width > 1 and g.index.encoder:
-        report["status"] = "indexing"
-        save(folder, report)
-        g.index.refresh(10000, batch_size=256)
-    else:
-        g.index.refresh(10000)
     if g.store.rows("SELECT 1 FROM vector_jobs LIMIT 1"):
         raise RuntimeError("Index not ready")
     report["status"] = "checking"
@@ -331,35 +173,18 @@ def build(g, docs, args, report):
 
 
 def evaluate(agent, traces, questions, folder, report, model):
-    import copy
-
     width = report.get("query_workers", 1)
 
     def answer(q):
         path = folder / "answers" / (q.query_id + ".json")
         if not path.exists():
-            local = copy.copy(agent)
-            local_traces = []
-            local.on_trace = local_traces.append if width > 1 else traces.append
-            if width == 1:
-                traces.clear()
-                local_traces = traces
-            start = time.perf_counter()
-            reply = local.chat(
-                q.query
-                + "\nVerify each relevant article by calling read_source on its original S source ID. Return only a short answer in English followed by [R#] citations. If the sources do not establish the answer, return Insufficient information."
-            )
-            if model.blocked:
-                raise BudgetError("Global budget or endpoint failure")
-            result = score(agent.memory, q, reply, local_traces[-1])
-            result["seconds"] = time.perf_counter() - start
-            ranks = chunk_baseline(agent.memory, q)
-            result["gold_chunk_ranks_at_5"] = ranks
-            result["chunk_recall_at_5"] = (
-                mean(rank is not None for rank in ranks) if ranks else None
-            )
+            result = answer_question(agent, q, traces if width == 1 else [], model)
             write(path, result)
-        return read(path)
+        row = read(path)
+        if not row.get("citation_formats"):
+            for name in ("cited_recall", "cited_sentence_recall", "full_chunk_recall"):
+                row[name] = None
+        return row
 
     results = []
     with ThreadPoolExecutor(width) as pool:
@@ -367,7 +192,9 @@ def evaluate(agent, traces, questions, folder, report, model):
             results.append(result)
             report.update(
                 answered=len(results),
-                usage=read(folder / "usage.json"),
+                usage=dict(model.counts)
+                if isinstance(model, CappedModel)
+                else read(folder / "usage.json"),
                 terminations=dict(Counter(r["termination"] for r in results)),
             )
             report["metrics"] = {}
@@ -384,7 +211,16 @@ def evaluate(agent, traces, questions, folder, report, model):
                 ):
                     values = [r[key] for r in group if r[key] is not None]
                     stats[key] = mean(values) if values else None
+                    stats[key + "_n"] = len(values)
             save(folder, report)
+    if all("ranked" in r for r in results):
+        report["evidence_retrieval"] = aggregate_metrics(results, [2, 4, 10])
+        for name in ("ranked_docs", "ranked_used"):
+            if all(name in row for row in results):
+                report[name] = aggregate_metrics(
+                    [dict(row, ranked=row[name]) for row in results], [2, 4, 10]
+                )
+        save(folder, report)
 
 
 def main():
@@ -400,6 +236,12 @@ def main():
     p.add_argument("--chunk", type=int, default=1400)
     p.add_argument("--cap", type=int, default=60000000)
     p.add_argument("--resume", action="store_true")
+    p.add_argument(
+        "--repair-from",
+        type=Path,
+        help="Copy a full run, recover pending relations, evaluate and grade",
+    )
+    p.add_argument("--grade", action="store_true")
     args = p.parse_args()
     if (
         not args.model
@@ -422,6 +264,14 @@ def main():
         corpus=hashlib.sha256(repr(docs).encode()).hexdigest(),
         questions=hashlib.sha256(repr(questions).encode()).hexdigest(),
     )
+    if args.repair_from:
+        args.grade = True
+        baseline = read(args.repair_from / "config.json")
+        if any(baseline[k] != v for k, v in config.items()) or read(
+            args.repair_from / "report.json"
+        ).get("verified_articles") != len(docs):
+            p.error("Expected a verified matching baseline")
+        config["baseline"] = str(args.repair_from.resolve())
     if args.resume:
         if read(folder / "config.json") != config:
             p.error("Mismatched resume configuration")
@@ -429,9 +279,24 @@ def main():
         folder.mkdir(parents=True)
         (folder / "cache").mkdir()
         (folder / "answers").mkdir()
+        if args.repair_from:
+            import sqlite3
+            from contextlib import closing
+
+            source = (args.repair_from / "graph.db").resolve().as_uri() + "?mode=ro"
+            with (
+                closing(sqlite3.connect(source, uri=True)) as db,
+                closing(sqlite3.connect(folder / "graph.db")) as dst,
+            ):
+                db.backup(dst)
+            write(
+                folder / "usage.json", {"charged": read(args.repair_from / "usage.json")["charged"]}
+            )
         write(folder / "config.json", config)
     report = dict(
         status="building",
+        pipeline="graph.ingest_documents + MemoryAgent",
+        evidence_order="USED and inline citations",
         articles=len(docs),
         sample=dict(Counter(q.question_type for q in questions)),
         seed=args.seed,
@@ -453,10 +318,24 @@ def main():
         max_turns=12,
     )
     try:
+        if args.repair_from:
+            report["baseline_charge"] = read(args.repair_from / "usage.json")["charged"]
+            report["baseline_quarantined"] = read(args.repair_from / "report.json").get(
+                "quarantined"
+            )
+            # During supplements, resolve against supplied entity IDs, aliases and matching
+            # participant sets. Rebuild all dirty vectors before read-only evaluation.
+            agent.memory.index.encoder = None
+            try:
+                repair(agent.memory, folder, args.workers, report, model)
+            finally:
+                agent.memory.index.encoder = meter
         build(agent.memory, docs, args, report)
         report["status"] = "evaluating"
         save(folder, report)
         evaluate(agent, traces, questions, folder, report, model)
+        if args.grade:
+            grade(agent.memory, folder, questions, args.workers, report, model)
         report["status"] = "complete"
     except Exception as exc:
         report.update(failed_at=report["status"], status="failed", error=type(exc).__name__)
