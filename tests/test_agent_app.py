@@ -184,3 +184,122 @@ def test_app_import_without_fastapi_gives_friendly_hint():
         f"期望 ImportError，实际 stdout={out!r} stderr={result.stderr!r}"
     )
     assert "mcs-core[agent]" in out, f"错误消息缺安装提示：{out!r}"
+
+
+def test_build_agent_from_env_requires_allow_estimate(monkeypatch, tmp_path):
+    cfg = tmp_path / "mcs.yaml"
+    cfg.write_text(
+        f"write_llm: deepseek_llm\n"
+        f"read_llm: deepseek_llm\n"
+        f"plugin_configs:\n"
+        f"  sqlite_storage:\n"
+        f"    path: '{(tmp_path / 'mem.db').as_posix()}'\n"
+        f"  deepseek_llm:\n"
+        f"    api_key: dummy\n"
+        f"    model: deepseek-chat\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MCS_CONFIG", str(cfg))
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "sk-test")
+    monkeypatch.delenv("MCS_ALLOW_ESTIMATE", raising=False)
+
+    import pytest
+
+    from mcs_agent.app import build_agent_from_env
+
+    with pytest.raises(SystemExit, match="MCS_ALLOW_ESTIMATE=1"):
+        build_agent_from_env()
+
+
+def test_build_agent_from_env_with_allow_estimate_serves_chat_and_graph(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from mcs_agent import app as app_mod
+    from mcs_agent.app import build_agent_from_env
+    from mcs_agent.llms.openai import OpenAIAgentLLM
+
+    db_path = tmp_path / "mem.db"
+    cfg = tmp_path / "mcs.yaml"
+    cfg.write_text(
+        f"write_llm: deepseek_llm\n"
+        f"read_llm: deepseek_llm\n"
+        f"token_budget: 4096\n"
+        f"plugin_configs:\n"
+        f"  sqlite_storage:\n"
+        f"    path: '{db_path.as_posix()}'\n"
+        f"  deepseek_llm:\n"
+        f"    api_key: dummy\n"
+        f"    model: deepseek-chat\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MCS_CONFIG", str(cfg))
+    monkeypatch.setenv("AGENT_LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("MCS_ALLOW_ESTIMATE", "1")
+
+    def fake_create(**kwargs):
+        msg = SimpleNamespace(
+            model_dump=lambda: {"role": "assistant", "content": "你好，我在。", "tool_calls": None}
+        )
+        usage = SimpleNamespace(
+            prompt_tokens=20,
+            completion_tokens=5,
+            total_tokens=25,
+            completion_tokens_details=None,
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=usage
+        )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+    monkeypatch.setattr(OpenAIAgentLLM, "_get_client", lambda self: fake_client)
+
+    agent = build_agent_from_env()
+    try:
+        assert agent.request_budget.strict is False
+        assert agent.memory.view_bytes == 4096
+        res = agent.memory.ingest(
+            "张三在研发部工作。",
+            data={
+                "entities": [
+                    {"id": "a", "name": "张三", "quote": "张三"},
+                    {"id": "b", "name": "研发部", "quote": "研发部"},
+                ],
+                "facts": [{"text": "张三在研发部工作", "refs": ["a", "b"], "quote": "张三在研发部工作"}],
+                "events": [],
+            },
+        )
+        client = TestClient(create_app(agent))
+        r_chat = client.post("/chat", json={"message": "你好"})
+        assert r_chat.status_code == 200
+        assert r_chat.json() == {"reply": "你好，我在。"}
+
+        r_root = client.get("/graph/expand")
+        assert r_root.status_code == 200
+        ids = {n["id"] for n in r_root.json()["nodes"]}
+        assert res["entities"]["a"] in ids
+
+        r_node = client.get("/graph/expand", params={"node_id": res["entities"]["a"]})
+        assert r_node.status_code == 200
+        assert r_node.json()["node"]["name"] == "张三"
+        assert r_node.json()["edges"]
+
+        assert client.get("/graph/expand", params={"node_id": "missing"}).status_code == 404
+    finally:
+        agent.memory.shutdown()
+
+    import sys
+    import types
+
+    closed = []
+    fake_agent = SimpleNamespace(memory=SimpleNamespace(shutdown=lambda: closed.append(True)))
+    monkeypatch.setattr(app_mod, "build_agent_from_env", lambda: fake_agent)
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        types.SimpleNamespace(run=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stop"))),
+    )
+    try:
+        app_mod.run()
+    except RuntimeError:
+        pass
+    assert closed == [True]

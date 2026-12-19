@@ -7,7 +7,7 @@ entry points without maintaining a second runtime.
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from mcs.core.builder import MCSBuilder
 from mcs.core.graph import Graph

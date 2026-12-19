@@ -104,7 +104,7 @@ class AgentConfig:
     backend: AgentLLMInterface | None = None
     thinking: str | None = None
     embedding: Embedding | None = None
-    view_bytes: int = 12000
+    view_bytes: int | None = None
     auto_split: bool = False
     auto_revise: bool = False
     trace_path: str | None = None
@@ -158,6 +158,7 @@ class AgentConfig:
             tools=tools,
             storage=data.get("storage"),
             thinking=data.get("thinking"),
+            view_bytes=data.get("view_bytes"),
             embedding=Embedding(
                 **(data["embedding"] if isinstance(data.get("embedding"), dict) else {})
             )
@@ -235,15 +236,16 @@ class AgentBuilder:
                 memory.auto_revise = cfg.auto_revise
                 memory.auto_split = cfg.auto_split
                 memory.index.encoder = cfg.embedding
-                memory.view_bytes = cfg.view_bytes
-                memory.index.hop_bytes = min(memory.index.hop_bytes, cfg.view_bytes)
+                if cfg.view_bytes is not None:
+                    memory.view_bytes = cfg.view_bytes
+                memory.index.hop_bytes = min(memory.index.hop_bytes, memory.view_bytes)
             else:
                 memory = Graph(
                     path,
                     llm=backend,
                     embedding=cfg.embedding,
                     budget=budget,
-                    view_bytes=cfg.view_bytes,
+                    view_bytes=12000 if cfg.view_bytes is None else cfg.view_bytes,
                     auto_split=cfg.auto_split,
                     trace_path=cfg.trace_path,
                     auto_revise=cfg.auto_revise,
@@ -313,7 +315,7 @@ def create_agent(
     auto_split: bool = False,
     auto_revise: bool = False,
     trace_path: str | None = None,
-    view_bytes: int = 12000,
+    view_bytes: int | None = None,
     allow_learn: bool | None = None,
     evidence_guidance: bool = False,
     budget: RequestBudget | None = None,

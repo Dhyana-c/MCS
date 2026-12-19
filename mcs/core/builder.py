@@ -44,7 +44,7 @@ class MCSBuilder:
             raise NotImplementedError("Legacy traversal limits have no Graph equivalent")
         if cfg.write_llm not in _LLM_NAMES:
             raise ValueError(f"Native Graph requires one of {sorted(_LLM_NAMES)} as write_llm")
-        if cfg.read_llm != cfg.write_llm:
+        if cfg.read_llm and cfg.read_llm != cfg.write_llm:
             raise NotImplementedError("Graph uses one model backend; distinct read/write LLMs are unsupported")
         for name, values in cfg.plugin_configs.items():
             if name not in _LLM_NAMES | {"sqlite_storage"} and values:

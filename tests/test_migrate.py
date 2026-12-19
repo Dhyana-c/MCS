@@ -117,3 +117,120 @@ def test_migration_rejects_a_graph_for_another_target(tmp_path):
         assert not second.exists()
     finally:
         graph.shutdown()
+
+
+def test_migrate_long_chunk_and_pure_resume_preserves_counts_and_samples(tmp_path):
+    source = tmp_path / "legacy_long.db"
+    target = tmp_path / "native_long.db"
+    checkpoint = tmp_path / "ckpt_long"
+    long_text = ("第一行内容。\n" + "长段落" * 1600 + "\n") * 2  # > 9,600 chars
+    db = sqlite3.connect(source)
+    db.executescript(
+        """
+        CREATE TABLE nodes(id TEXT PRIMARY KEY, node_class TEXT, universe TEXT, extensions_json TEXT);
+        CREATE TABLE edges(id TEXT PRIMARY KEY, source_id TEXT, target_id TEXT);
+        CREATE TABLE document_chunks(
+            doc_id TEXT, chunk_id TEXT, content_hash TEXT, content TEXT,
+            PRIMARY KEY(doc_id, chunk_id));
+        """
+    )
+    ext = {"source_tracking": {"sources": [{"doc_id": "big", "chunk_id": "0"}]}}
+    db.execute(
+        "INSERT INTO nodes VALUES('e1','概念','__reality__',?)", (json.dumps(ext),)
+    )
+    db.execute(
+        "INSERT INTO document_chunks VALUES('big','0',?,?)",
+        (hashlib.sha256(long_text.encode()).hexdigest(), long_text),
+    )
+    db.commit()
+    db.close()
+
+    empty = json.dumps({"entities": [], "facts": [], "events": []})
+    llm = provider(lambda _: {"content": empty})
+    first = migrate(source, target, llm=llm, checkpoint=checkpoint)
+    assert first["chunks_migrated"] == 1
+    assert first["source_samples_verified"] == 1
+
+    resumed = migrate(source, target, llm=llm, checkpoint=checkpoint)
+    assert resumed["chunks_migrated"] == 1
+    assert resumed["chunks_replayed"] == 0
+    assert resumed["source_samples_verified"] == 1
+
+
+def test_migrate_skipped_only_persists_state_and_tracks_wal_hash(tmp_path):
+    source = tmp_path / "legacy_skip.db"
+    target = tmp_path / "native_skip.db"
+    checkpoint = tmp_path / "ckpt_skip"
+    db = sqlite3.connect(source)
+    db.executescript(
+        """
+        CREATE TABLE nodes(id TEXT PRIMARY KEY, node_class TEXT, universe TEXT, extensions_json TEXT);
+        CREATE TABLE edges(id TEXT PRIMARY KEY, source_id TEXT, target_id TEXT);
+        CREATE TABLE document_chunks(
+            doc_id TEXT, chunk_id TEXT, content_hash TEXT, content TEXT,
+            PRIMARY KEY(doc_id, chunk_id));
+        """
+    )
+    db.execute("INSERT INTO document_chunks VALUES('missing','0','x',NULL)")
+    db.commit()
+    db.close()
+    wal = tmp_path / "legacy_skip.db-wal"
+    wal.write_bytes(b"")
+
+    empty = json.dumps({"entities": [], "facts": [], "events": []})
+    llm = provider(lambda _: {"content": empty})
+    report = migrate(source, target, llm=llm, checkpoint=checkpoint)
+    assert report["source_wal_sha256"] == hashlib.sha256(b"").hexdigest()
+    state = read(checkpoint / "state.json")
+    assert len(state["completed"]) == 1
+    assert len(state["skipped"]) == 1
+
+    wal.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="WAL snapshot"):
+        migrate(source, target, llm=llm, checkpoint=checkpoint)
+
+
+def test_cli_migrate_supports_openai_and_rejects_legacy_db_early(monkeypatch, tmp_path):
+    import sys
+
+    from mcs import __main__ as cli_mod
+    from mcs.core import migrate as migrate_mod
+    from mcs_agent.llms import OpenAIAgentLLM
+
+    source = tmp_path / "legacy.db"
+    target = tmp_path / "native.db"
+    _legacy(source)
+
+    captured = {}
+
+    def fake_migrate(src, tgt, **kwargs):
+        captured.update(src=src, tgt=tgt, **kwargs)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(migrate_mod, "migrate", fake_migrate)
+    monkeypatch.setenv("MCS_MODEL", "gpt-test")
+    monkeypatch.setenv("MCS_API_KEY", "sk-test")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "mcs",
+            "migrate",
+            "--source",
+            str(source),
+            "--target",
+            str(target),
+            "--provider",
+            "openai",
+        ],
+    )
+    cli_mod.main()
+    assert isinstance(captured["llm"], OpenAIAgentLLM)
+    assert captured["llm"].base_url == "https://api.openai.com/v1"
+
+    for action in ("query", "ingest", "evaluate"):
+        arg = str(tmp_path / "x.txt") if action != "query" else "hello"
+        monkeypatch.setattr(sys, "argv", ["mcs", action, arg, "--db", str(source)])
+        with pytest.raises(SystemExit) as exc:
+            cli_mod.main()
+        assert exc.value.code == 2

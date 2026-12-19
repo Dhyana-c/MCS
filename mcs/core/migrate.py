@@ -25,6 +25,33 @@ def _file_hash(path):
     return sha.hexdigest()
 
 
+def _wal_path(path):
+    return path.with_name(path.name + "-wal")
+
+
+def _snapshot_hashes(path):
+    wal = _wal_path(path)
+    return _file_hash(path), (_file_hash(wal) if wal.is_file() else None)
+
+
+def _read_full_chunk(native, source_id):
+    parts = []
+    start = 0
+    while True:
+        rendered = native.read_source(source_id, scope="chunk", start=start)
+        header, sep, text = rendered.partition("\n")
+        if not sep or " " not in header:
+            raise ValueError("Unexpected chunk response during migration verification")
+        meta = json.loads(header.split(" ", 1)[1])
+        parts.append(text)
+        nxt = meta.get("next_start")
+        if nxt is None:
+            return "".join(parts)
+        if type(nxt) is not int or nxt <= start:
+            raise ValueError("Non-advancing chunk page during migration verification")
+        start = nxt
+
+
 def _sources(value):
     """Read current JSON sources and the historical Source(...) representation."""
     if isinstance(value, dict):
@@ -73,12 +100,23 @@ def _chunk_rows(db):
     )
 
 
-def migrate(source, target, *, graph=None, llm=None, checkpoint=None, progress=None):
+def migrate(
+    source,
+    target,
+    *,
+    graph=None,
+    llm=None,
+    embedding=None,
+    budget=None,
+    checkpoint=None,
+    progress=None,
+):
     """Rebuild native semantics from verified original chunks, never from old edges.
 
-    The source is opened read-only and hashed before and after. Extraction failures
-    abort with a checkpoint; deterministic source-validation failures are reported
-    and skipped. The caller must close a supplied ``graph``.
+    The source (and any accompanying ``-wal`` file) is opened read-only and hashed
+    before and after. Extraction failures abort with a checkpoint; deterministic
+    source-validation failures are reported and skipped. The caller must close a
+    supplied ``graph``.
     """
     source, target = Path(source).resolve(), Path(target).resolve()
     if source == target:
@@ -87,11 +125,13 @@ def migrate(source, target, *, graph=None, llm=None, checkpoint=None, progress=N
         raise ValueError("Source must be an existing legacy plugin database")
     if target.exists() and storage_layout(target) not in (None, "graph"):
         raise ValueError("Target is not a native Graph database")
-    checkpoint = Path(checkpoint).resolve() if checkpoint else target.with_suffix(target.suffix + ".migration")
+    checkpoint = (
+        Path(checkpoint).resolve() if checkpoint else target.with_suffix(target.suffix + ".migration")
+    )
     state_path = checkpoint / "state.json"
     report_path = checkpoint / "report.json"
     checkpoint.mkdir(parents=True, exist_ok=True)
-    source_hash = _file_hash(source)
+    source_hash, source_wal_hash = _snapshot_hashes(source)
     if target.exists() and target.stat().st_size and not state_path.exists():
         raise ValueError("Refusing to merge into an existing Graph without its migration checkpoint")
     state = read(state_path) if state_path.exists() else {}
@@ -99,21 +139,31 @@ def migrate(source, target, *, graph=None, llm=None, checkpoint=None, progress=N
         raise ValueError("Migration checkpoint belongs to a different source snapshot")
     if state and state.get("target") != str(target):
         raise ValueError("Migration checkpoint belongs to a different target database")
+    if state and state.get("source_wal_hash") != source_wal_hash:
+        raise ValueError("Migration checkpoint belongs to a different source WAL snapshot")
     completed = set(state.get("completed", []))
-    skipped = state.get("skipped", [])
+    skipped = list(state.get("skipped", []))
     migrated = state.get("migrated", 0)
     replayed = state.get("replayed", 0)
     state = {
         "schema": 1,
         "source": str(source),
         "source_hash": source_hash,
+        "source_wal_hash": source_wal_hash,
         "target": str(target),
         "completed": sorted(completed),
         "skipped": skipped,
+        "migrated": migrated,
+        "replayed": replayed,
     }
     write(state_path, state)
     owns = graph is None
-    native = graph or Graph(target, llm=llm, budget=RequestBudget(strict=False))
+    native = graph or Graph(
+        target,
+        llm=llm,
+        embedding=embedding,
+        budget=budget or RequestBudget(strict=False),
+    )
     samples = []
     try:
         database_path = native.store.rows("PRAGMA database_list")[0][2]
@@ -142,6 +192,8 @@ def migrate(source, target, *, graph=None, llm=None, checkpoint=None, progress=N
                 if reasons:
                     skipped.append({"doc": doc, "chunk": chunk, "reasons": reasons})
                     completed.add(key)
+                    state.update(completed=sorted(completed), skipped=skipped)
+                    write(state_path, state)
                     continue
                 universe = next(iter(owners))
                 result = native.ingest(content, doc=doc, chunk=str(chunk), universe=universe)
@@ -163,19 +215,30 @@ def migrate(source, target, *, graph=None, llm=None, checkpoint=None, progress=N
                     progress({"doc": doc, "chunk": chunk, "universe": universe})
         finally:
             db.close()
+        if len(samples) < 10:
+            seen_ids = {sid for sid, _ in samples}
+            for sid, body in native.store.rows(
+                "SELECT id, body FROM documents ORDER BY id LIMIT ?", 10
+            ):
+                if sid not in seen_ids:
+                    samples.append((sid, body))
+                    if len(samples) >= 10:
+                        break
         for source_id, content in samples:
-            if content not in native.read_source(source_id, scope="chunk"):
+            if _read_full_chunk(native, source_id) != content:
                 raise ValueError("Migrated source sampling failed")
         target_integrity = native.store.rows("PRAGMA integrity_check")[0][0]
         if target_integrity != "ok" or native.store.rows("PRAGMA foreign_key_check"):
             raise ValueError("Migrated Graph integrity check failed")
-        if _file_hash(source) != source_hash:
+        after_hash, after_wal_hash = _snapshot_hashes(source)
+        if after_hash != source_hash or after_wal_hash != source_wal_hash:
             raise ValueError("Legacy source bytes changed during migration")
         report = {
             "schema": 1,
             "status": "completed",
             "source": str(source),
             "source_sha256": source_hash,
+            "source_wal_sha256": source_wal_hash,
             "source_unchanged": True,
             "target": str(target),
             "legacy_nodes_not_converted": legacy_nodes,

@@ -27,6 +27,7 @@ import signal
 import sys
 from typing import Any
 
+from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
 from mcs_agent.builder import create_agent
 from mcs_agent.llms import AGENT_LLM_REGISTRY
@@ -45,8 +46,8 @@ class _McpConfigError(Exception):
     """
 
 
-def _resolve_config_path(argv: list[str] | None) -> str | None:
-    """解析配置路径：``--config`` CLI 参数优先，否则取 ``MCS_CONFIG`` 环境变量。"""
+def _resolve_cli_args(argv: list[str] | None) -> tuple[str | None, bool]:
+    """解析配置路径与预算估算开关：CLI 参数优先，否则读环境变量。"""
     parser = argparse.ArgumentParser(
         prog="mcs-mcp",
         description="MCS MCP server (stdio). Reads a YAML config and serves query/ingest via mcs_agent.",
@@ -56,8 +57,20 @@ def _resolve_config_path(argv: list[str] | None) -> str | None:
         "-c",
         help="path to MCS YAML config (overrides the MCS_CONFIG env var)",
     )
+    parser.add_argument(
+        "--allow-estimate",
+        action="store_true",
+        help="allow local UTF-8 byte estimation instead of a verified provider counter",
+    )
     args, _ = parser.parse_known_args(argv)
-    return args.config or os.environ.get("MCS_CONFIG")
+    allow_estimate = args.allow_estimate or os.environ.get(
+        "MCS_ALLOW_ESTIMATE", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    return args.config or os.environ.get("MCS_CONFIG"), allow_estimate
+
+
+def _resolve_config_path(argv: list[str] | None) -> str | None:
+    return _resolve_cli_args(argv)[0]
 
 
 def _llm_config_from_mcs(mcs_config: MCSConfig) -> dict:
@@ -134,10 +147,26 @@ class MCPServer:
     用锁串行化写入并维护 Store 关闭状态，本类不自建 executor。
     """
 
-    def __init__(self, config_path: str) -> None:
+    def __init__(
+        self,
+        config_path: str,
+        *,
+        allow_estimate: bool = False,
+        budget: RequestBudget | None = None,
+    ) -> None:
         self._config_path = config_path
         mcs_config = MCSConfig.from_file(config_path)
         kwargs = _llm_config_from_mcs(mcs_config)  # 早失败（_McpConfigError）
+        if budget is not None:
+            kwargs["budget"] = budget
+        elif allow_estimate:
+            kwargs["budget"] = RequestBudget(strict=False)
+        else:
+            raise _McpConfigError(
+                "strict request budget requires a trusted counter via Python "
+                "`MCPServer(..., budget=RequestBudget(counter=...))`, or opt in with "
+                "`--allow-estimate` / `MCS_ALLOW_ESTIMATE=1`"
+            )
         # create_agent → AgentBuilder.build 直接构造原生 Graph；同步段完成数据库初始化。
         self._agent: MemoryAgent = create_agent(**kwargs)
 
@@ -163,11 +192,9 @@ class MCPServer:
         return self._agent.chat(query)
 
     def run_ingest(self, text: str, work_id: str | None = None) -> str:
-        """ingest 工具处理：``agent.memory.learn`` 写图（不经 agent ReAct loop；MCS 写管线内
-        LLM 抽取必然）。``learn`` 由 Graph 锁串行化；同样需 offload。
+        """ingest 工具处理：``agent.memory.learn`` 写图（不经 agent ReAct loop）。
 
-        ``work_id`` 非空按作品 universe 摄入（透传到 ``learn`` → ``IngestInput.work_id`` →
-        ③b 作品叙事事件抽取）；为空走现实 str 归一化（现状不变）。
+        ``work_id`` 非空时作为目标 ``universe`` 透传给 ``learn``；为空则写入 ``__reality__``。
         """
         return self._agent.memory.learn(text, work_id=work_id)
 
@@ -250,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     → 反推 ``LLMConfig`` → ``create_agent`` 构 ``MemoryAgent`` → 经 FastMCP stdio 服务。
     缺配置 / 文件不存在 / mcp 缺失 / 反推失败 / build 失败 MUST 清晰报错并以非零码退出。
     """
-    config_path = _resolve_config_path(argv)
+    config_path, allow_estimate = _resolve_cli_args(argv)
     if not config_path:
         sys.stderr.write(
             "error: no MCS config. Set the MCS_CONFIG env var or pass --config PATH.\n"
@@ -274,7 +301,9 @@ def main(argv: list[str] | None = None) -> int:
 
     server: MCPServer | None = None
     try:
-        server = MCPServer(config_path)  # 反推 + create_agent；失败抛 _McpConfigError 等
+        server = MCPServer(
+            config_path, allow_estimate=allow_estimate
+        )  # 反推 + create_agent；失败抛 _McpConfigError 等
     except _McpConfigError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 1

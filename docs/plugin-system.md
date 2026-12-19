@@ -1,4 +1,8 @@
-# 插件体系
+# 插件体系（已退役）
+
+> **历史归档文档**：提交 `47c2169` 已移除运行时插件体系（`mcs/core/plugin.py`、`mcs/interfaces/*`、`mcs/plugins/*`）。本页仅保留供查阅历史提交，**不适用于当前代码**。
+>
+> 当前架构与兼容边界见[架构总览](architecture.md)和[迁移与兼容边界](migration.md)。
 
 > MCS 的核心引擎稳定不变，功能通过插件链组合。本文讲清 13 类插件、统一基类、注册机制、生命周期，
 > 以及如何写一个自定义插件。契约见 [`openspec/specs/plugin-protocol`](../openspec/specs/plugin-protocol/spec.md)。

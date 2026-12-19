@@ -29,6 +29,7 @@ except ImportError as exc:  # pragma: no cover - 仅 core-only 安装（无 [age
         "装一下即可：pip install mcs-core[agent]"
     ) from exc
 
+from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
 from mcs_agent.builder import AgentBuilder, AgentConfig, LLMConfig
 from mcs_agent.loop import MemoryAgent
@@ -156,10 +157,27 @@ def build_agent_from_env() -> MemoryAgent:
     model = os.environ.get("AGENT_LLM_MODEL", "deepseek-chat")
     base_url = os.environ.get("AGENT_LLM_BASE_URL") or None
     provider = os.environ.get("AGENT_LLM_PROVIDER", "deepseek")
+    allow_estimate = os.environ.get("MCS_ALLOW_ESTIMATE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not allow_estimate:
+        raise SystemExit(
+            "Strict request budget requires a trusted counter via Python "
+            "`create_app(create_agent(..., budget=RequestBudget(counter=...)))`, "
+            "or set MCS_ALLOW_ESTIMATE=1 to opt in to UTF-8 byte estimation."
+        )
 
     mcs_config = MCSConfig.from_file(config_path)
     llm = LLMConfig(provider=provider, model=model, api_key=api_key, base_url=base_url)
-    config = AgentConfig(llm=llm, mcs_config=mcs_config, on_trace=_on_trace)
+    config = AgentConfig(
+        llm=llm,
+        mcs_config=mcs_config,
+        request_budget=RequestBudget(strict=False),
+        on_trace=_on_trace,
+    )
     return AgentBuilder(config).build()
 
 
@@ -168,5 +186,11 @@ def run(host: str = "127.0.0.1", port: int = 8000) -> None:
     import uvicorn
 
     agent = build_agent_from_env()
-    app = create_app(agent)
-    uvicorn.run(app, host=host, port=port)
+    try:
+        app = create_app(agent)
+        uvicorn.run(app, host=host, port=port)
+    finally:
+        memory = getattr(agent, "memory", None)
+        shutdown = getattr(memory, "shutdown", None)
+        if callable(shutdown):
+            shutdown()

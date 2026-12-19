@@ -495,6 +495,31 @@ def test_main_no_llm_plugin_returns_1(monkeypatch, tmp_path):
     assert main([]) == 1
 
 
+def test_mcp_server_requires_budget_or_allow_estimate(tmp_path):
+    cfg = _write_minimal_config(tmp_path)
+    with pytest.raises(_McpConfigError, match="allow-estimate"):
+        MCPServer(cfg)
+
+    server = MCPServer(cfg, allow_estimate=True)
+    try:
+        assert server._agent.request_budget.strict is False
+    finally:
+        server.shutdown()
+
+
+def test_resolve_cli_args_parses_allow_estimate(monkeypatch, tmp_path):
+    from mcs_mcp.server import _resolve_cli_args
+
+    monkeypatch.delenv("MCS_ALLOW_ESTIMATE", raising=False)
+    path, allow = _resolve_cli_args(["--config", str(tmp_path / "a.yaml"), "--allow-estimate"])
+    assert path == str(tmp_path / "a.yaml")
+    assert allow is True
+
+    monkeypatch.setenv("MCS_ALLOW_ESTIMATE", "1")
+    _, allow_env = _resolve_cli_args(["--config", str(tmp_path / "a.yaml")])
+    assert allow_env is True
+
+
 # ── 辅助 ────────────────────────────────────────────────────────────────────
 
 

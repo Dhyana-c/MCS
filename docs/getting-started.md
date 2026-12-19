@@ -1,7 +1,8 @@
 # 上手指南
 
-> 5 分钟从零跑通 MCS：安装 → 创建实例 → 写入 → 查询 → 持久化 → MCP 接入 → Agent 启动。
-> 更深的概念见 [architecture.md](architecture.md) 与 [graph-model-design.md](graph-model-design.md)。
+[文档索引](INDEX.md) · [核心理念](concepts.md) · [图模型与建图](graph.md) · [多跳检索](retrieval.md) · [迁移与兼容边界](migration.md)
+
+从零跑通 MCS 原生 `Graph`：安装 → 离线演示 → 写入与建图 → 检索与回答 → 维护 → 迁移旧库 / 启动服务。
 
 ## 1. 安装
 
@@ -12,118 +13,132 @@ python -m venv .venv
 pip install -e ".[dev]"
 ```
 
-可选依赖按需装：`.[claude]`（Claude 后端）、`.[mcp]`（MCP server）、`.[yaml]`（YAML 配置）。
+可选依赖按需安装：`.[vector]`（`numpy`，本地向量索引）、`.[claude]`（Anthropic SDK）、`.[yaml]`（PyYAML）、`.[mcp]`（MCP SDK + PyYAML）、`.[agent]`（FastAPI + Uvicorn + Pydantic）。
 
-## 2. 创建实例
+## 2. 离线演示（无需 API key）
 
-最简单的方式是 `create_mcs()` 快捷工厂：
+```powershell
+# 内存库演示压缩前后的一跳变化、有向路径与事件时间线
+.venv\Scripts\python.exe -m mcs demo
+
+# 可选：需先安装 .[vector] 并启动本机 BGE-M3 服务（http://127.0.0.1:11345/v1/embeddings）
+.venv\Scripts\python.exe -m mcs demo --vectors
+
+# 无密钥跑通 Python 示例（mock 确定性抽取）
+$env:MCS_LLM_MODE='mock'
+.venv\Scripts\python.exe examples/basic_usage.py
+.venv\Scripts\python.exe examples/wiki_example.py
+```
+
+## 3. 创建原生图并写入
+
+`Graph` 直接同步提交到 SQLite（`APP_ID = 0x4D435332`），无需手动 `save`。如果使用真实模型，`RequestBudget` 默认 `strict=True`（要求传入可信 `counter`）；本地试验请显式传 `RequestBudget(strict=False)`（UTF-8 字节估算）。
+
+### 方式 A：CLI 写入与查询
+
+CLI 不自动读取 `.env`，请在当前进程中设置 `MCS_MODEL`、`MCS_API_KEY`（及可选 `MCS_BASE_URL`）。
+
+```powershell
+# 单文件写入（可选 --version 保存文档新版本）
+.venv\Scripts\python.exe -m mcs ingest example.txt --db memory.db --version v1 --allow-estimate
+
+# 批量目录导入（支持断点续跑与并发抽取/消歧）
+.venv\Scripts\python.exe -m mcs ingest ./articles --db memory.db --checkpoint ./jobs/import --workers 6 --resolve-workers 3 --vectors --allow-estimate
+
+# 补修缺失端点的 pending 事实
+.venv\Scripts\python.exe -m mcs supplement --repair-pending --db memory.db --checkpoint ./jobs/repair --workers 6 --vectors --allow-estimate
+
+# 发起多跳查询（可选 --trace-db 记录执行回放）
+.venv\Scripts\python.exe -m mcs query "李四的正式编制在哪里？" --db memory.db --trace-db trace.db --allow-estimate
+```
+
+### 方式 B：Python（`create_agent` + `Graph`）
 
 ```python
-from mcs.presets import create_mcs
+from mcs import Graph, RequestBudget, create_agent
 
-# 知识图谱模式（默认 Phase 1 插件链）。需先设置环境变量 DEEPSEEK_API_KEY，
-# 或在 plugin_configs 里传 api_key。
-mcs = create_mcs(llm="deepseek", db_path="mcs.db")
+budget = RequestBudget(strict=False)  # 生产环境请传入 counter=...
+
+# 推荐：通过 create_agent 获取带证据的问答能力（原生参数下默认 allow_learn=False）
+agent = create_agent(
+    "memory.db",
+    provider="deepseek",
+    model="deepseek-chat",
+    api_key="sk-...",
+    budget=budget,
+    evidence_guidance=True,
+)
+try:
+    print(agent.chat("A 的正式编制在哪个部门？请核对借调记录。"))
+finally:
+    agent.memory.shutdown()
+
+# 只读检查图状态、检索与原文证据（不需要 LLM key）
+graph = Graph("memory.db")
+try:
+    print(graph.graph_summary())
+    print(graph.search("深度学习", mode="keyword"))
+    print(graph.read_source("<节点ID>", scope="context"))
+finally:
+    graph.shutdown()
 ```
 
-需要完整控制时改用 Builder：
+### 方式 C：兼容门面（`create_mcs` / `Phase1Builder`）
+
+旧调用名仍然可用，但底层只构建原生 `Graph`，不再支持自定义插件。
 
 ```python
-from mcs.entities.config import MCSConfig
-from mcs.presets import Phase1Builder
+from mcs import RequestBudget, create_mcs
 
-config = MCSConfig.knowledge_graph(write_llm="deepseek", read_llm="deepseek")
-config.plugin_configs["deepseek_llm"]["api_key"] = "your-api-key"
-mcs = Phase1Builder(config).build()    # 返回即用的 MCS 实例
+mcs = create_mcs(
+    llm="deepseek",
+    db_path="memory.db",
+    plugin_configs={"deepseek_llm": {"api_key": "sk-..."}},
+    budget=RequestBudget(strict=False),
+)
+ctx = mcs.ingest("深度学习是机器学习的一个子领域，使用多层神经网络来学习数据的表示。")
+print(ctx.native_result.source_id, ctx.native_result.fact_ids)
+mcs.shutdown()
 ```
 
-> **不带 API key 跑通**：`examples/basic_usage.py` 默认走 mock 模式（脚本化 LLM、不联网、无需 key）。
-> 想先验证接线，直接 `python examples/basic_usage.py`。
+## 4. 维护与排查
 
-## 3. 写入（ingest）
+```powershell
+# 只读查看超预算中心（不调用 LLM）
+.venv\Scripts\python.exe -m mcs plan --db memory.db
 
-`ingest()` 走写入管线：**每次把整个输入记为一个事件节点**（记录这一行为、落用户时间轴）→ 抽 `content`
-的概念 / 命题、对齐已有节点、判关系与互斥 → 事件 / source 对抽出节点连背书边 → 守门、落盘。
-入参 `str | IngestInput`——纯文本最简：
+# 显式授权执行压缩维护（会调用 LLM）
+.venv\Scripts\python.exe -m mcs maintain --db memory.db --limit 2 --allow-estimate
 
-```python
-mcs.ingest("深度学习是机器学习的一个子领域，使用多层神经网络来学习数据的表示。")
-mcs.ingest("卷积神经网络是一种专门处理网格状数据的深度学习模型。")
+# 重建向量索引（仅访问本地向量服务）
+.venv\Scripts\python.exe -m mcs reindex --db memory.db
+
+# 查来源、修订历史与查询回放
+.venv\Scripts\python.exe -m mcs source <节点ID> --db memory.db
+.venv\Scripts\python.exe -m mcs history <节点ID> --db memory.db --html history.html
+.venv\Scripts\python.exe -m mcs replay <run_id> --trace-db trace.db --html replay.html
 ```
 
-需要带**记录时间 / 出处资料**时，传结构化 `IngestInput`（timestamp / source 由规则消费、**只有 content 走 LLM**）：
+## 5. 迁移旧库
 
-```python
-from mcs.entities import IngestInput, SourceData
+如果手里有旧插件 SQLite 库，**不要直接用 `Graph` / `create_mcs` / `create_agent` 打开写入**，先做一次性只读重建迁移：
 
-mcs.ingest(IngestInput(
-    content="今天读了一篇 CNN 综述。",          # 唯一进 LLM 抽取的字段
-    timestamp="2026-06-20T10:00:00",            # 记录时间（缺省取 now）
-    source=SourceData(                          # 可选：按规则切分为 source 节点（不经 LLM）
-        name="cnn_survey.pdf", source_type="file",
-        chunks=[{"content": "第一段", "chunk_index": 0}],
-    ),
-))
+```powershell
+.venv\Scripts\python.exe -m mcs migrate --source old.db --target new.db --checkpoint ./jobs/migrate
 ```
 
-> 事件 / source **只能经 `ingest` 产生**——每次摄入自动记一个时间轴事件（带 `timestamp`），可选
-> `source` 按规则切分为 source 节点，二者都对本次抽出的概念 / 事实连背书边。没有独立的
-> `ingest_event` / `ingest_source` 入口。
+详见[迁移与兼容边界](migration.md)。
 
-## 4. 查询（query）
+## 6. 服务化部署
 
-**读查询由记忆 agent 驱动**（`mcs_agent`：`search` / `associate` / `reason` / `generalize` / `timeline` 分步游走图底座）。固定查询管线（`mcs.query()`）已退役（retire-framework-query-pipeline）——agent 的分步探索本身就是 BFS，不再需要框架侧的 5 段固定管线。上手见 [memory-agent.md](memory-agent.md)。
-
-框架仅保留**图底座原语**供 agent 与写管线复用。最低层的种子定位可直接调：
-
-```python
-seeds = mcs.query_engine.locate_seeds("深度学习")   # jieba 字面匹配名 / 别名
-for node in seeds:
-    print(node.name, "—", node.content[:80])
-```
-
-> 需要事件出处 / 叙事时间线时，用 `mcs.query_engine.get_related_events(node_id)` / `narrative_timeline(universe)`（详见 [api-reference.md](api-reference.md)）。自然语言答案由 agent 在探索后综合给出，不经框架后处理插件。
-
-## 5. 持久化
-
-默认 `auto_persist=True`，使用 SQLite：每次 `ingest()` 后自动增量落盘到 `db_path`。下次用同一路径
-`build()` 时自动加载已有图——无需手动 save / load。
-
-```python
-mcs = create_mcs(llm="deepseek", db_path="mcs.db")   # 复用上次的图
-mcs.shutdown()                                        # 退出前关闭插件与存储
-```
-
-## 6. 作为 MCP Server
-
-把 MCS 暴露成 MCP（stdio）server，供 Claude Desktop 等客户端把知识图谱当工具用（`query` / `ingest`）：
-
-```bash
-pip install -e ".[mcp]"
-export MCS_CONFIG=/path/to/mcs.yaml      # YAML 配置见 configuration.md
-mcs-mcp                                   # 或 python -m mcs_mcp
-```
-
-详见 [mcp-server.md](mcp-server.md)。
-
-## 7. 启动记忆 Agent
-
-`mcs_agent` 是一个带对话界面的 ReAct 记忆助手（自有 LLM + 12 个内置工具 + FastAPI + 前端可视化）：
-
-```bash
-export MCS_CONFIG=/path/to/mcs.yaml       # MCS 图配置
-export AGENT_LLM_API_KEY=sk-...           # agent 自有 LLM（openai 兼容端点）
-export AGENT_LLM_MODEL=deepseek-chat
-# export AGENT_LLM_BASE_URL=...           # 可选，自定义端点
-python -m mcs_agent                        # 默认起在 http://127.0.0.1:8000
-```
-
-浏览器打开 `http://127.0.0.1:8000` 即见对话 + 图谱可视化。详见 [memory-agent.md](memory-agent.md)。
+- **记忆 Agent HTTP 服务 + 前端 UI**：见[记忆 Agent](memory-agent.md)（`mcs-agent` / `python -m mcs_agent`）。
+- **MCP stdio Server**：见[MCP Server](mcp-server.md)（`mcs-mcp` / `python -m mcs_mcp`）。
+- 两者当前默认的严格 `RequestBudget` 行为见[已知问题](known-issues.md)。
 
 ## 下一步
 
-- [architecture.md](architecture.md) — 系统全景、双层结构、读写管线
-- [plugin-system.md](plugin-system.md) — 用插件扩展能力
-- [api-reference.md](api-reference.md) — 公开方法与数据类速查
-- [configuration.md](configuration.md) — 用 YAML 配置而不是写 Python
-- [faq.md](faq.md) — 常见问题
+- [核心理念](concepts.md) — 上下文作为工作记忆、可逆遗忘与能力边界
+- [架构总览](architecture.md) — 单一 `Graph` 内核、存储与目录结构
+- [API 参考](api-reference.md) — 完整公开签名速查
+- [配置说明](configuration.md) — YAML 与环境变量
+- [评测与能力边界](evaluation.md) — 复测方法与实测数据

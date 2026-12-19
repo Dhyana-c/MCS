@@ -280,3 +280,40 @@ def test_mcs_config_escape_split_source(tmp_db):
         assert agent.memory.writer.llm is not agent.llm
     finally:
         agent.memory.shutdown()
+
+
+def test_mcs_config_token_budget_preserved_and_overridable(tmp_path, tmp_db):
+    mc = MCSConfig.knowledge_graph(write_llm="deepseek")
+    mc.token_budget = 4096
+    agent = create_agent(
+        mcs_config=mc, db_path=tmp_db, llm_provider="deepseek", llm_model="m", llm_api_key="k"
+    )
+    try:
+        assert agent.memory.view_bytes == 4096
+    finally:
+        agent.memory.shutdown()
+
+    agent_override = create_agent(
+        mcs_config=mc,
+        db_path=tmp_db,
+        llm_provider="deepseek",
+        llm_model="m",
+        llm_api_key="k",
+        view_bytes=2048,
+    )
+    try:
+        assert agent_override.memory.view_bytes == 2048
+    finally:
+        agent_override.memory.shutdown()
+
+    yaml_path = _write_yaml(
+        tmp_path,
+        "agent_view.yaml",
+        {
+            "llm": {"provider": "deepseek", "model": "m", "api_key": "k"},
+            "db_path": tmp_db,
+            "view_bytes": 3072,
+        },
+    )
+    cfg = AgentConfig.from_file(yaml_path)
+    assert cfg.view_bytes == 3072

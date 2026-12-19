@@ -1,11 +1,10 @@
-"""MemoryAgent 的可配置工具注册表。
+"""MemoryAgent 的工具注册表与参数配置。
 
-当前 12 个内置工具覆盖 learn/search/associate/reason/recall/timeline/generalize、
-split/merge、跨 universe 操作和 read_source。工具 handler 只调用当前记忆门面的
-公共操作并返回文本；计时、异常隔离和
-``ToolCallTrace`` 由 ``MemoryAgent._dispatch`` 统一处理。导航、时间线、原文回溯、
-归纳、维护和跨 universe 操作均落到同一个原生 Graph，不存在第二套存储或查询引擎。
-``ToolsetConfig`` 按名称启用子集并覆盖参数，只读工具由 ``readonly`` 明确标识。
+``BUILTIN_TOOLS`` 保留 12 个内置工具的历史定义（含 ``read_source``），供 ``ToolsetConfig``
+按名称筛选与覆写参数；原生 ``Graph`` 运行时会经 ``configure_graph_tools()`` 移除
+``split`` / ``merge`` / 跨 universe 工具，并接入 ``events_for`` 与可选 ``revise``
+（由 ``auto_revise`` 控制）。工具 handler 只调用记忆门面的公共操作并返回文本；
+计时、异常隔离和 ``ToolCallTrace`` 由 ``MemoryAgent._dispatch`` 统一处理。
 """
 
 from __future__ import annotations

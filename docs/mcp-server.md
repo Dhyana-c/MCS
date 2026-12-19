@@ -1,71 +1,52 @@
 # MCP Server
 
-> 把 MCS 作为 **MCP（Model Context Protocol）server** 暴露，让 Claude Desktop 等客户端
-> 把知识图谱当工具用：`query` 查询、`ingest` 摄入。传输用 **stdio**（本地标准）。
->
-> 后端走 **mcs_agent**：`query` 经 agent ReAct 多步探索（search→associate→reason 等）返回
-> 自然语言答复（含 `[id:...]` 节点引用，**不再渲染结构化节点/边**）；`ingest` 经 `agent.memory.learn` 写图。
+[文档索引](INDEX.md) · [配置说明](configuration.md) · [记忆 Agent](memory-agent.md) · [迁移与兼容边界](migration.md)
 
-## 安装
+`mcs_mcp` 将 MCS 作为 **MCP（Model Context Protocol）stdio server** 暴露给 Claude Desktop 等客户端，仅提供 `query` 和 `ingest` 两个工具。
+
+底层直接持有 `MemoryAgent`（原生 `Graph` 内核）：`query` 委托 `agent.chat()` 执行多步 ReAct 探索，`ingest` 委托 `agent.memory.learn()` 直接写入原生图（不走 ReAct 循环）。
+
+## 1. 安装
 
 ```bash
-pip install -e ".[mcp]"   # 安装 mcp 与 pyyaml（均为可选依赖）
+pip install -e ".[mcp]"   # 或 pip install "mcs-core[mcp]"（安装 mcp + pyyaml）
 ```
 
-核心库**不强依赖** mcp / pyyaml；未安装时 `import mcs` 与既有功能不受影响（MCP 模块惰性导入）。
+核心库不强依赖 `mcp` 与 `pyyaml`；未安装时 `import mcs` 不受影响。
 
-## 配置
+## 2. 配置
 
-MCP server 启动需要一个 [YAML 配置文件](configuration.md)（与库 / Python 用法同一条配置链，
-含 preset 叠加、`${VAR}` 插值、import-path 插件、provenance 校验）。
-
-**agent LLM 复用 MCS yaml**：mcs_mcp 从 `plugin_configs` 反推 agent chat LLM（识别
-`{deepseek,ollama,claude}_llm` 键），**不新增 agent.yaml、不要求 `AGENT_LLM_*` env**。故 yaml 的
-`plugin_configs` MUST 含上述之一段（否则启动早失败并提示）。配多个 `*_llm` 时按 `write_llm` 消歧。
-> agent chat 需 tool-calling 能力的模型；deepseek-chat / claude-3-5-sonnet 等支持，选模型时留意。
+`mcs_mcp` 复用 [MCS YAML 配置](configuration.md#3-mcsconfig-兼容-yamlmcsyaml)，自动从 `plugin_configs` 中识别 `{deepseek,ollama,claude}_llm` 构造 Agent LLM（无需 `AGENT_LLM_*` 环境变量）。存在多个可用 `*_llm` 时按 `write_llm` 消歧；没有可用候选或缺少 `model` 会早失败退出。
 
 ```yaml
 # mcs.yaml
 preset: knowledge_graph
+write_llm: deepseek
+read_llm: deepseek
 plugin_configs:
   deepseek_llm:
-    api_key: ${DEEPSEEK_API_KEY}   # 秘密走环境、不进文件
+    model: deepseek-chat
+    api_key: ${DEEPSEEK_API_KEY}
   sqlite_storage:
-    path: /data/mcs.db             # 持久化知识图谱
+    path: /data/mcs.db
 ```
 
-> ⚠️ 配置文件是**受信输入**：经 import-path 可加载任意代码，**勿接受陌生来源**（见
-> [配置文件文档](configuration.md#安全须知受信输入)）。
+> 请勿使用指向旧插件库的 `db_path`；旧库须先经 `python -m mcs migrate --source OLD.db --target NEW.db` 迁移。另外，`mcs_mcp` 会透传 `mcs_config` 给 `MCSBuilder._validate()`，因此 `write_llm` 不能指向 `MCSBuilder` 不支持的自定义 LLM 名。
 
-## 运行
+## 3. 运行与客户端接入
 
 ```bash
-# 方式一：环境变量指定配置
+# 方式一：环境变量
 export MCS_CONFIG=/path/to/mcs.yaml
+export MCS_ALLOW_ESTIMATE=1              # CLI 无自定义 counter 时显式启用 UTF-8 字节估算
 mcs-mcp
 
 # 方式二：CLI 参数
-mcs-mcp --config /path/to/mcs.yaml
-# 等价：python -m mcs_mcp
+mcs-mcp --config /path/to/mcs.yaml --allow-estimate
+# 等价：python -m mcs_mcp --config /path/to/mcs.yaml --allow-estimate
 ```
 
-缺配置 / 文件不存在 / build 失败 → 清晰报错并以非零码退出。
-
-## 暴露的工具
-
-| 工具 | 入参 | 返回 |
-|------|------|------|
-| `query` | `query: str` | agent ReAct 多步探索后的**自然语言答复文本**（含 `[id:...]` 节点引用；偶发返回 agent 降级文本如「达到最大轮次」属正常、非错误） |
-| `ingest` | `text: str` | **状态摘要**：抽取概念数 / 新增合并节点数 / 是否落盘（经 `agent.memory.learn`、不报边计数、不回原始对象） |
-
-> 仅这两个工具经 `@mcp_server.tool()` 注册（与 `mcp-server` spec「含且仅含 query 与 ingest」一致）。
-> 事件 / source 不再有独立工具——`ingest` 每次摄入即自动记一个时间轴事件（可选 source 切分），
-> 见 [architecture.md](architecture.md) 写入 ⓪ 段。
-
-## 接入 Claude Desktop
-
-在 Claude Desktop 配置文件（macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`；
-Windows: `%APPDATA%\Claude\claude_desktop_config.json`）中加：
+Claude Desktop 配置示例（`claude_desktop_config.json`）：
 
 ```json
 {
@@ -81,18 +62,18 @@ Windows: `%APPDATA%\Claude\claude_desktop_config.json`）中加：
 }
 ```
 
-若 `mcs-mcp` 不在 PATH，用解释器的完整路径，例如
-`/path/to/.venv/Scripts/mcs-mcp.exe`（Windows）或 `/path/to/.venv/bin/mcs-mcp`（macOS / Linux）。
-也可以用 `python -m mcs_mcp`：`"command": "python"`、`"args": ["-m", "mcs_mcp", "--config", "..."]`。
+## 4. 暴露的工具
 
-## 须知
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `query` | `query: str` | `agent.chat(query)` 返回的自然语言答复（可能含 `[id:...]` 引用） |
+| `ingest` | `text: str, work_id: str \| None = None` | `agent.memory.learn(text, work_id=work_id)` 返回的 JSON 写入结果；`work_id` 非空时写入对应 `universe` |
 
-- **工具调用慢**：`query` 是 agent ReAct 多步探索（多轮 LLM 调用、耗时较长，建议客户端超时 ≥120s）；
-  `ingest` 走 `memory.learn` 写图原语、不经 agent ReAct loop（仅 MCS 写管线的 LLM 抽取阶段用 LLM，
-  比 `query` 快但仍非瞬时）。本期不强加超时 / 流式进度。
-- **调用串行 / 线程亲和**：MCS 非线程安全（共享内存图）+ SQLite 连接绑创建线程，故 MCS 的构造与
-  全部调用都经 `MemoryStore` 自带的**同一个单 worker 线程**（`max_workers=1`）——并发到达的工具调用
-  在 MemoryStore 段被串行化（不交错），agent 的 LLM 调用段可并发；mcs_mcp 外层仅 `asyncio.to_thread`
-  桥，不阻塞 stdio 事件循环。
-- **单进程 / 单库**：stdio 单客户端。多租户 / 远程 / 并发多客户端不在本期范围（留后续）。
-- **配置受信**：沿用 [config-file-loading](configuration.md) 的受信输入约束。
+单次工具异常会被隔离并返回 `[error] ...` 文本，不会让整个 stdio 服务崩溃。
+
+## 5. 线程模型、生命周期与已知限制
+
+- **线程模型**：原生 `Graph` 通过可重入锁 `RLock` 串行化写入并维护 Store 关闭状态（旧 `MemoryStore` 单 worker 线程池已移除）；`mcs_mcp` 在外层使用 `asyncio.to_thread` 把阻塞工具调用移出 stdio 事件循环。
+- **退出清理**：进程退出（含 POSIX `SIGTERM` 转 `KeyboardInterrupt`）时在 `finally` 中调用 `agent.memory.shutdown()`，幂等关闭原生 Store。
+- **单进程 / 单客户端**：stdio 仅面向单客户端本地调用；`query` 涉及多轮 LLM，建议客户端超时设 ≥120s。
+- **预算要求**：`MCPServer(config_path)` 默认拒绝无计数器启动；CLI 启动需传 `--allow-estimate` 或设置 `MCS_ALLOW_ESTIMATE=1`，Python 调用也可直接传 `budget=RequestBudget(counter=...)`。

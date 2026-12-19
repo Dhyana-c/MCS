@@ -1,228 +1,140 @@
 # MCS - Maximum-Context Subgraph
 
-MCS 将文本组织成实体、事实与事件。查询围绕当前问题逐步展开节点和可见一跳，保存证据并按需恢复。可选的向量索引用于召回，模型负责核对原文和推理。
+MCS 将文本组织成带原文溯源的**实体、事实与事件**图，通过单一原生 `Graph` 内核统一存储、写入、检索、修订与维护。查询由 `mcs_agent` 的 ReAct 循环驱动：围绕当前焦点展开完整节点和可见一跳，按需回读并核验原文，在有限上下文窗口内交付带引用的回答。
 
-通过 `create_mcs` 使用插件和图操作，通过 `create_agent` 获取带证据的自然语言回答。
-
-使用 `python -m mcs demo` 离线运行，或通过 `from mcs import create_agent` 打开记忆库。统一入口会识别已有 SQLite 存储格式。插件配置、`create_mcs` 和原有库文件可继续使用。参阅[一跳向量、焦点查询与窗口管理](docs/graph.md)。
-
-原文定位、执行回放和可撤销的自动纠错见[文档溯源与修正](docs/provenance.md)。
-
-## 核心定位
-
-MCS 不假设外部知识天然就近——它靠**核心不变量 + 守门 + 聚类裂变主动维持语义局部性**：无论图如何增长，任意节点的活跃双向视图（关系边 + 层级邻居）都被收敛到语义内聚、且渲染 token ≤ 一个上下文窗口 T。因此沿关联边的语义游走总能在有界视野内到达相关知识，大模型可以一次"读完"局部视野再做判断。导航、归纳、查询都建立在这之上。
+> **架构已统一到单一 `Graph` 内核**：`create_mcs`、`Phase1Builder` 和 `MCS` 保留为兼容门面，但底层不再装配旧插件管线、旧存储或第二套查询引擎。已有旧插件 SQLite 库必须先运行只读重建迁移命令 `python -m mcs migrate --source OLD.db --target NEW.db`，详见 [迁移与兼容边界](docs/migration.md)。
 
 ## 快速开始
 
 ### 安装
 
-PyPI 发行物为 **`mcs-core`**（含图引擎 `mcs` + agent loop `mcs_agent` + MCP server `mcs_mcp`）：
+PyPI 发行物为 **`mcs-core`**（包含图引擎 `mcs`、记忆 Agent `mcs_agent` 和 MCP 服务 `mcs_mcp`）：
 
 ```bash
 pip install mcs-core            # 从 PyPI 安装
-# 开发（克隆本仓后）：
+# 本地开发：
 python -m venv .venv
 .venv\Scripts\activate          # Windows
 # source .venv/bin/activate     # macOS / Linux
 pip install -e ".[dev]"
 ```
 
-> 个人记忆应用（碎片 / 整合 / 日记 / 召回 / 管理看板）是独立产品 **`mcs-mem`**（依赖 `mcs-core`）：
-> `pip install mcs-mem`，详见 https://github.com/Dhyana-c/mcs-mem。
+可选依赖按需安装：`.[vector]`（`numpy`，本地向量检索）、`.[claude]`（Anthropic SDK）、`.[yaml]`（PyYAML）、`.[mcp]`（MCP SDK + PyYAML）、`.[agent]`（FastAPI + Uvicorn + Pydantic）。
 
-### 基本用法
+> 个人记忆应用（碎片 / 整合 / 日记 / 召回 / 管理看板）是独立产品 **`mcs-mem`**（依赖 `mcs-core`）：`pip install mcs-mem`，详见 https://github.com/Dhyana-c/mcs-mem。
 
-```python
-from mcs.presets import create_mcs
-
-# 知识图谱模式（默认配置含 Phase 1 插件）
-mcs = create_mcs(llm="deepseek", db_path="mcs.db")
-# 需先设置环境变量 DEEPSEEK_API_KEY 或传入 plugin_configs
-
-# 摄入文本 → 自动抽概念、定位、入图
-mcs.ingest("深度学习是机器学习的一个子领域，它使用多层神经网络来学习数据的表示。")
-mcs.ingest("卷积神经网络是一种专门处理网格状数据的深度学习模型。")
-
-# 读查询由记忆 agent 驱动（固定管线 mcs.query() 已随 retire-framework-query-pipeline 退役）；
-# 种子定位演示（agent search 工具底层即调它）：
-nodes = mcs.query_engine.locate_seeds("深度学习")
-for n in nodes:
-    print(n.name, "—", n.content[:80])
-```
-
-或使用 Builder 完整自定义：
-
-```python
-from mcs.presets import Phase1Builder
-from mcs.entities.config import MCSConfig
-
-config = MCSConfig.knowledge_graph(write_llm="deepseek", read_llm="deepseek")
-config.plugin_configs["deepseek_llm"]["api_key"] = "your-api-key"
-
-builder = Phase1Builder(config)
-mcs = builder.build()  # 返回即用的 MCS 实例
-```
-
-### 配置文件（YAML）
-
-也支持从 **YAML 文件**配置（preset 铺底 + 字段叠加 + `${VAR}` 环境变量插值 + import-path 第三方插件）：
+### 离线演示（无需 API key）
 
 ```bash
-pip install -e ".[yaml]"   # 可选依赖 PyYAML
+.venv\Scripts\python.exe -m mcs demo
+# 如已安装 .[vector] 并启动本机 BGE-M3 服务（127.0.0.1:11345）：
+.venv\Scripts\python.exe -m mcs demo --vectors
+# 无密钥跑通示例脚本：
+MCS_LLM_MODE=mock .venv\Scripts\python.exe examples/basic_usage.py
+MCS_LLM_MODE=mock .venv\Scripts\python.exe examples/wiki_example.py
 ```
 
-```yaml
-# mcs.yaml
-preset: knowledge_graph          # 复用默认 Phase1 插件集，只覆盖要改的字段
-write_llm: deepseek
-plugin_configs:
-  deepseek_llm:
-    api_key: ${DEEPSEEK_API_KEY}  # 秘密走环境、不进文件
-  sqlite_storage:
-    path: mcs.db
-shared_plugins:
-  - my_pkg.exts:MyEdgeExtension   # import-path 第三方插件
-```
+### Python 用法
+
+**推荐：原生 `Graph` 与 `create_agent`**
+
+`RequestBudget` 默认启用严格模式（要求传入可信的完整请求计数器 `counter`）。本地试验可显式传入 `RequestBudget(strict=False)`（UTF-8 字节估算，不保证服务端真实 token 数）。
 
 ```python
-from mcs.entities.config import MCSConfig
-from mcs.presets import Phase1Builder
+from mcs import Graph, RequestBudget, create_agent
 
-config = MCSConfig.from_file("mcs.yaml")
-mcs = Phase1Builder(config).build()
-```
-
-> ⚠️ 配置文件是**受信输入**：YAML 经 import-path 可加载任意代码，**勿接受陌生来源**。
-> 自定义 LLM 必须走**无 preset** 路径（`knowledge_graph()` 只认 deepseek/claude/ollama）。
-> 详见 [配置文件文档](docs/configuration.md)。
-
-### 切换后端
-
-<details>
-<summary>Claude / Anthropic 后端</summary>
-
-```python
-mcs = create_mcs(
-    llm="claude",
-    db_path="mcs.db",
-    plugin_configs={
-        "claude_llm": {
-            "auth_token": "your-anthropic-token",
-            "model": "claude-3-5-sonnet-latest",
-            "base_url": "https://api.anthropic.com",
-        }
-    }
+# 1. 打开或创建原生图并带预算查询（默认 allow_learn=False，只读安全）
+budget = RequestBudget(strict=False)
+agent = create_agent(
+    "memory.db",
+    provider="deepseek",
+    model="deepseek-chat",
+    api_key="your-api-key",
+    budget=budget,
+    evidence_guidance=True,
 )
+try:
+    print(agent.chat("A 的正式编制在哪个部门？请核对借调记录。"))
+finally:
+    agent.memory.shutdown()
+
+# 2. 直接操作原生 Graph（搜索 / 展开 / 回读原文 / 维护）
+graph = Graph("memory.db")
+try:
+    print(graph.search("深度学习", mode="hybrid"))
+    print(graph.graph_summary())
+finally:
+    graph.shutdown()
 ```
 
-需先安装：`pip install -e ".[claude]"`
-
-</details>
-
-<details>
-<summary>Ollama 本地后端（零 token 成本）</summary>
+**兼容门面：`create_mcs` / `Phase1Builder`**
 
 ```python
+from mcs import RequestBudget, create_mcs
+
 mcs = create_mcs(
-    llm="ollama",
-    db_path="mcs.db",
-    plugin_configs={
-        "ollama_llm": {
-            "base_url": "http://localhost:11434/v1",
-            "model": "qwen3.5:9b",
-        }
-    }
+    llm="deepseek",
+    db_path="memory.db",
+    plugin_configs={"deepseek_llm": {"api_key": "your-api-key"}},
+    budget=RequestBudget(strict=False),
 )
+ctx = mcs.ingest("深度学习是机器学习的一个子领域，它使用多层神经网络来学习数据的表示。")
+print(ctx.native_result.source_id, ctx.native_result.fact_ids)
+print(mcs.search("深度学习", mode="keyword"))
+mcs.shutdown()
 ```
 
-前置条件：安装 Ollama → `ollama serve` → `ollama pull qwen3.5:9b`
+`MCS.ingest` 返回兼容形状的 `WriteContext`，真实原生 ID 位于 `ctx.native_result`；旧运行时插件注册及 `write_pipeline` / `query_engine` 属性已移除，详见 [API 参考](docs/api-reference.md) 和 [迁移与兼容边界](docs/migration.md)。
 
-适用场景：大量实验迭代、离线/隐私场景。小模型结构化 JSON 可靠性弱于云端，但 lenient parser 已缓解。
+### CLI 常用命令
 
-</details>
-
-<details>
-<summary>不带 API key 跑通</summary>
-
-`examples/basic_usage.py` 和 `examples/wiki_example.py` 默认走 mock 模式（不需要 API key、不联网）。
+配置环境变量 `MCS_MODEL`、`MCS_API_KEY`（及可选 `MCS_BASE_URL`）后可直接运行：
 
 ```bash
-python examples/basic_usage.py
-# 或加真实 LLM:
-# MCS_LLM_MODE=real DEEPSEEK_API_KEY=sk-... python examples/basic_usage.py
+python -m mcs ingest ./articles --db memory.db --checkpoint ./jobs/import --workers 6 --resolve-workers 3 --vectors --allow-estimate
+python -m mcs supplement --repair-pending --db memory.db --checkpoint ./jobs/repair --workers 6 --vectors --allow-estimate
+python -m mcs query "问题" --db memory.db --trace-db trace.db --allow-estimate
+python -m mcs plan --db memory.db
+python -m mcs maintain --db memory.db --limit 2 --allow-estimate
+python -m mcs reindex --db memory.db
+python -m mcs source <节点ID> --db memory.db
+python -m mcs history <节点ID> --db memory.db --html history.html
+python -m mcs replay <run_id> --trace-db trace.db --html replay.html
+python -m mcs migrate --source old.db --target new.db --checkpoint ./jobs/migrate
 ```
 
-</details>
+## 作为 Agent 服务与 MCP Server
 
-## 作为 MCP Server
+- **Agent Web 服务（`mcs_agent`）**：提供 `/chat`、`/health`、`/graph/expand` 路由和基础前端对话 UI；CLI 启动需显式设置 `MCS_ALLOW_ESTIMATE=1`（见 [记忆 Agent](docs/memory-agent.md)）。
+- **MCP stdio 服务（`mcs_mcp`）**：暴露 `query` 与 `ingest`（含可选 `work_id`），复用 `MCSConfig` YAML；CLI 启动需加 `--allow-estimate` 或设置 `MCS_ALLOW_ESTIMATE=1`（见 [MCP Server](docs/mcp-server.md)）。
 
-MCS 可作为 **MCP（stdio）server** 暴露 `query` / `ingest` 工具，供 Claude Desktop 等客户端把知识图谱当工具用：
-
-```bash
-pip install -e ".[mcp]"          # 可选依赖 mcp + pyyaml
-export MCS_CONFIG=/path/to/mcs.yaml   # YAML 配置（见「配置文件」）
-mcs-mcp                          # 或 python -m mcs_mcp
-```
-
-```json
-// Claude Desktop: claude_desktop_config.json
-{
-  "mcpServers": {
-    "mcs": { "command": "mcs-mcp", "args": ["--config", "/abs/path/mcs.yaml"],
-             "env": { "DEEPSEEK_API_KEY": "sk-..." } }
-  }
-}
-```
-
-> `query` 经 agent 多步探索（多轮 LLM、耗时较长）、调用经 `MemoryStore` 单 worker 串行保证 SQLite 线程亲和。详见 [MCP Server 文档](docs/mcp-server.md)。
-
-## 作为 Agent 服务
-
-主线保留事件时间、时间线、互斥关系和原文回溯。遇到冲突时，默认提示要求列出证据，避免仅按记录时间选择事实。旧配置中的 `arbitrate` 会按未知工具跳过，自定义提示词应移除对它的调用。
-
-MCS 也内置 **对话式记忆 agent**（`mcs_agent`）：建在 MCS 之上的 ReAct loop，让 LLM 经 tool calling 自主在记忆图里导航，配 FastAPI 后端 + 前端对话 UI。
-
-```bash
-pip install -e ".[agent]"          # 可选依赖 fastapi + uvicorn
-export MCS_CONFIG=/path/to/mcs.yaml     # MCS 配置（见「配置文件」）
-export AGENT_LLM_API_KEY=sk-...         # agent chat LLM（独立于 MCS read_llm）
-export AGENT_LLM_MODEL=deepseek-chat
-mcs-agent                          # 或 python -m mcs_agent，默认 http://127.0.0.1:8000
-```
-
-基础路由：`/chat`（POST 跑一轮 ReAct）、`/health`、`/graph/expand`（只读图谱可视化），`/` 兜底前端对话 UI。个人记忆应用（碎片 / 整合 / 日记 / 召回 / 看板）是独立产品 `mcs-mem`，依赖 `mcs-core`。详见 [记忆 Agent 文档](docs/memory-agent.md)。
-
-## 文档
+## 文档导航
 
 | 文档 | 说明 |
 |------|------|
-| [文档索引](docs/INDEX.md) | 所有文档的统一导航入口 |
-| [上手指南](docs/getting-started.md) | 5 分钟跑通：安装 → 写入 → 查询 → MCP → Agent |
-| [架构总览](docs/architecture.md) | 系统定位、双层结构、核心不变量、插件体系 |
-| [图模型设计](docs/graph-model-design.md) | 完整、权威的图模型与核心算法设计 |
-| [常见问题](docs/faq.md) | FAQ |
+| [文档索引](docs/INDEX.md) | 全部现行与历史文档的统一入口 |
+| [上手指南](docs/getting-started.md) | 安装、离线演示、建图、查询、维护与迁移 |
+| [核心理念](docs/concepts.md) | 有限上下文、注意力转移、可逆遗忘与能力边界 |
+| [架构总览](docs/architecture.md) | 单一 `Graph` 内核、模块结构、存储与兼容门面 |
+| [图模型与建图](docs/graph.md) | 实体/事实/事件、可见方向压缩、批量导入与索引 |
+| [多跳检索与上下文管理](docs/retrieval.md) | 焦点切换、原文回读、请求预算与检索追踪 |
+| [原文溯源与修正](docs/provenance.md) | 文档版本、字符坐标、独立复核修正与执行回放 |
+| [API 参考](docs/api-reference.md) | `Graph`、`Revisions`、`RequestBudget`、门面与 Agent API |
+| [配置说明](docs/configuration.md) | `MCSConfig`、`AgentConfig`、YAML 与受支持字段 |
+| [迁移与兼容边界](docs/migration.md) | 旧库只读重建、兼容/移除接口清单与校验 |
+| [记忆 Agent](docs/memory-agent.md) / [MCP Server](docs/mcp-server.md) | 服务集成、工具清单与启动方式 |
+| [评测与能力边界](docs/evaluation.md) | 指标口径、复测步骤与 MultiHop-RAG 实测结果 |
+| [已知问题](docs/known-issues.md) / [常见问题](docs/faq.md) | 当前开放问题与常见疑问 |
 
-## 评测
+## 评测摘要
 
-MCS 使用 MultiHop-RAG 做文档级多跳检索评测，指标为 Hit@k / MAP@k / MRR@k。
+最新 MultiHop-RAG 实验（609 篇全库、seed 42 抽 200 题、169 道有答案题、DeepSeek-V4.1-Flash-1017、关闭推理，**为引擎统一提交 `47c2169` 之前的实验记录，待复测**）：
 
-**最新结果**（609 篇 whole-doc 建图、200 query、DeepSeek 后端，`T=16K`）：**hit@10 ≈ 0.70 / recall@10 ≈ 0.39**（分类型 inference 0.74 / temporal 0.69 / comparison 0.67）。
+- **原文重排 + 多跳回读**：Hit@10 **100%**，Recall@10 **91.62%**，前十找齐 **130/169（76.92%）**，引用文档找齐 **79/169（46.75%）**，标准证据句召回 **56.66%**。
+- **历史重试记录 + 同口径原文重排**：前十找齐 **128/169**，引用文档找齐 **62/169**，标准证据句召回 **47.93%**。
 
-> 跨语言制约已通过 change `prompt-language-following` 修复：写入侧各 prompt 加语言跟随指令（节点 content / 概括 / 别名 MUST 用输入原文语言、**知名实体不翻译**）+ `node_class` 协议层英文化（`concept`/`fact`，parse 映射中文常量、存储取值不变）。此前全中文 prompt 把英文语料知名实体系统性译成中文（实测一段含 Apple/Tesla/Google 的文本 34% 节点被译）、英文 query 词法交集近零（反事实对照 body 换英文原文、零 LLM 可达 ~0.84）。**英文 bench 需删除旧图、重新 ingest 才吃到修复**（中文 bench 行为不变）。剩余瓶颈在下游重排（全节点 gold 召回 0.89+）。详见 [评测报告](bench/multihop_rag/REPORT.md)。
+完整对照、误差拆解与复现命令见 [评测与能力边界](docs/evaluation.md) 与 [focus609 报告](bench/multihop_rag/reports/focus609.md)。
 
-下方命令为 200 篇子集的**快速上手**（配置与上述权威数字不同，不直接对应该数字）：
+## 贡献与许可证
 
-```bash
-# 200 篇子集，DeepSeek 后端（相关性重排默认开）
-python -m bench.multihop_rag --llm deepseek --corpus-subset 200 --output ./mh_out
-```
-
-详见 [bench/README.md](bench/README.md)。
-
-## 贡献
-
-欢迎贡献！请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 了解环境搭建、开发流程和提交规范。
-
-## 许可证
-
-本项目基于 [MIT 许可证](LICENSE) 开源。
+欢迎贡献，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。本项目基于 [MIT 许可证](LICENSE) 开源。

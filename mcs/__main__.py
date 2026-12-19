@@ -126,26 +126,42 @@ def main():
     args = p.parse_args()
     encoder = Embedding() if args.vectors or args.action == "reindex" else None
     if args.action == "migrate":
-        from .core.builder import MCSBuilder
+        from mcs_agent.builder import _PROVIDER_DEFAULT_BASE_URL
+        from mcs_agent.llms import AGENT_LLM_REGISTRY, OpenAIAgentLLM
+
         from .core.migrate import migrate
-        from .entities.config import MCSConfig
 
         if not args.source or not args.target:
             p.error("migrate requires --source and --target")
+        if args.provider not in AGENT_LLM_REGISTRY and args.provider != "openai":
+            p.error(f"Unsupported provider: {args.provider}")
         key = os.getenv("MCS_API_KEY", "")
         if not args.model or (not key and args.provider != "ollama"):
             p.error("Configure MCS_MODEL and MCS_API_KEY for source-grounded rebuild")
-        plugin = f"{args.provider}_llm"
-        seed = {"model": args.model, "api_key": key, "base_url": args.base_url}
-        if args.provider == "claude":
-            seed["auth_token"] = os.getenv("MCS_AUTH_TOKEN")
-        config = MCSConfig.knowledge_graph(write_llm=args.provider)
-        config.plugin_configs[plugin].update({k: v for k, v in seed.items() if v is not None})
-        backend = MCSBuilder(config)._llm()
+        if args.thinking and args.provider == "claude":
+            p.error("thinking requires an OpenAI-compatible provider")
+        endpoint = args.base_url or _PROVIDER_DEFAULT_BASE_URL.get(args.provider)
+        adapter = AGENT_LLM_REGISTRY.get(args.provider, OpenAIAgentLLM)
+        backend = adapter(
+            args.model,
+            api_key=key or ("local" if args.provider == "ollama" else ""),
+            base_url=endpoint,
+            auth_token=os.getenv("MCS_AUTH_TOKEN") if args.provider == "claude" else None,
+            **({"thinking": args.thinking} if args.thinking else {}),
+        )
+        budget = RequestBudget(
+            window=args.window,
+            working=args.working,
+            output=args.output,
+            total=args.total,
+            strict=False,
+        )
         report = migrate(
             args.source,
             args.target,
             llm=backend,
+            embedding=encoder,
+            budget=budget,
             checkpoint=args.checkpoint,
         )
         print(json.dumps(report, ensure_ascii=False))
@@ -187,6 +203,9 @@ def main():
     if storage_layout(args.db) == "plugin" and args.repair_pending:
         p.error("Pending endpoint repair requires a graph database")
     if storage_layout(args.db) == "plugin" and args.action in (
+        "ingest",
+        "query",
+        "evaluate",
         "plan",
         "history",
         "undo",
