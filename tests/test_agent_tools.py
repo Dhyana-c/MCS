@@ -281,3 +281,64 @@ def test_retired_arbitration_is_unavailable_even_with_legacy_config():
     for name in BUILTIN_TOOLS:
         assert (f"- {name}：" in agent.system_prompt) == (name in agent.dispatch)
         assert f"- {name}：" in DEFAULT_SYSTEM_PROMPT
+
+
+def test_graph_tool_arg_validation_and_chunk_nav_and_lang_framing():
+    from mcs.core import provenance
+    from mcs.core.graph import Graph
+    from mcs.core.request_budget import RequestBudget
+    from mcs_agent.focus import _is_cjk
+    from mcs_agent.graph_tools import configure_graph_tools
+
+    assert _is_cjk("张三在哪里工作？") is True
+    assert _is_cjk("Where does Alice work?") is False
+
+    graph = Graph(":memory:")
+    graph.writer.ask = lambda *_: {"entities": [], "facts": [], "events": []}
+    try:
+        full_doc = ("First part. " * 200) + "\n" + ("Second part. " * 200)
+        graph.ingest_document(full_doc, "https://example.com/multi", chunk_chars=1500)
+        chunks = [
+            r[0]
+            for r in graph.store.rows(
+                "SELECT id FROM documents WHERE doc=? ORDER BY CAST(chunk AS INTEGER), chunk",
+                "https://example.com/multi",
+            )
+        ]
+        assert len(chunks) >= 2
+        nav = provenance.chunk_nav(graph.store, chunks[0])
+        assert f"next={chunks[1]}" in nav
+        assert "scope='document'" in nav
+        out = graph.read_source(chunks[0])
+        assert f"next={chunks[1]}" in out
+
+        captured = []
+
+        def fake_llm(messages, tools):
+            captured.append(messages[-1]["content"])
+            return {"content": "done", "tool_calls": []}
+
+        agent = MemoryAgent(
+            graph,
+            fake_llm,
+            request_budget=RequestBudget(strict=False),
+            tools=ToolsetConfig(enabled=["search", "associate", "read_source"]),
+        )
+        configure_graph_tools(agent, ToolsetConfig(enabled=["search", "associate", "read_source"]))
+
+        err_rs = agent.dispatch["read_source"][0](graph, {"node_id": "S1", "query": "bad"})
+        assert "unknown argument" in err_rs and "query" in err_rs
+        err_kind = agent.dispatch["search"][0](graph, {"query": "x", "kind": "bogus"})
+        assert "invalid kind" in err_kind
+        err_assoc = agent.dispatch["associate"][0](graph, {"seed_id": "S123"})
+        assert "E..." in err_assoc and "read_source" in err_assoc
+        err_assoc_t = agent.dispatch["associate"][0](graph, {"seed_id": "T123"})
+        assert "events_for" in err_assoc_t
+        err_assoc_missing = agent.dispatch["associate"][0](graph, {"seed_id": "E_does_not_exist"})
+        assert "not found" in err_assoc_missing
+
+        # Verify English question uses English runtime framing (not Chinese headers).
+        agent.chat("Where is Alice working?")
+        assert captured and "本轮工作材料" not in captured[0]
+    finally:
+        graph.shutdown()

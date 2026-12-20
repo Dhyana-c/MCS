@@ -15,7 +15,7 @@ from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
 from . import audit, provenance
 from .index import Index
-from .ingest import EXTRACT, Writer, ranges
+from .ingest import EXTRACT, InvalidObject, Writer, ranges
 from .revisions import Revisions
 
 query_context = ContextVar("query_context", default=("", ""))
@@ -24,6 +24,10 @@ CHECK = """检查替代路径是否围绕同一关系组织知识。输入是数
 每行是路径编号和沿途节点。最后一个节点为原始直接邻居。仅认可有直接证据的同类主题分组。
 例如公司经下设部门找到具体员工。拒绝仅碰巧共享地点、泛泛联系或包含矛盾的路径。
 返回 {"approved":[编号]}。不确定就省略，不能创造事实。"""
+
+
+class InvalidReview(ValueError):
+    """The review returned no usable decision. Never apply partial approvals."""
 
 
 def display(row):
@@ -527,10 +531,10 @@ class Graph:
                 rows = self.store.outgoing(seed_id, -1, complete=complete)
                 if not complete:
                     rows = self.index.order_neighbors(rows, goal, focus)
-                provenance.observed(r["id"] for r in [center, *rows])
-                return "\n".join(
-                    display(row) + self._identity(row["id"]) for row in [center, *rows]
-                )
+                members = [center, *rows]
+                lines = tuple(display(row) + self._identity(row["id"]) for row in members)
+                provenance.neighborhood((r["id"] for r in members), lines)
+                return "\n".join(lines)
         limit, offset = bounds(20 if limit is None else limit, offset)
         rows = self.store.outgoing(seed_id, limit + 1, offset, complete)
         lines = []
@@ -641,16 +645,57 @@ class Graph:
                     sum(len(line) + 1 for line in lines) + len(header),
                 )
             lines.append(header + text)
+        if node_id.startswith("S") and lines:
+            nav = provenance.chunk_nav(self.store, node_id)
+            if nav:
+                lines[-1] = f"{lines[-1]}\n{nav}"
         return page(lines, offset, limit)
 
-    def pressure(self):
-        return self.store.rows(
-            """SELECT a.src,length(cast(c.kind||c.content||c.name||c.id AS blob))+8+
-                sum(length(cast(n.kind||n.content||n.name||n.id AS blob))+9) AS cost
-            FROM adjacency a JOIN nodes n ON n.id=a.dst JOIN nodes c ON c.id=a.src
-            GROUP BY a.src HAVING cost>? ORDER BY cost DESC""",
-            min(int(0.8 * self.view_bytes), self.index.hop_bytes),
-        )
+    def pressure(self, centers=None):
+        """Measure rendered views, including ambiguous identities and isolated centers."""
+        threshold = min(int(0.8 * self.view_bytes), self.index.hop_bytes)
+        with self.lock:
+            if centers is not None:
+                # Commit-time checks stay local. Do not register maintenance reads as evidence.
+                costs = []
+                for (key,) in self.store.rows(
+                    "SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
+                    json.dumps(list(centers)),
+                ):
+                    rows = [self.store.node(key), *self.store.outgoing(key, -1)]
+                    cost = (
+                        sum(len((display(r) + self._identity(r["id"])).encode()) + 1 for r in rows)
+                        - 1
+                    )
+                    if cost > threshold:
+                        costs.append(dict(src=key, cost=cost))
+                return sorted(costs, key=lambda item: (-item["cost"], item["src"]))
+            # Compute each rendered line once, independent of the node's degree.
+            return self.store.rows(
+                """
+                WITH ambiguous AS MATERIALIZED (
+                    SELECT DISTINCT a.entity FROM aliases a WHERE EXISTS
+                    (SELECT 1 FROM aliases b WHERE a.universe=b.universe AND a.name=b.name AND a.entity<>b.entity)
+                ), participants AS (
+                    SELECT entity AS obj, entity FROM ambiguous
+                    UNION ALL SELECT f.fact,f.entity FROM ambiguous a JOIN fact_entities f ON f.entity=a.entity
+                ), labels AS (
+                    SELECT p.obj,n.name||'='||n.id AS label,
+                           row_number() OVER(PARTITION BY p.obj ORDER BY n.id) AS pos
+                    FROM participants p JOIN nodes n ON n.id=p.entity WHERE n.kind='entity'
+                ), suffix AS (
+                    SELECT obj,' [同名待区分：'||group_concat(label,'、')||']' AS extra
+                    FROM labels WHERE pos<=5 GROUP BY obj
+                ), sizes AS MATERIALIZED (
+                    SELECT n.id,length(cast('[id:'||n.id||'] '||n.kind||' '||n.name||' '||
+                        n.content||coalesce(s.extra,'') AS blob)) AS bytes
+                    FROM nodes n LEFT JOIN suffix s ON s.obj=n.id
+                )
+                SELECT c.id AS src,c.bytes+coalesce(sum(n.bytes+1),0) AS cost
+                FROM sizes c LEFT JOIN adjacency a ON a.src=c.id LEFT JOIN sizes n ON n.id=a.dst
+                GROUP BY c.id HAVING cost>? ORDER BY cost DESC,src""",
+                threshold,
+            )
 
     def propose(self, src, limit=64):
         """Find shared alternates without traversing the hot source reversed."""
@@ -725,11 +770,16 @@ class Graph:
             material = [
                 [i, [display(self.store.node(k)) for k in p.path]] for i, p in enumerate(proposals)
             ]
-            approved = self.writer.ask(CHECK, json.dumps(material, ensure_ascii=False))["approved"]
+            try:
+                approved = self.writer.ask(CHECK, json.dumps(material, ensure_ascii=False)).get(
+                    "approved"
+                )
+            except (json.JSONDecodeError, InvalidObject) as exc:
+                raise InvalidReview("Malformed review JSON") from exc
             if not isinstance(approved, list) or any(
                 type(i) is not int or not 0 <= i < len(proposals) for i in approved
             ):
-                raise ValueError("Invalid compaction decision")
+                raise InvalidReview("Invalid compaction decision")
             plans = [proposals[i] for i in sorted(set(approved))]
             self.store.apply_cuts(plans)
             if plans:
@@ -740,13 +790,19 @@ class Graph:
         """Dry-run by default. A bounded maintenance pass independent of ingestion."""
         result = {}
         with self.lock, request_scope(self.budget):
-            selected = [r for r in self.pressure() if centers is None or r["src"] in centers]
+            selected = self.pressure(centers)
             for row in selected[: max(0, max_centers)]:
                 node = row["src"]
+                failed = 0
                 cuts = 0
                 remaining = row["cost"]
                 for _ in range(max(1, rounds) if apply else 1):
-                    plans = self.compact(node) if apply else self.propose(node, 16)
+                    try:
+                        plans = self.compact(node) if apply else self.propose(node, 16)
+                    except InvalidReview:
+                        failed += 1
+                        audit.emit("invalid_review", center=node)
+                        break
                     cuts += len(plans)
                     if not apply or not plans:
                         break
@@ -756,7 +812,8 @@ class Graph:
                 result[node] = {
                     "before_bytes": row["cost"],
                     "cuts": cuts,
-                    "applied": apply,
+                    "applied": apply and (not failed or cuts > 0),
+                    "failed_reviews": failed,
                     "remaining_bytes": remaining,
                     "needs_split": remaining
                     > min(int(self.view_bytes * 0.8), self.index.hop_bytes),

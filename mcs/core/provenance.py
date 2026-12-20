@@ -14,6 +14,7 @@ from mcs.stores.graph_store import digest
 class Observation:
     ids: list[str] = field(default_factory=list)
     spans: list[dict] = field(default_factory=list)
+    neighborhood: tuple[str, ...] = ()
 
 
 _active = ContextVar("source_observation", default=None)
@@ -28,6 +29,13 @@ def capture():
         yield observation
     finally:
         _active.reset(token)
+
+
+def neighborhood(keys, lines):
+    active = _active.get()
+    if active is not None:
+        active.ids.extend(keys)
+        active.neighborhood = lines
 
 
 def observed(keys):
@@ -192,6 +200,46 @@ def evidence(store, node_id, limit=5, offset=0):
     return result
 
 
+def chunk_nav(store, source_id: str) -> str:
+    """Return a compact prev/next chunk pointer when a document spans multiple chunks."""
+    rows = store.rows(
+        "SELECT d.universe, d.doc, l.original FROM documents d "
+        "LEFT JOIN source_locations l ON l.source=d.id WHERE d.id=?",
+        source_id,
+    )
+    if not rows:
+        return ""
+    universe, doc, original = rows[0]
+    if original:
+        siblings = store.rows(
+            "SELECT d.id, d.chunk FROM source_locations l "
+            "JOIN documents d ON d.id=l.source "
+            "WHERE l.original=? ORDER BY l.pos, d.id",
+            original,
+        )
+    else:
+        siblings = store.rows(
+            "SELECT id, chunk FROM documents WHERE universe=? AND doc=?",
+            universe,
+            doc,
+        )
+        siblings.sort(key=lambda r: (int(r[1]) if str(r[1]).isdigit() else 10**9, str(r[1])))
+    if len(siblings) <= 1:
+        return ""
+    ids = [r[0] for r in siblings]
+    if source_id not in ids:
+        return ""
+    idx = ids.index(source_id)
+    parts = [f"chunk {idx + 1}/{len(ids)}"]
+    if idx > 0:
+        parts.append(f"prev={ids[idx - 1]}")
+    if idx + 1 < len(ids):
+        parts.append(f"next={ids[idx + 1]}")
+    if original:
+        parts.append("or scope='document'")
+    return "[" + " | ".join(parts) + "]"
+
+
 def render(store, node_id, scope, limit, offset, before, after, start):
     if scope not in ("quote", "context", "paragraph", "chunk", "document"):
         raise ValueError("Unknown source scope")
@@ -240,7 +288,12 @@ def render(store, node_id, scope, limit, offset, before, after, start):
             sum(len(line) + 1 for line in lines) + len(header),
             item["version"],
         )
-        lines.append(header + body[a:end])
+        text = body[a:end]
+        if scope == "chunk":
+            nav = chunk_nav(store, item["source"])
+            if nav:
+                text = f"{text}\n{nav}"
+        lines.append(header + text)
     if len(docs) > limit:
         lines.append(f"[next offset={offset + limit}]")
     return "\n".join(lines) or "(无)"

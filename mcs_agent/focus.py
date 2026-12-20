@@ -100,6 +100,56 @@ class Record:
     atomic: bool = False
     observation: provenance.Observation | None = None
 
+    groups: list[provenance.Observation] = field(default_factory=list)
+    navigation: dict | None = None
+
+    def split(self, ref, target, keywords):
+        """Group immutable rows only after the complete view failed SDK admission."""
+        obs = self.observation
+        if not obs or len(obs.neighborhood) < 3 or self.groups:
+            return False
+        # Keep semantic neighbor order for ties, including when no terms match.
+        order = sorted(
+            range(1, len(obs.ids)),
+            key=lambda i: len(terms(obs.neighborhood[i]) & keywords),
+            reverse=True,
+        )
+        lines = (obs.neighborhood[0], *(obs.neighborhood[i] for i in order))
+        ids = [obs.ids[0], *(obs.ids[i] for i in order)]
+        start = 1
+        size = 0
+        for end in range(1, len(lines) + 1):
+            cost = (
+                len(json.dumps(lines[end], ensure_ascii=False).encode()) + 2
+                if end < len(lines)
+                else 0
+            )
+            if end == len(lines) or (end > start and size + cost > target):
+                self.groups.append(
+                    provenance.Observation(
+                        ids=[ids[0], *ids[start:end]],
+                        neighborhood=(lines[0], *lines[start:end]),
+                    )
+                )
+                start = end
+                size = 0
+            size += cost
+        if len(self.groups) < 2:
+            self.groups.clear()
+            return False
+        self.show_group(ref, 1, self.groups)
+        return True
+
+    def show_group(self, ref, number, groups):
+        self.observation = groups[number - 1]
+        self.text = "\n".join(self.observation.neighborhood)
+        self.navigation = {
+            "ref": ref,
+            "group": number,
+            "groups": len(groups),
+            "instruction": "仅当前组。若信息不足，按 next_restore 调用 restore；重复 associate 会从头开始。",
+        }
+
     def ids(self):
         return self.observation.ids if self.observation is not None else IDS.findall(self.text)
 
@@ -293,6 +343,7 @@ class QueryState:
         observation = None
         name, raw = "invalid", {}
         cache_key = None
+        group = None
         try:
             if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
                 raise ValueError("请提供有效工具调用")
@@ -345,7 +396,26 @@ class QueryState:
                 trace = ToolCallTrace(name, cache_key[:120], result[:120], 0, None)
                 self.events.append(ContextEvent("cache_hit", detail=original))
             elif name == "restore":
-                result = self.restore(args, getattr(agent.memory, "verify_source", None))
+                if "group" in args:
+                    original = self.records.get(args.get("ref"))
+                    number = args["group"]
+                    if (
+                        not original
+                        or type(number) is not int
+                        or not 1 <= number <= len(original.groups)
+                        or args.get("offset", 0) != 0
+                    ):
+                        raise ValueError("需要有效的分组编号和原始引用，不能指定偏移")
+                    group = (args["ref"], number, original.groups)
+                    observation = original.groups[number - 1]
+                    result = "\n".join(observation.neighborhood)
+                    self.events.append(
+                        ContextEvent("restore_group", detail=f"{args['ref']}/{number}")
+                    )
+                else:
+                    result = self.restore(args, getattr(agent.memory, "verify_source", None))
+                    if atomic and not result.startswith("[error]"):
+                        observation = self.records[args["ref"]].observation
                 trace = ToolCallTrace(name, str(args)[:120], result[:120], 0, None)
             else:
                 cleaned = {
@@ -372,6 +442,10 @@ class QueryState:
             label = name
         ref = f"R{len(self.records) + 1}"
         rec = Record(self.focus, label, result, observation=observation)
+        if group:
+            rec.show_group(*group)
+        elif name == "restore" and observation and observation.neighborhood:
+            rec.navigation = self.records[args["ref"]].navigation
         if rec.spans():
             self.flow.append(dict(ref=ref, action="read"))
         if (
@@ -529,6 +603,18 @@ class QueryState:
         if self.incoming:
             rec = self.records[self.incoming]
             node = {"node": {"ref": self.incoming, "scope": rec.focus, "text": rec.text}}
+            if rec.navigation:
+                nav = rec.navigation
+                seen = {
+                    r.navigation["group"]
+                    for r in self.records.values()
+                    if r.navigation and r.navigation["ref"] == nav["ref"]
+                }
+                remaining = next((i for i in range(1, nav["groups"] + 1) if i not in seen), None)
+                node["node"]["navigation"] = {
+                    **nav,
+                    "next_restore": dict(ref=nav["ref"], group=remaining) if remaining else None,
+                }
         # A parallel search must leave a usable handle for each result.
         batch = []
         if len(self.recent) > 1 or limit == 0:
@@ -680,7 +766,15 @@ def projections(state, tools, budget, context_budget=None):
     caps = (18000, 8000, 4000, 3000, 2048, 1536, 1280, 1024, 896, 768, 640, 512, 384, 256, 0)
     if state.candidates and not state.reviewing and tools:
         caps = (9200, *caps[1:])
-    for cap in caps if state.records else (0,):
+    # Local byte accounting: history reduction cannot fit a node larger than
+    # the entire window. Keep trying normal payloads with custom counters.
+    oversized = (
+        state.incoming
+        and budget.counter is None
+        and not budget.strict
+        and len(state.records[state.incoming].text.encode()) > budget.window
+    )
+    for cap in caps if state.records and not oversized else (0,):
         yield cap, tools, True
     if state.incoming:
         if min(context_budget or budget.working, budget.working) < budget.window:
@@ -689,6 +783,28 @@ def projections(state, tools, budget, context_budget=None):
             reduced = [t for t in tools if t["function"]["name"] in {"associate", "restore"}]
             if reduced and reduced != tools:
                 yield 0, reduced, False
+        # No provider call was accepted, even with history removed. Keep complete
+        # rows and their trusted IDs together, prioritizing the active focus.
+        rec = state.records[state.incoming]
+        keywords = terms(state.attention.question) | terms(state.queries.get(rec.focus, ""))
+        if rec.split(
+            state.incoming, (budget.window - budget.output - budget.margin) // 2, keywords
+        ):
+            # Tool schemas belong to this query. Keep the original admission
+            # boundary until a group actually exists.
+            for tool in tools:
+                if tool["function"]["name"] == "restore":
+                    tool["function"]["parameters"]["properties"]["group"] = {
+                        "type": "integer",
+                        "minimum": 1,
+                    }
+            state.events.append(
+                ContextEvent("node_grouped", detail=f"{state.incoming}/{len(rec.groups)}")
+            )
+            yield 0, tools, True
+            yield 0, tools, False
+            if tools and reduced and reduced != tools:
+                yield 0, reduced, False
 
 
 def run_focus(agent, question: str, budget: RequestBudget) -> str:
@@ -696,7 +812,12 @@ def run_focus(agent, question: str, budget: RequestBudget) -> str:
         return _run_focus(agent, question, budget)
 
 
+def _is_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
 def _run_focus(agent, question, budget):
+    zh = _is_cjk(question)
     start = time.perf_counter()
     state = QueryState(attention=Attention(question), guidance=agent.evidence_guidance)
     llms = []
@@ -738,18 +859,41 @@ def _run_focus(agent, question, budget):
                 for cap, menu, soft in projections(state, tools, budget, agent.context_budget):
                     content = question
                     if state.records:
-                        content += "\n\n本轮工作材料（JSON 数据）\n" + state.project(cap, keys)
+                        header = (
+                            "\n\n本轮工作材料（JSON 数据）\n"
+                            if zh
+                            else "\n\nWorking material for this turn (JSON data)\n"
+                        )
+                        content += header + state.project(cap, keys)
                     if review:
-                        content += "\n现在核对各焦点。若任务已覆盖请立刻给出带引用的最终答案，仅为具体缺口继续检索。"
+                        content += (
+                            "\n现在核对各焦点。若任务已覆盖请立刻给出带引用的最终答案，仅为具体缺口继续检索。"
+                            if zh
+                            else "\nReview each focus now. If the task is covered, give the cited final answer immediately; search only for concrete gaps."
+                        )
                     if followup and state.attention.pending:
-                        content += "\n仍有 pending 项，优先补查。无法核实时明确列出缺失项。"
+                        content += (
+                            "\n仍有 pending 项，优先补查。无法核实时明确列出缺失项。"
+                            if zh
+                            else "\nPending items remain; verify them first. If unavailable, list clearly what is missing."
+                        )
                     if gap_check and not final:
-                        content += "\n核实尚未覆盖的关系线索，必要时并行回读不同来源。无关线索请忽略。证据充足立即交付所有相关原文编号。"
+                        content += (
+                            "\n核实尚未覆盖的关系线索，必要时并行回读不同来源。无关线索请忽略。证据充足立即交付所有相关原文编号。"
+                            if zh
+                            else "\nVerify uncovered relationship clues; read distinct sources in parallel if needed and ignore irrelevant leads. Once sufficient, deliver all relevant source refs immediately."
+                        )
                     if recovering:
-                        content += "\n检索重复。还有未查询的目标时立即切换焦点搜索，不要重复读取同一份文档。仅复核时用 restore，全部完成则回答。"
+                        content += (
+                            "\n检索重复。还有未查询的目标时立即切换焦点搜索，不要重复读取同一份文档。仅复核时用 restore，全部完成则回答。"
+                            if zh
+                            else "\nSearch repeated. Switch focus to any remaining target rather than re-reading the same document. Use restore only to recheck, or answer if complete."
+                        )
                     if final:
                         content += (
                             "\n核对复核原文，保留例外和否定。据现有证据直接作答，明确缺失项。"
+                            if zh
+                            else "\nCheck the reviewed originals and preserve exceptions and negations. Answer directly in the question's language from available evidence and state clearly what is missing."
                         )
                     messages = [
                         {"role": "system", "content": system},
@@ -930,7 +1074,8 @@ def _run_focus(agent, question, budget):
                 {
                     ref: rec.ids()
                     for ref, rec in state.records.items()
-                    if rec.label.split(" ", 1)[0]
+                    if rec.navigation
+                    or rec.label.split(" ", 1)[0]
                     in {"search", "associate", "read_source", "events_for", "timeline", "recall"}
                 },
             )

@@ -1,5 +1,7 @@
 """Graph operations for the shared MemoryAgent tool registry."""
 
+import inspect
+
 _PROMPT_BASE = (
     "你像一个严谨的资料研究员一样查证问题：先找线索，再顺藤摸瓜补全关系，"
     "把关键来源的原文逐一打开看清楚，最后核对问题里的每一项再下结论。"
@@ -29,6 +31,59 @@ def graph_prompt(enabled):
     if "learn" in enabled:
         parts.append("仅当用户明确要求记住时使用 learn 写入。")
     return "\n".join(parts)
+
+
+def _make_validated_handler(method_name: str, spec: dict):
+    """Validate LLM-supplied kwargs against schema enums/required and Graph method signature."""
+    params_schema = spec["parameters"]
+    props = params_schema.get("properties", {})
+    required = tuple(params_schema.get("required", ()))
+
+    def _call(memory, args: dict):
+        fn = getattr(memory, method_name)
+        sig = inspect.signature(fn)
+        valid = tuple(k for k in sig.parameters if k != "self")
+        allowed_keys = set(props.keys()) | set(valid)
+        unknown = [k for k in args if k not in allowed_keys]
+        if unknown:
+            return (
+                f"[error] {method_name}: unknown argument(s) {', '.join(repr(k) for k in unknown)}; "
+                f"valid arguments: {', '.join(props.keys())}"
+            )
+        missing = [k for k in required if k not in args or args[k] is None or args[k] == ""]
+        if missing:
+            return (
+                f"[error] {method_name}: missing required argument(s) {', '.join(missing)}"
+            )
+        for key, value in args.items():
+            enum = props.get(key, {}).get("enum")
+            if enum is not None and value not in enum:
+                return (
+                    f"[error] {method_name}: invalid {key}={value!r}; "
+                    f"allowed: {', '.join(repr(v) for v in enum)}"
+                )
+        if method_name == "associate":
+            seed = str(args.get("seed_id") or "")
+            if seed.startswith("S"):
+                return (
+                    f"[error] associate accepts entity E... or fact F... IDs only (got {seed!r}); "
+                    "use read_source for S... source chunks."
+                )
+            if seed.startswith("T"):
+                return (
+                    f"[error] associate accepts entity E... or fact F... IDs only (got {seed!r}); "
+                    "use read_source, events_for, or timeline for T... events."
+                )
+            try:
+                return getattr(memory, method_name)(**args)
+            except KeyError:
+                return (
+                    f"[error] associate: node ID {seed!r} not found; "
+                    "copy an exact E... or F... ID returned by search."
+                )
+        return getattr(memory, method_name)(**args)
+
+    return _call
 
 
 def configure_graph_tools(agent, tools):
@@ -73,7 +128,6 @@ def configure_graph_tools(agent, tools):
             "associate": ["seed_id"],
             "read_source": ["node_id"],
         }.get(name, [])
-        agent.dispatch[name] = (lambda m, a, method=name: getattr(m, method)(**a), {})
     if "search" in specs:
         specs["search"]["description"] = (
             "先找线索：查相关实体、事实、事件和原文候选（默认 hybrid，向量不可用时回退关键词）。"
@@ -147,6 +201,9 @@ def configure_graph_tools(agent, tools):
             "做报道比对、核验完整陈述或查例外数字时优先 paragraph 或 chunk。"
             "node_id 必须复制检索所得 ID（不能用焦点名），start 为范围内字符偏移，offset/limit 按条数；读长文后用 restore(ref,offset) 按字符继续。"
         )
+    for name in ("search", "associate", "timeline", "read_source"):
+        if name in specs:
+            agent.dispatch[name] = (_make_validated_handler(name, specs[name]), {})
 
     if tools.enabled is not None:
         agent.schemas = [s for s in agent.schemas if s["function"]["name"] in tools.enabled]
