@@ -81,6 +81,8 @@ class Attention:
         ids = IDS.findall(result)
         if name in {"search", "associate", "events_for", "timeline", "recall"} and ids:
             keys = {(name, node) for node in ids}
+        elif name == "restore" and "group" in args:
+            keys = {(name, args.get("ref"), "group", args["group"])}
         elif name == "restore":
             # Directory size changes on every call and does not indicate progress.
             ref_id = args.get("ref")

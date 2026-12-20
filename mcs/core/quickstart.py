@@ -91,7 +91,7 @@ _ZH_STORY = QuickstartStory(
             ],
         },
     },
-    question="张三现在在哪里工作？他的正式编制属于哪里？研发部下属智能平台组的负责人是谁？",
+    question="2025 年 3 月，张三被借调到哪个部门？借调期间他的正式编制属于哪里？研发部下属智能平台组的负责人是谁？",
     unanswerable_question="李四是什么时候加入星海科技的？他的薪资是多少？",
     expected_answer_terms=("市场部", "研发部", "李四"),
     mock_answer=(
@@ -186,7 +186,7 @@ _EN_STORY = QuickstartStory(
         },
     },
     question=(
-        "Where is Alice currently working, which department holds her official headcount, "
+        "In March 2025, which department was Alice seconded to, which department retained her official headcount, "
         "and who leads the Platform Group under R&D?"
     ),
     unanswerable_question="When did Bob join Starlight Tech, and what is his salary?",

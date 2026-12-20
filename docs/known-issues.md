@@ -15,10 +15,13 @@
 
 - 与 `MCSConfig.from_file()` 不同，[`mcs_agent/builder.py`](../mcs_agent/builder.py) 的 `AgentConfig.from_file()` 目前不做 `${VAR}` 环境变量插值，因此密钥建议从环境注入。
 
-### 3. 前端 `index.html` 错误展示较简略且未接入 `/graph/expand`
+### 3. 图谱根节点只列出现实世界的实体
 
-- [`mcs_agent/static/index.html`](../mcs_agent/static/index.html) 当前只调用 `POST /chat` 展示纯文本回复（`/graph/expand` 端点本身可正常返回原生 `Graph` 视图，但页面未集成图谱可视化面板）；非 2xx 错误目前仅显示 `（出错：状态码）`，不展示错误详情。
-- 另外 `Graph.graph_view("__seed_root__")` 只查询 `universe='__reality__'` 的实体，纯虚构/作品世界库在默认根节点下会返回空列表。
+- `Graph.graph_view("__seed_root__")` 只查询 `universe='__reality__'` 的实体，纯虚构/作品世界库在默认根节点下会返回空列表。
+
+### 跨文档同名实体可能被拆开
+
+在 PyPI 0.2.1 的中英文真实模型快速开始中，模型分别将两处张三和两处 Alice 识别为不同的实体。仅凭同名无法确认身份。若材料允许，提供有区分度且不敏感的标识，并通过原文核实。不要把借调通知中的历史状态直接当作当前岗位。离线示例使用预设抽取和回答，无法反映这一风险。
 
 ## 批量导入与文档生命周期
 

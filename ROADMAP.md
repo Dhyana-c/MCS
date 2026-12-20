@@ -9,7 +9,7 @@
 - Multi-OS / Python 3.10–3.13 CI matrix and clean-wheel smoke tests.
 
 ## Next Priorities
-1. **Fresh `0.2.0` benchmark validation**: Re-run MultiHop-RAG (`seed=42` plus an unseen holdout seed) directly on the unified `Graph` core.
+1. **Independent evaluation**. Extend the [completed full MultiHop-RAG evaluation](bench/multihop_rag/reports/full_v3_20261220.md) to independent corpora, a default-profile control and answer-level verification.
 2. **Strong non-graph baseline & ablations**: Compare `BM25 + vector + source-readback Agent` (same model and token budget) against native `Graph`, and ablate directional compression vs. uncompressed hubs and fact nodes vs. flat triples.
 3. **Latency & token efficiency**: Fast/slow routing to cut simple-query latency and average tokens per query well below ~70K.
 4. **Conversational memory improvements**: Root-cause and fix historical LoCoMo gaps (multi-hop, temporal anchoring, state updates).

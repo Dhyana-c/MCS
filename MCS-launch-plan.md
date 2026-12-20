@@ -10,31 +10,26 @@
 
 **English**　MCS is an open-source Python memory engine for agents. It lets an agent follow links between facts, revisit the original text, and work within a context budget.
 
-**统一入口**　[GitHub](https://github.com/Dhyana-c/MCS) · [反馈](https://github.com/Dhyana-c/MCS/issues) · [实验报告](https://github.com/Dhyana-c/MCS/blob/de33181/bench/multihop_rag/reports/focus609.md)
+**统一入口**　[GitHub](https://github.com/Dhyana-c/MCS) · [反馈](https://github.com/Dhyana-c/MCS/issues) · [全量评测报告](https://github.com/Dhyana-c/MCS/blob/main/bench/multihop_rag/reports/full_v3_20261220.md)
 
-## 今晚的分工与发布条件
+## 今天可以发布什么
 
-| 负责人 | 交付物 | 验收 |
-|---|---|---|
-| 作者 | 选一个亲身遇到的记忆失误，写下设计动机。录制一次真实操作，准备中英文字幕 | 45 秒内展示问题、路径、原文。检查画面没有密钥、私有地址或私人文档 |
-| 作者 | 确认发布账号、PyPI 维护权限、首批愿意试用的开发者和可值守时段 | 用未登录窗口访问仓库和安装说明，确认链接有效 |
-| Codex 建议承担 | 中英文快速开始、公开样例数据、安装验证、Issue 模板、Release 草稿 | 从干净环境安装，完成导入、查询、查看出处。模型调用单独标价或说明会计费 |
-| 共同验收 | 找两位没参与开发的人，分别看中文和英文说明 | 不口头提示，记录第一次卡在哪里。作者决定是否发布新版 |
+**建议今天开放开发者预览。** 发布入口选已可安装的 PyPI 0.2.1。新分组逻辑、压力检测和更新后的示例可从最新源码体验。PyPI 0.2.1 保留为已验证的离线演示入口。
 
-**只剩两小时**　前 45 分钟修安装入口、准备样例和中英文说明。接着 45 分钟录屏并请两人试用。最后 30 分钟修首个阻塞点，准备帖子。Web 改版、Docker、镜像站和额外平台可以延后。
+- 已验证。在 Windows、Python 3.13.5 的两个独立虚拟环境中，匿名克隆 GitHub main（3b5ea7f）和安装 PyPI 0.2.1 均通过。中英文 CLI、Web 首页与 API、示例问答、事件、图谱、回读和轨迹均能运行。尚未验证不同网络和全新用户能否独立完成操作。
+- 已知边界。离线回答为预设，真实抽取可能将同一人拆成多个实体。真实问答可能需要多轮调用。服务无认证，只在本机使用，先用非敏感样例，远程模型会收到相关内容。
+- 今天首选图文，视频可后补。收集安装环境、失败步骤和已脱敏的问题。不要公开密钥、原文或未脱敏的追踪。
 
-### 当前可用的安装方式
+### 试用命令
 
-新建空虚拟环境后执行以下命令（PyPI 已发布 `mcs-core 0.2.1`，含 `mcp<2.0` 兼容修复）。国内下载较慢时，也可提供同一提交构建的 wheel 和 SHA-256，确定下载可用后再宣传。
+在 Python 3.10+ 虚拟环境中执行以下两条命令，然后打开 http://127.0.0.1:8000 。
 
-```shell
-python -m pip install "mcs-core[agent]"
-mcs demo
-```
+~~~bash
+python -m pip install "mcs-core[agent]==0.2.1"
+mcs serve --demo --lang zh
+~~~
 
-**成功标志**　公司甲的直接邻居从 4 变成 1，仍能找到通往张三的路径，并看到 2024 年 1 月的事件。离线示例在内存中使用预设抽取结果，不调用模型、不保存用户资料。真实文档抽取与问答需要配置模型，可能产生费用。使用远程模型时，相关文本会发送到所配置的服务。
-
-**首发范围**　只有离线示例通过就先邀请开发者体验图结构。真实问答通过后再推广自带资料的接入方式。若网页下载很慢或两人都无法安装，暂停扩大投放，先解决分发。
+英文入口为 `mcs serve --demo`。成功标志是能在图谱里看见人员和部门，用两道示例问题分别查看带出处的回答和证据不足的提示。
 
 ## 发布日历
 
@@ -42,11 +37,8 @@ mcs demo
 
 | 日期与时间 | 对象与渠道 | 行动与唯一诉求 |
 |---|---|---|
-| 12/19 20:30 | GitHub | 首屏放中英文入口、两条安装命令、成功输出和已知限制。记录发布前的流量基线 |
-| 12/20 09:30 | 国内现有开发者群或熟悉的项目作者 | 征得群主同意后邀请 3–5 人盲测。请回复系统、Python 版本和第一处卡点 |
-| 12/20 11:00 | [V2EX 分享创造](https://www.v2ex.com/go/create) | 发一篇作者自述加离线演示。请读者验证压缩后还能否找到原来的路径 |
-| 12/20 15:00 | B 站或视频号，选已有受众的一处 | 发布 45 秒中文实录，评论置顶安装入口。邀请观众给出一个会让记忆系统犯错的问题 |
-| 12/20 21:00 | X 英文预告 | 发带英文字幕的短片和仓库链接。收集安装失败，首轮答疑 45 分钟 |
+| 12/20 有空回复时 | [V2EX 分享创造](https://www.v2ex.com/go/create) | 若账号可发帖，直接公开分享。附两条试用命令和一张脱敏截图，只问能否从图谱找到借调通知 |
+| 12/20 发帖后 | 原帖、GitHub Issues | 有人回复就处理具体问题。无人回复也不重复发帖，不以找到试用者作为发布条件 |
 | 12/21 12:15 | 掘金或知乎，选一处 | 写技术拆解，展示压缩前后路径、出处及一个失败案例。引导自行复现 |
 | 12/21 22:00 | [Show HN](https://news.ycombinator.com/showhn.html) | 对应纽约周一 09:00、伦敦 14:00。作者亲写并提交仓库地址，留 90 分钟回答问题。若英文说明或安装仍有阻塞，延后 |
 | 12/22 09:00 | GitHub 与两端原帖 | 集中修复最高频的 1–3 个问题，在原帖补充修复版本和复测命令 |
@@ -61,21 +53,21 @@ mcs demo
 
 **标题**　我做了个开源的 Agent 记忆引擎，想让模型顺着线索回查原文
 
-把公司所有员工挂到公司节点上，问一次公司的情况，模型就可能先读到一长串人名。那如果把入口收拢到部门，原来的员工关系还找得到吗？
+一个人临时借调到市场部，正式编制仍在研发部。如果你问他属于哪个部门，助手能解释两条记录的区别，并指出依据吗？
 
-我在 MCS 里做了个能自己跑的小实验。公司甲起初有 4 个直接邻居。压缩以后只剩 1 个入口，但沿着部门和事实还能找到张三。反过来从张三出发，仍然能找到公司。入职事件单独保留。
+我做了 MCS，一个开源的 Python 记忆引擎。它用 SQLite 保存实体、事实、事件和原文，让 Agent 沿关系查找线索，再回读文档。今天先开放开发者试用。
 
-仓库 https://github.com/Dhyana-c/MCS 。按首页运行 python -m mcs demo 就能看见两条路径，不需要 API Key。这个例子用的是预设数据。接入自己的资料做抽取和问答才需要模型。
+在 Python 3.10+ 环境运行 `python -m pip install "mcs-core[agent]==0.2.1"`，然后运行 `mcs serve --demo --lang zh`，打开 http://127.0.0.1:8000 。离线模式展示预设问答、图谱和来源，不需要密钥。导入自己的资料和自由问答需要接入模型。
 
-想请做过 Agent 或知识库的朋友试一下。你能跑通吗？如果卡住了，把系统、Python 版本和第一条报错告诉我就很有帮助。请先删掉密钥和原文。
+仓库 https://github.com/Dhyana-c/MCS 。最想知道你在哪一步卡住，或者哪条需要跨文档核对的信息被漏掉了。请只分享脱敏例子。
 
 ### X 英文短帖
 
-I built MCS to explore a question: can an agent follow a memory without loading every related fact? The offline demo shrinks a company's 4 direct links to 1 and keeps a path to an employee. Python, SQLite, no API key for the demo. https://github.com/Dhyana-c/MCS
+Alice was on loan to Marketing but still belonged to R&D. Can an agent show both sources? I built MCS, an open-source Python memory engine. Explore the graph and scripted answers in the offline demo. No API key needed. https://github.com/Dhyana-c/MCS
 
 ### 技术长文选题
 
-- 中文《把 4 条关系收成 1 个入口后，Agent 还能找到张三吗？》用同一个例子讲有向路径、事件保留和回读，末尾给出可复现实验与失败场景。
+- 中文《借调和编制，Agent 能分得清吗？》用同一个例子讲有向路径、事件保留和回读，末尾给出可复现实验与失败场景。
 - English: *What an agent misses after retrieval*. Show one question, the candidate documents, what the agent actually read, and what it cited. Explain the cost of another read and invite a reproducible counterexample.
 
 ### Show HN 作者准备卡
@@ -84,22 +76,13 @@ I built MCS to explore a question: can an agent follow a memory without loading 
 
 提前准备四个事实。你亲历过什么上下文问题？为什么选择方向性压缩？离线示例中哪些步骤是预设的？目前哪类问题最容易漏读证据？提交可试用的仓库链接，准备好回答使用成本和已有工具的差异。
 
-### 45 秒录屏脚本
+### 可选录屏
 
-| 时间 | 画面 | 讲清楚什么 |
-|---|---|---|
-| 0–5 秒 | 显示“公司只保留一个入口，还能找到张三吗？” | 给观众一个具体问题 |
-| 5–13 秒 | 终端执行离线 demo，标出 4 → 1 | 收拢可见出边，数据使用预设样例 |
-| 13–26 秒 | 分别标出公司到张三、张三到公司的路径 | 两个方向的访问路径可以不同 |
-| 26–34 秒 | 展示时间线上的入职记录 | 事件独立保留 |
-| 34–41 秒 | 已验证真实接入时显示一次原文回读，否则停留在路径对照 | 在画面上明确区分离线演示和真实模型 |
-| 41–45 秒 | 仓库名与 demo 命令 | 让观众只做一次尝试 |
+前 10 秒展示借调和编制的问题，再用 20 秒打开图谱、通知和人事记录，最后演示没有薪资证据时如何回答。全程明确标注离线演示和预设回答。真实模型另录，保留等待时间说明。
 
-## 评测讲法与反馈
+## 数据与反馈
 
-根据[历史实验报告](https://github.com/Dhyana-c/MCS/blob/de33181/bench/multihop_rag/reports/focus609.md)，609 篇文档抽样 200 题，169 题有答案。事后文档重排 Recall@10 为 91.62%，130/169 题前十文档覆盖所有标准来源，最终引用覆盖全部来源的是 79/169 题。历史单题多轮平均约 7 万 token，延迟中位数约 39 秒。新代码仅做历史轨迹回放，不承诺同等实时效果。不要把 Hit@10 当成回答正确率，不承诺永不遗忘、绝不溢出或零成本。
-
-**反馈格式**　系统 / Python 版本 / 安装来源与版本 / 卡在安装、演示、导入、查询还是回读 / 预期和实际 / 最小脱敏复现。不要公开密钥、完整 trace、数据库或私人资料。
+已公开版本的帖子优先引用能复现的示例。[全量报告](bench/multihop_rag/reports/full_v3_20261220.md)已经覆盖 609 篇文章和 2,556 道题。官方文本匹配评分统计 2,255 道有答案题，实际回读 Hits@10 为 94.81%，对应固定块为 93.04%，两者的 MRR@10 分别为 67.45% 和 61.38%。从 300 题之外新增的有答案题上，片段 Hits@10 为 94.48%，固定块为 92.56%。公开说明使用 V3 英文评测配置、DeepSeek、BGE-M3 和 16 并发，平均累计 87,115 token/题，耗时中位数 41.78 秒。请勿将命中率当作回答正确率，不承诺永不遗忘、绝不溢出或零成本。
 
 **每天 09:00 和 21:00**　记录各渠道的有效反馈、明确跑通 demo 的人数、完成自有资料问答的人数、阻塞问题和修复版本。用自愿回复去重，不加入隐式遥测。[GitHub Traffic](https://docs.github.com/en/repositories/viewing-activity-and-data-for-your-repository/viewing-traffic-to-a-repository) 的访问、完整克隆和来源站点只作辅助信号，不能证明安装成功。
 

@@ -72,7 +72,9 @@ def run_real(lang: str, db_path: str) -> None:
         on_trace=traces.append,
     )
     try:
-        for doc_name, text in story.documents:
+        for i, (doc_name, text) in enumerate(story.documents, 1):
+            label = "正在导入" if lang == "zh" else "Importing"
+            print(f"[{i}/{len(story.documents)}] {label} {doc_name}", flush=True)
             agent.memory.ingest_document(text, doc_name)
         print(f"=== MCS Live Quickstart ({settings.provider}/{settings.model}) ===")
         print(agent.memory.graph_summary())
@@ -81,7 +83,7 @@ def run_real(lang: str, db_path: str) -> None:
             ("Multi-hop question", story.question),
             ("Unanswerable question", story.unanswerable_question),
         ):
-            print(f"[{label}] {question}")
+            print(f"[{label}] {question}", flush=True)
             reply = agent.chat(question)
             trace = traces[-1]
             print(reply)

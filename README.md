@@ -4,7 +4,16 @@
 
 **An LLM-native memory engine for exploring growing knowledge graphs within a bounded context window.**
 
-MCS treats the LLM context window as finite working memory and stores long-term knowledge as a single SQLite-backed native `Graph` of **entities, facts, immutable events, and source evidence**. Instead of blindly dumping top-k chunks, the agent navigates local neighborhoods, switches focus, reads back exact source spans, and delivers cited answers.
+Alice was on loan to Marketing while her official position stayed in R&D. Can your agent explain both facts and show the records behind them? MCS stores entities, facts, events and source evidence in SQLite. An agent can follow links, change focus and check the original text before citing it.
+
+**Try the demo without an API key.** Run these commands in a Python 3.10+ virtual environment and open [the local demo](http://127.0.0.1:8000).
+
+~~~bash
+python -m pip install "mcs-core[agent]==0.2.1"
+mcs serve --demo
+~~~
+
+The offline demo uses scripted answers. Explore the graph, sources and trace. To ask your own questions or import documents, [connect a model](#3-run-with-a-real-model). Model calls may incur charges. Keep the unauthenticated server on localhost.
 
 > **Upgrading from `0.1.x`?** `0.2.0` unifies the engine onto the single native `Graph` core (legacy plugin pipelines and `SQLiteStore` were removed). Legacy plugin databases can be rebuilt read-only via `mcs migrate --allow-estimate --source OLD.db --target NEW.db`. See [Migration Guide](docs/migration.md).
 
@@ -42,7 +51,6 @@ cd MCS
 python -m pip install ".[agent]"
 ```
 
-For a package-only install once 0.2.0 is available on PyPI, use `python -m pip install "mcs-core[agent]>=0.2.0"`. The 0.1.x releases use the legacy storage format.
 
 Optional extras: [vector] (numpy for local BGE-M3), [claude], [yaml], [mcp], [dev]
 
@@ -142,26 +150,21 @@ Install `pip install "mcs-core[mcp]"`, copy [mcs.example.yaml](mcs.example.yaml)
 
 Exposes `query(query)` and `ingest(text, work_id=None)` over stdio. See [docs/mcp-server.md](docs/mcp-server.md).
 
-## Benchmarks (Calibrated Disclosures)
+## MultiHop-RAG evaluation
 
-Latest MultiHop-RAG document-level retrieval evaluation ([focus609 report](bench/multihop_rag/reports/focus609.md), [comparison](bench/multihop_rag/reports/retrieval_comparison_20261219.md)):
+We evaluated all 2,556 questions on the 609-article MultiHop-RAG corpus with DeepSeek-V4.1-Flash-1017 (thinking disabled), local BGE-M3 and the published [V3 English query configuration](bench/multihop_rag/profiles/english_v3.json). Retrieval scores use the official evidence-text matching script over the 2,255 answerable questions.
 
-| Metric | Prior retry + USED | Prior retry + Evidence rerank | Focus readback + Evidence rerank |
-|---|---:|---:|---:|
-| Hit@10 | 100.00% | 100.00% | **100.00%** |
-| Recall@10 | 87.28% | 90.88% | **91.62%** |
-| All Hit@10 (all gold docs in top 10) | 68.05% (115/169) | 75.74% (128/169) | **76.92% (130/169)** |
-| MRR@10 | 94.98% | 94.87% | 93.21% |
-| Verified cited docs all-hit | 36.69% (62/169) | 36.69% (62/169) | **46.75% (79/169)** |
-| Gold evidence sentence recall | 47.93% | 47.93% | **56.66%** |
-| Cited doc precision (avg over cited Qs) | 82.98% | 82.98% | 74.97% |
+| Official metric | Actual readback excerpts | Associated stored chunks |
+|---|---:|---:|
+| Hits@10 | 94.81% | 93.04% |
+| Hits@4 | 89.58% | 80.84% |
+| MAP@10 | 36.39% | 31.63% |
+| MRR@10 | 67.45% | 61.38% |
+| Evidence sentence recall (additional metric) | 64.38% | 60.49% |
 
-Please read these numbers with full context:
-- **Sample & scope**: 609 articles, 200 sampled queries (`seed=42`). Ranking metrics cover the **169 answerable queries**; the 31 unanswerable queries are tracked separately.
-- **Not end-to-end accuracy**: These are **document-level retrieval and citation metrics**, not a claim of 100% answer accuracy. In the matched historical run, separate model-graded accuracy was 144/200 (72.00%).
-- **Reranking & stack**: Evidence reranking runs **after** chat over the observed candidate set. Model: `DeepSeek-V4.1-Flash-1017` (thinking disabled) with local `BGE-M3`.
-- **Revision note**: These measurements were captured **prior to the `47c2169` native `Graph` unification**; offline ranking regression is verified, and a fresh live re-run on `0.2.0` is tracked in [ROADMAP.md](ROADMAP.md).
-- **Cost & latency** (200-query first pass): **70,019 tokens/query average** (multi-turn cumulative), **p50 39.45s / p95 62.98s**.
+Among 1,975 answerable questions outside the earlier 300-question development run, Hits@10 was 94.48% for readback excerpts and 92.56% for associated stored chunks. Excerpts can span chunk boundaries. The tested configuration includes additional source-verification instructions. The scores measure evidence retrieval.
+
+Across all questions, average cumulative input plus output was 87,115 tokens per query. Median latency was 41.78 seconds and p95 was 82.10 seconds at 16-way concurrency. See the [full experiment and reproduction instructions](bench/multihop_rag/reports/full_v3_20261220.md), [earlier graph rebuild](bench/multihop_rag/reports/rebuild609_20261220.md), and [capacity evaluation](bench/stress/report_20261220.md).
 
 ## Related Product & Documentation
 

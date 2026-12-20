@@ -135,6 +135,10 @@ def validate(body, data):
                 event_interval(item)
 
 
+class InvalidObject(ValueError):
+    """A model response was JSON but not an object."""
+
+
 class Writer:
     def __init__(self, store, index, llm, budget):
         self.store = store
@@ -191,7 +195,7 @@ class Writer:
             raw = raw.split("\n", 1)[-1].removesuffix("```").strip()
         data = json.loads(raw)
         if not isinstance(data, dict):
-            raise ValueError("Expected JSON object")
+            raise InvalidObject("Expected JSON object")
         return data
 
     def choose(self, groups):
@@ -331,9 +335,7 @@ class Writer:
             universe, body, refs, clock, start, end, timestamp, precision, anchor
         )
         db.execute("INSERT INTO evidence VALUES(?,?,?,?)", (key, source, 0, len(body)))
-        db.execute(
-            "INSERT OR IGNORE INTO vector_jobs VALUES(?,?,'event')", (key, universe)
-        )
+        db.execute("INSERT OR IGNORE INTO vector_jobs VALUES(?,?,'event')", (key, universe))
         return key
 
     def _endorsement_documents(self, db, universe, documents):
@@ -378,9 +380,7 @@ class Writer:
     @staticmethod
     def _endorse(db, objects, sources):
         pairs = {(obj, source) for obj in objects for source in sources}
-        db.executemany(
-            "INSERT OR IGNORE INTO endorsements(obj,source) VALUES(?,?)", sorted(pairs)
-        )
+        db.executemany("INSERT OR IGNORE INTO endorsements(obj,source) VALUES(?,?)", sorted(pairs))
 
     def ingest(
         self,
@@ -519,9 +519,7 @@ class Writer:
                         promoted = db.execute("DELETE FROM unextracted WHERE source=?", (source,))
                         if not promoted.rowcount:
                             raise ValueError("Source was concurrently extracted. Retry ingest.")
-                    endorsement_sources = self._endorsement_documents(
-                        db, universe, endorsements
-                    )
+                    endorsement_sources = self._endorsement_documents(db, universe, endorsements)
 
                 if run_id():
                     db.execute("INSERT OR IGNORE INTO source_runs VALUES(?,?)", (source, run_id()))
