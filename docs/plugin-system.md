@@ -5,7 +5,7 @@
 > 当前架构与兼容边界见[架构总览](architecture.md)和[迁移与兼容边界](migration.md)。
 
 > MCS 的核心引擎稳定不变，功能通过插件链组合。本文讲清 13 类插件、统一基类、注册机制、生命周期，
-> 以及如何写一个自定义插件。契约见 [`openspec/specs/plugin-protocol`](../openspec/specs/plugin-protocol/spec.md)。
+> 以及如何写一个自定义插件。契约（已归档）见 [`openspec/archive/legacy-specs/plugin-protocol`](../openspec/archive/legacy-specs/plugin-protocol/spec.md)。
 
 ## 统一基类
 

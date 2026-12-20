@@ -25,11 +25,11 @@
 
 ### 当前可用的安装方式
 
-新建空虚拟环境后执行以下命令。当前 PyPI 0.1.1 早于单 Graph 重构，先用已验证的源码提交。发布新包并在项目目录外验证后，再把各渠道入口一起切换。国内下载 GitHub 困难时，优先提供同一提交构建的 wheel 和 SHA-256，确定下载可用后再宣传。
+新建空虚拟环境后执行以下命令（PyPI 已发布 `mcs-core 0.2.1`，含 `mcp<2.0` 兼容修复）。国内下载较慢时，也可提供同一提交构建的 wheel 和 SHA-256，确定下载可用后再宣传。
 
 ```shell
-python -m pip install "https://github.com/Dhyana-c/MCS/archive/de331810d806b4ae4ec477648ca08d5afecb80aa.zip"
-python -m mcs demo
+python -m pip install "mcs-core[agent]"
+mcs demo
 ```
 
 **成功标志**　公司甲的直接邻居从 4 变成 1，仍能找到通往张三的路径，并看到 2024 年 1 月的事件。离线示例在内存中使用预设抽取结果，不调用模型、不保存用户资料。真实文档抽取与问答需要配置模型，可能产生费用。使用远程模型时，相关文本会发送到所配置的服务。

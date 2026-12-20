@@ -1,20 +1,19 @@
 schema: spec-driven
 
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Example:
-#   context: |
-#     Tech stack: TypeScript, React, Node.js
-#     We use conventional commits
-#     Domain: e-commerce platform
+context: |
+  MCS (Maximum-Context Subgraph) v0.2.1 — Python >=3.10.
+  Single native Graph core: mcs.core.graph.Graph backed by SQLite (APP_ID = 0x4D435332)
+  in mcs/stores/graph_store.py. Legacy plugin pipelines, SQLiteStore, InMemoryStore, and
+  MemoryStore are removed and must not be reintroduced.
+  Package dependency direction is strictly unidirectional: mcs_mcp -> mcs_agent -> mcs,
+  enforced by tests/test_public_facade.py::test_package_dependency_boundaries_are_clean.
+  Top-level mcs_cli.py routes unified `mcs` CLI commands without adding reverse imports.
+  Active authoritative specs live in openspec/specs/ (see openspec/specs/INDEX.md).
+  Archived plugin-era specs live in openspec/archive/legacy-specs/.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always include a "Non-goals" section
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+rules:
+  proposal:
+    - Keep proposals under 500 words and include a Non-goals section.
+    - Explicitly check package boundaries and RequestBudget strict-mode impact.
+  tasks:
+    - Include verification with `python -m pytest -q`, `python -m pytest bench/tests -q`, and `ruff check`.

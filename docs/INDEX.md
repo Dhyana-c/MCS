@@ -37,4 +37,4 @@
 - **历史实现（已退役）**　[旧图模型](graph-model-design.md) · [插件体系](plugin-system.md) · [图检索提案](design/graph.md)
 - **专项资料**　[事实选择模型差异](select_facts_model_differences.md) · [宣传文设计框架](promotion-framework.md)
 - **仓库**　[README](../README.md) · [开发指引](../CLAUDE.md) · [贡献指南](../CONTRIBUTING.md) · [变更历史](../CHANGELOG.md) · [许可证](../LICENSE)
-- **规范**　[OpenSpec 架构索引](../openspec/specs/architecture.md) · [能力规范索引](../openspec/specs/INDEX.md)（部分规范反映旧插件时期实现）
+- **规范**　[OpenSpec 架构索引](../openspec/specs/architecture.md) · [能力规范索引](../openspec/specs/INDEX.md)（已同步至 `0.2.1`；旧插件规范归档在 `openspec/archive/legacy-specs/`）
