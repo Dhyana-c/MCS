@@ -14,6 +14,7 @@
   - **对应固定存储块**：`Hits@10` **93.04%** / `Hits@4` **80.84%** / `MRR@10` **61.38%** / `MAP@10` **31.63%**
   - **未见新题（剔除早期 300 题开发集，共 1,975 有效题）**：片段 **94.48%** / 固定块 **92.56%**
   - **成本与延迟**：均题 `87,115` token，`16` 并发 `P50 = 41.78s` / `P95 = 82.10s`，向量错误 `0`
+- **图结构与压缩实证（见 [report_20261220.md](bench/stress/report_20261220.md)）**：三类对象（实体 / 事实 / 不可变事件）、无属性边、`fact_entities` 与 `adjacency` 分离、逐字校验与异步 `vector_jobs`。连续写入移除 `887` 条可见方向、609 篇大图定向压缩移除 `673` 条方向（`19` 个被 `50K` 拦截中心中 `8` 个恢复完整送达），零断链、SHA-256 完全一致。
 - **统一入口**：[GitHub](https://github.com/Dhyana-c/MCS) · [Issues](https://github.com/Dhyana-c/MCS/issues) · [全量报告](bench/multihop_rag/reports/full_v3_20261220.md) · [中文技术长文定稿](docs/launch-article-zh.md)
 
 ## 二、语气原则（避免再写 low）
