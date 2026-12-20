@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 
 from mcs.core.llms import bounded_chat
-from mcs.core.request_budget import BudgetError, TooLarge, request_scope
+from mcs.core.request_budget import BudgetError, TooLarge, formatted_payload, request_scope
 from mcs.stores.graph_store import REALITY, digest, norm, uid
 
 from .audit import emit, run_id
@@ -90,6 +90,9 @@ def structured_interval(value, universe):
     )
 
 
+EXTRACT_RETRY = "上次 JSON 格式或证据校验失败。输出完整合法 JSON，字符串内双引号必须转义。请逐字复制完整原句作为 quote，每个 time 必须是对应 quote 的连续子串。原文如下：\n"
+
+
 def ranges(text, limit):
     while len(text) > limit:
         pos = max(text.rfind(c, limit // 2, limit) for c in ("\n", "。", ". ", "！", "？"))
@@ -157,6 +160,26 @@ class Writer:
             yield
         finally:
             self._memo.reset(token)
+
+    def extraction_parts(self, part):
+        """Plan stable source coordinates before persisting a new document manifest."""
+        if self.llm is not None:
+            prepare = getattr(self.llm, "prepare_payload", None)
+            try:
+                for prefix in ("", EXTRACT_RETRY):
+                    messages = [
+                        {"role": "system", "content": EXTRACT},
+                        {"role": "user", "content": prefix + part},
+                    ]
+                    payload = prepare(messages, []) if prepare else dict(messages=messages, tools=[])
+                    self.budget.cost(formatted_payload(payload, self.budget))
+            except TooLarge:
+                if len(part) <= 1:
+                    raise
+                for piece in ranges(part, (len(part) + 1) // 2):
+                    yield from self.extraction_parts(piece)
+                return
+        yield part
 
     def complete(self, system, text):
         """Return plain model text and usage for read-only native operations."""
@@ -479,11 +502,7 @@ class Writer:
                 ):
                     raise
                 # Re-extract once from the original, never silently accept a paraphrase.
-                data = self.ask(
-                    EXTRACT,
-                    "上次 JSON 格式或证据校验失败。输出完整合法 JSON，字符串内双引号必须转义。请逐字复制完整原句作为 quote，每个 time 必须是对应 quote 的连续子串。原文如下：\n"
-                    + body,
-                )
+                data = self.ask(EXTRACT, EXTRACT_RETRY + body)
                 validate(body, data)
             if bindings is None:
                 anchored = {

@@ -132,6 +132,7 @@ class Cut:
 
 class Store:
     def __init__(self, path):
+        self.before_commit = None
         self.lock = threading.RLock()
         self._closed = False
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=10)
@@ -205,6 +206,8 @@ class Store:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 yield self.db
+                if self.before_commit is not None:
+                    self.before_commit(self.db)
 
     def rows(self, sql, *params):
         with self.lock:

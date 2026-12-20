@@ -61,15 +61,19 @@ class OpenAIAgentLLM(AgentLLMInterface):
                 self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
             return self._client
 
-    def chat(self, messages: list[dict], tools: list[dict]) -> AssistantMessage:
-        wall_time = time.time()
-        t0 = time.perf_counter()
+    def prepare_payload(self, messages: list[dict], tools: list[dict]) -> dict:
         # 空 tools 列表 MUST 省略（不传 tools=[]）——deepseek 等兼容端点对空 tools 报 400
         kwargs: dict = {"model": self.model, "messages": messages}
         if tools:
             kwargs["tools"] = tools
         if self.thinking:
             kwargs["extra_body"] = {"thinking": {"type": self.thinking}}
+        return kwargs
+
+    def chat(self, messages: list[dict], tools: list[dict]) -> AssistantMessage:
+        wall_time = time.time()
+        t0 = time.perf_counter()
+        kwargs = self.prepare_payload(messages, tools)
         guarded = guard(kwargs)
         client = self._get_client()
         if guarded and hasattr(client, "with_options"):

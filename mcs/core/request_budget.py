@@ -34,6 +34,11 @@ class RequestBudget:
         if min(self.window, self.working) <= self.output + self.margin:
             raise ValueError("No room for input")
 
+    @property
+    def neighborhood_bytes(self):
+        """Planning target only. Reserve half the input for question, instructions and tools."""
+        return (self.window - self.output - self.margin) // 2
+
     def cost(self, payload: dict) -> int:
         if self.counter is None:
             if self.strict:
@@ -110,15 +115,20 @@ def guard(payload: dict) -> int:
     ledger = _current.get()
     if ledger is None:
         return 0
+    return ledger.check(formatted_payload(payload, ledger.config), charge=True)
+
+
+def formatted_payload(payload: dict, config: RequestBudget) -> dict:
+    """Set the SDK output limit and preview the same merged body used for admission."""
     if "options" in payload:
-        payload["options"]["num_predict"] = ledger.config.output
+        payload["options"]["num_predict"] = config.output
     else:
-        payload["max_tokens"] = ledger.config.output
+        payload["max_tokens"] = config.output
     # OpenAI SDK merges extra_body into the serialized top-level JSON.
     if "extra_body" in payload:
         payload = dict(payload)
         payload.update(payload.pop("extra_body"))
-    return ledger.check(payload, charge=True)
+    return payload
 
 
 def settle(reserved: int, prompt: int | None, completion: int | None) -> None:

@@ -74,10 +74,7 @@ class AnthropicAgentLLM(AgentLLMInterface):
                     )
             return self._client
 
-    def chat(self, messages: list[dict], tools: list[dict]) -> AssistantMessage:
-        wall_time = time.time()
-        t0 = time.perf_counter()
-
+    def prepare_payload(self, messages: list[dict], tools: list[dict]) -> dict:
         system, anth_msgs = openai_to_anthropic(messages)
         anth_tools = openai_tools_to_anthropic(tools)
 
@@ -90,7 +87,12 @@ class AnthropicAgentLLM(AgentLLMInterface):
             kwargs["system"] = system
         if anth_tools:
             kwargs["tools"] = anth_tools
+        return kwargs
 
+    def chat(self, messages: list[dict], tools: list[dict]) -> AssistantMessage:
+        wall_time = time.time()
+        t0 = time.perf_counter()
+        kwargs = self.prepare_payload(messages, tools)
         guarded = guard(kwargs)
         client = self._get_client()
         if guarded and hasattr(client, "with_options"):

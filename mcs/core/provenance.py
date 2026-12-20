@@ -15,6 +15,7 @@ class Observation:
     ids: list[str] = field(default_factory=list)
     spans: list[dict] = field(default_factory=list)
     neighborhood: tuple[str, ...] = ()
+    pages: dict[str, int] = field(default_factory=dict)
 
 
 _active = ContextVar("source_observation", default=None)
@@ -31,11 +32,13 @@ def capture():
         _active.reset(token)
 
 
-def neighborhood(keys, lines):
+def neighborhood(keys, lines, pages=None):
     active = _active.get()
     if active is not None:
         active.ids.extend(keys)
         active.neighborhood = lines
+        if pages and pages.keys() == set(active.ids[1:]):
+            active.pages = pages
 
 
 def observed(keys):

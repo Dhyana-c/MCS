@@ -13,7 +13,7 @@ from threading import RLock
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
-from . import audit, provenance
+from . import audit, capacity, provenance
 from .index import Index
 from .ingest import EXTRACT, InvalidObject, Writer, ranges
 from .revisions import Revisions
@@ -82,6 +82,36 @@ class Graph:
         self.budget = budget or RequestBudget()
         self.writer = Writer(self.store, self.index, llm, self.budget)
         self.lock = RLock()
+        capacity.install(self.store, self._partition_changed)
+
+    def _partition_changed(self, db):
+        """Validate changes before commit, including writes made by maintenance."""
+        for key in capacity.changed(db):
+            members = [self.store.node(key), *self.store.outgoing(key, -1)]
+            rows = [(r["id"], display(r) + self._identity(r["id"])) for r in members]
+            plan = list(capacity.partition(rows, self.budget.neighborhood_bytes))
+            db.execute("DELETE FROM neighborhood_pages WHERE src=?", (key,))
+            if plan and plan[-1][1] > 1:
+                db.executemany(
+                    "INSERT INTO neighborhood_pages VALUES(?,?,?)",
+                    ((key, dst, page) for dst, page in plan),
+                )
+
+    def repartition(self, centers):
+        """Backfill selected old neighborhoods without calling a model or altering facts."""
+        keys = set(centers)
+        with self.lock, self.store.write() as db:
+            for key in keys:
+                self.store.node(key)
+                db.execute("INSERT OR IGNORE INTO dirty_centers VALUES(?)", (key,))
+            self._partition_changed(db)
+            return dict(
+                db.execute(
+                    """SELECT src,max(page) FROM neighborhood_pages
+                   WHERE src IN (SELECT value FROM json_each(?)) GROUP BY src""",
+                    (json.dumps(sorted(keys)),),
+                )
+            )
 
     query_scope = staticmethod(query_scope)
 
@@ -260,7 +290,22 @@ class Graph:
     def _document_parts(self, text, doc, universe, chunk_chars, version):
         if chunk_chars < 1 or not text.strip():
             raise ValueError("Invalid document")
-        parts = list(ranges(text, chunk_chars))
+        # Across restarts, preserve immutable coordinates even if the model or
+        # window has changed. Never rechunk a partially committed document.
+        record = provenance.prepare_manifest(text, doc, universe, version, [])
+        old = self.store.rows("SELECT lengths FROM originals WHERE id=?", record.key)
+        if old:
+            pos = 0
+            parts = []
+            for length in json.loads(old[0][0]):
+                parts.append(text[pos : pos + length])
+                pos += length
+        else:
+            parts = [
+                piece
+                for part in ranges(text, chunk_chars)
+                for piece in self.writer.extraction_parts(part)
+            ]
         original, doc = provenance.manifest(self.store, text, doc, universe, version, parts)
         return parts, original, doc
 
@@ -533,7 +578,14 @@ class Graph:
                     rows = self.index.order_neighbors(rows, goal, focus)
                 members = [center, *rows]
                 lines = tuple(display(row) + self._identity(row["id"]) for row in members)
-                provenance.neighborhood((r["id"] for r in members), lines)
+                pages = {}
+                if goal and not complete:
+                    pages = dict(
+                        self.store.rows(
+                            "SELECT dst,page FROM neighborhood_pages WHERE src=?", seed_id
+                        )
+                    )
+                provenance.neighborhood((r["id"] for r in members), lines, pages)
                 return "\n".join(lines)
         limit, offset = bounds(20 if limit is None else limit, offset)
         rows = self.store.outgoing(seed_id, limit + 1, offset, complete)

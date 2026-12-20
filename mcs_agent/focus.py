@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from itertools import groupby
 
 from mcs.core import audit, provenance
+from mcs.core.capacity import line_bytes, partition
 from mcs.core.llms import bounded_chat
 from mcs.core.ranking import STOPWORDS, rank_documents
 from mcs.core.request_budget import (
@@ -104,7 +105,7 @@ class Record:
     navigation: dict | None = None
 
     def split(self, ref, target, keywords):
-        """Group immutable rows only after the complete view failed SDK admission."""
+        """Use the persisted layout, or regroup a legacy view for the current budget."""
         obs = self.observation
         if not obs or len(obs.neighborhood) < 3 or self.groups:
             return False
@@ -114,29 +115,30 @@ class Record:
             key=lambda i: len(terms(obs.neighborhood[i]) & keywords),
             reverse=True,
         )
-        lines = (obs.neighborhood[0], *(obs.neighborhood[i] for i in order))
-        ids = [obs.ids[0], *(obs.ids[i] for i in order)]
-        start = 1
-        size = 0
-        for end in range(1, len(lines) + 1):
-            cost = (
-                len(json.dumps(lines[end], ensure_ascii=False).encode()) + 2
-                if end < len(lines)
-                else 0
-            )
-            if end == len(lines) or (end > start and size + cost > target):
-                self.groups.append(
-                    provenance.Observation(
-                        ids=[ids[0], *ids[start:end]],
-                        neighborhood=(lines[0], *lines[start:end]),
-                    )
-                )
-                start = end
-                size = 0
-            size += cost
-        if len(self.groups) < 2:
-            self.groups.clear()
+        # Try a complete view first. When grouping is necessary, use the page
+        # with the best match first and revalidate it against this reader's window.
+        buckets = {}
+        for i in order:
+            if obs.pages:
+                buckets.setdefault(obs.pages[obs.ids[i]], []).append(i)
+        room = target - line_bytes(obs.neighborhood[0])
+        if not buckets or any(
+            sum(line_bytes(obs.neighborhood[i]) + 3 for i in indices) > room
+            for indices in buckets.values()
+        ):
+            buckets.clear()
+            rows = [(i, obs.neighborhood[i]) for i in [0, *order]]
+            for i, page in partition(rows, target, allow_oversize=True):
+                buckets.setdefault(page, []).append(i)
+        if len(buckets) < 2:
             return False
+        self.groups = [
+            provenance.Observation(
+                ids=[obs.ids[0], *(obs.ids[i] for i in indices)],
+                neighborhood=(obs.neighborhood[0], *(obs.neighborhood[i] for i in indices)),
+            )
+            for indices in buckets.values()
+        ]
         self.show_group(ref, 1, self.groups)
         return True
 
@@ -787,9 +789,7 @@ def projections(state, tools, budget, context_budget=None):
         # rows and their trusted IDs together, prioritizing the active focus.
         rec = state.records[state.incoming]
         keywords = terms(state.attention.question) | terms(state.queries.get(rec.focus, ""))
-        if rec.split(
-            state.incoming, (budget.window - budget.output - budget.margin) // 2, keywords
-        ):
+        if rec.split(state.incoming, budget.neighborhood_bytes, keywords):
             # Tool schemas belong to this query. Keep the original admission
             # boundary until a group actually exists.
             for tool in tools:

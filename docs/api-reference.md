@@ -33,7 +33,8 @@ Graph(
 | 方法 | 签名 | 说明 |
 |---|---|---|
 | `ingest` | `ingest(text, *, defer_neighborhoods=False, **kwargs)` | 写入单块原文；可传 `doc` / `chunk` / `universe` / `data` / `structured_timestamp` / `structured_anchor` / `location`。重复块返回 `{"source": ..., "duplicate": True}` |
-| `ingest_document` | `ingest_document(text, doc, universe=REALITY, chunk_chars=2400, *, version=None)` | 登记 `originals` 后按字符分块写入；改内容或分块方案必须升 `version` |
+| `ingest_document` | `ingest_document(text, doc, universe=REALITY, chunk_chars=2400, *, version=None)` | 按字符上限与请求预算分块。已登记的版本沿用原布局，修改内容或需要重新分块时请升 `version` |
+| `repartition` | `repartition(centers)` | 传入实体或事实 ID 列表，为旧库按当前窗口重算一跳分组，返回需要多组的中心及组数。无需模型 |
 | `ingest_documents` | `ingest_documents(documents, *, checkpoint, chunk_chars=2400, workers=1, resolve_workers=1, progress=None)` | 批量导入 `(doc_id, text)`，支持断点续跑、并发抽取/预判消歧、隔离校验失败项与批量建索引。**注意**：当前 `bulk.py` 固定使用 `REALITY` 与 `version=None` |
 | `commit_structured` | `commit_structured(content, timestamp=None, work_id=None, event_name=None, **kwargs) -> CommitResult` | 原子写入内容与显式结构化记录事件 |
 | `ingest_structured` | `ingest_structured(content, timestamp=None, work_id=None) -> str | None` | 返回 `structured_event_id` |
