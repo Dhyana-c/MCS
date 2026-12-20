@@ -1,94 +1,124 @@
-# MCS 中国与全球开源首发计划
+# MCS 开源发布与宣传方案
 
-执行周期为 2026 年 12 月 19 日至 26 日，全部时间为北京时间。以下是建议排期，帖子尚未发布。默认由一位作者负责对外交流，零广告预算，优先服务正在做 Agent 记忆、文档问答和 MCP 集成的开发者。
+执行周期：2026 年 12 月 20 日至 27 日（北京时间），所有帖子尚未发出。零广告预算，单作者维护，优先面向正在做 **Agent 记忆、跨文档问答、MCP 集成** 的开发者。
 
-## 第一周要验证什么
+## 一、核心定位（一句话立住）
 
-首要目标是让 10 位外部开发者跑通离线示例，其中 5 位用自己的非敏感文档完成一次可回溯的问答，至少 2 位提供具体失败案例。中国和海外各争取至少 1 个真实接入。目标用于决定下一步做什么，不是流量预测。
+> **MCS — 面向大模型的有界上下文记忆引擎**  
+> 不赌无限大上下文窗口，也不做黑盒 Top-K 切片。把上下文锁死成有限工作记忆（如 `50K`），把长期记忆组织成可探索、可遗忘、可回读原文、可撤销纠错的知识图谱（存储层与协议解耦，当前默认内置单文件实现，零外部依赖即可跑）。
 
-**中文定位**　MCS 让 Agent 按问题逐步读取记忆，沿实体和事实找线索，需要时回到原文核对。
+- **English**：*MCS is an open-source bounded-context memory engine for LLMs. It treats the context window as limited working memory and lets agents explore a growing knowledge graph, revisit verbatim sources, and stay inside a fixed per-turn budget.*
+- **核心硬数字（统一引用自 [full_v3_20261220.md](bench/multihop_rag/reports/full_v3_20261220.md)）**：
+  - **MultiHop-RAG 官方全量 2,556 题**（609 篇文章，官方 `retrieval_evaluate.py` 原版算法评分全部 `2,255` 道有答案题；`DeepSeek-V4.1-Flash-1017` 关推理 + 本地 `BGE-M3` + `50K` 窗口）
+  - **实际回读片段**：`Hits@10` **94.81%** / `Hits@4` **89.58%** / `MRR@10` **67.45%** / `MAP@10` **36.39%** / 证据句召回 **64.38%**
+  - **对应固定存储块**：`Hits@10` **93.04%** / `Hits@4` **80.84%** / `MRR@10` **61.38%** / `MAP@10` **31.63%**
+  - **未见新题（剔除早期 300 题开发集，共 1,975 有效题）**：片段 **94.48%** / 固定块 **92.56%**
+  - **成本与延迟**：均题 `87,115` token，`16` 并发 `P50 = 41.78s` / `P95 = 82.10s`，向量错误 `0`
+- **统一入口**：[GitHub](https://github.com/Dhyana-c/MCS) · [Issues](https://github.com/Dhyana-c/MCS/issues) · [全量报告](bench/multihop_rag/reports/full_v3_20261220.md) · [中文技术长文定稿](docs/launch-article-zh.md)
 
-**English**　MCS is an open-source Python memory engine for agents. It lets an agent follow links between facts, revisit the original text, and work within a context budget.
+## 二、语气原则（避免再写 low）
 
-**统一入口**　[GitHub](https://github.com/Dhyana-c/MCS) · [反馈](https://github.com/Dhyana-c/MCS/issues) · [全量评测报告](https://github.com/Dhyana-c/MCS/blob/main/bench/multihop_rag/reports/full_v3_20261220.md)
+1. **硬核结果和数据开场**，不要用“张三借调”的样例故事占首屏（它只属于 Quickstart）。
+2. **不拿 SQLite 当卖点**：存储层是可替换实现细节，真正卖的是“有界工作记忆 + 可追溯探索循环”。
+3. **不用廉价营销词**（“重磅/炸裂/颠覆/革命性/赋能”全部禁用），用冷静、克制、敢亮短板的工程师语言。
+4. **讲真实踩坑**：我们从 `74.29%` 迭代到 `94.81%` 的三件反直觉发现（人话提示词、`evidence_guidance` 矫枉过正、长文翻页 bug）比任何形容词都抓人。
+5. **边界大方写明**：V3 英文评测配置非默认策略、检索证据分非端到端 QA 准确率、`MRR@10` 低于榜首参考 `Lumimax`（74.25%）、动态片段粒度差异、`null_query` 均耗 `115.8K`、`associate` 调用极少（`0.046/题`）——写清楚反而显得专业可信。
 
-## 今天可以发布什么
+## 三、本周验证目标
 
-**建议今天开放开发者预览。** 发布入口选已可安装的 PyPI 0.2.1。新分组逻辑、压力检测和更新后的示例可从最新源码体验。PyPI 0.2.1 保留为已验证的离线演示入口。
+争取让 **10 位外部开发者**跑通本地演示，其中 **5 位**用自己的非敏感文档完成一次可回溯问答，至少 **2 位**提交具体失败案例（国内外各争取 ≥1 个真实接入），用真实反馈决定下一步迭代顺序。
 
-- 已验证。在 Windows、Python 3.13.5 的两个独立虚拟环境中，匿名克隆 GitHub main（3b5ea7f）和安装 PyPI 0.2.1 均通过。中英文 CLI、Web 首页与 API、示例问答、事件、图谱、回读和轨迹均能运行。尚未验证不同网络和全新用户能否独立完成操作。
-- 已知边界。离线回答为预设，真实抽取可能将同一人拆成多个实体。真实问答可能需要多轮调用。服务无认证，只在本机使用，先用非敏感样例，远程模型会收到相关内容。
-- 今天首选图文，视频可后补。收集安装环境、失败步骤和已脱敏的问题。不要公开密钥、原文或未脱敏的追踪。
+## 四、发布排期
 
-### 试用命令
+| 时间 | 渠道 | 动作与唯一诉求 |
+|---|---|---|
+| 12/20 晚 / 12/21 上午 | GitHub | 同步更新中英文 README 首页、确认 PyPI `0.2.1` 安装顺畅、附全量报告链接 |
+| 12/21 上午 | [V2EX 分享创造](https://www.v2ex.com/go/create) | 发下面的中文短版首帖 + 一张 Web UI“执行轨迹+原文回读”截图 |
+| 12/21 12:15 | 知乎 / 掘金（选一处首发） | 导入 [docs/launch-article-zh.md](docs/launch-article-zh.md) 深度拆解长文，配 3 张 PNG 图 |
+| 12/21 22:00 | [Show HN](https://news.ycombinator.com/showhn.html) | 纽约周一 09:00 / 伦敦 14:00。作者亲写英文标题与正文，留 90 分钟值守答疑 |
+| 12/22 09:00 | 原帖 & GitHub Issues | 集中修高频 1–3 个问题，在原帖回补修复版本与复测命令 |
+| 12/22 21:00 | X 英文预告 / DEV Community | 发短帖或工程复盘（遵守社区版规、披露作者身份） |
+| 12/23–27 | 已试用者 & GitHub | 回访真实接入，发一份双语周报：一个成功案例、一个失败案例、下一版计划 |
 
-在 Python 3.10+ 虚拟环境中执行以下两条命令，然后打开 http://127.0.0.1:8000 。
+*(若精力有限，只保 **V2EX + 知乎/掘金 + Show HN** 三个主阵地。)*
 
-~~~bash
+## 五、可直接发布的素材
+
+### 1. 中文短版首帖（V2EX / 即刻）
+
+**标题备选**
+- 做了个有界上下文的开源 Agent 记忆引擎 MCS：锁死 50K 窗口，MultiHop-RAG 全量 2,556 题做到 94.81% Hits@10
+- 不靠百万上下文：开源 Python 记忆引擎 MCS 实测 MultiHop-RAG 全量 2,556 题（94.81% Hits@10）
+
+**正文**
+
+现在做 Agent 记忆，两条主流路线各自卡在明显天花板上：一是硬塞超长上下文，语料一涨成本和注意力都失控；二是扁平向量库 Top-K 召回，多跳和跨文档核验容易漏前提，而且召回过程是个黑盒。
+
+我做了个换思路的开源 Python 引擎 **MCS（Maximum-Context Subgraph）**：
+- **上下文是有界工作记忆**（单轮锁死 `50K`），外部是**可持续生长的长期记忆图**（实体 / 事实 / 不可变事件 / 原文版本与字符坐标；存储层与检索协议解耦，当前默认内置单文件实现，零外部依赖即可跑）。
+- **检索是模型驱动的探索循环**：找线索 → 沿关系补缺 → 回读原文核实（`read_source`）→ 放掉旧工作材料但保留引用编号随时 `restore` → 交付带引用的回答与完整执行轨迹。
+
+刚跑完 **MultiHop-RAG 官方全量 2,556 题**（609 篇文章，官方 `retrieval_evaluate.py` 原版算法评分全部 `2,255` 道有答案题，`DeepSeek-V4.1-Flash-1017` 关推理 + 本地 `BGE-M3`）：
+- **实际回读片段**：`Hits@10` **94.81%** / `Hits@4` **89.58%** / `MRR@10` **67.45%** / `MAP@10` **36.39%**
+- **对应固定存储块**：`Hits@10` **93.04%** / `Hits@4` **80.84%** / `MRR@10` **61.38%**
+- **剔除早期 300 题开发集后的 1,975 道未见新题**：片段 **94.48%** / 固定块 **92.56%**
+- **成本与延迟**：均题 `87,115` token（16 并发 `P50 = 41.78s`），按平价 Flash 路线算不到 1 分钱/题。
+
+边界也坦白写在明面：这是 V3 英文评测配置的**检索证据评分**（非端到端语义回答正确率，不等同产品默认策略成绩）；`MRR@10` 低于公开榜单参考 `Lumimax` 的 `74.25%`，动态回读片段粒度与传统固定切块不完全等价；`301` 道无答案题均耗 `115.8K` 还有止损空间；本轮极少直接展开图节点（`associate` `0.046/题`），图遍历/压缩的独立收益还在单独验证。
+
+MIT 开源，PyPI 已发 `0.2.1`，内置离线四区面板（导入 / 问答 / 图谱 / 执行轨迹）和 MCP server：
+
+```bash
 python -m pip install "mcs-core[agent]==0.2.1"
 mcs serve --demo --lang zh
-~~~
+```
 
-英文入口为 `mcs serve --demo`。成功标志是能在图谱里看见人员和部门，用两道示例问题分别查看带出处的回答和证据不足的提示。
+- GitHub：https://github.com/Dhyana-c/MCS
+- 全量报告与复现命令：`bench/multihop_rag/reports/full_v3_20261220.md`
 
-## 发布日历
+如果你也在折腾 Agent 记忆或跨文档问答，欢迎来拍砖——最想知道它在什么真实场景下会漏读或失控。
 
-时间按作者能够在线答疑安排，无平台流量保证。12 月 20 日是周日，先小规模试用。21 日周一再做英文技术首发。若作者不能值守，整体顺延。
+### 2. 中文深度长文（知乎 / 掘金）
 
-| 日期与时间 | 对象与渠道 | 行动与唯一诉求 |
+完整成品已独立存放在 [docs/launch-article-zh.md](docs/launch-article-zh.md)，导入前只需把里面的 mermaid 架构图和 1 张迭代柱状图 + 1 张 Web UI 执行轨迹截图导成 PNG 上传图床。
+
+### 3. X 英文短帖
+
+> Most agent memory systems bet on bigger context windows or flat Top-K chunks. I built **MCS**, an open-source Python memory engine that locks each turn to a 50K working window and lets the model explore a growing graph, revisit verbatim sources, and recover dropped context by ref.
+>
+> On the full official **MultiHop-RAG** benchmark (2,556 queries / 2,255 answerable, official `retrieval_evaluate.py`, DeepSeek-V4.1-Flash-1017 + BGE-M3, V3 eval profile):
+> - Read excerpts: **94.81% Hits@10** / **89.58% Hits@4** / **67.45% MRR@10**
+> - Fixed chunks: **93.04% Hits@10**
+> - Unseen 1,975 holdout: **94.48%** / **92.56%**
+> (Avg 87K tokens/q, p50 41.8s; retrieval score, not QA accuracy.)
+>
+> MIT, zero-key offline demo included: `pip install "mcs-core[agent]==0.2.1" && mcs serve --demo`
+> https://github.com/Dhyana-c/MCS
+
+### 4. Show HN 作者准备卡
+
+[HN 社区规则](https://news.ycombinator.com/newsguidelines.html)要求作者亲写标题、正文与回复，**不要直接粘贴本文文案**。提交前备好 4 个事实：
+1. 你自己遇到过的真实上下文/检索失误（设计动机）；
+2. 为什么锁死单轮窗口而不是直接堆 `1M` 上下文；
+3. 评测里 `94.81%` / `93.04%` 和 `Lumimax` `92.95%` / `74.25%` 的口径差异、以及无答案题成本与 `associate` 低调用率；
+4. 离线演示哪些是预设的、真实模型会耗多少 token。
+
+### 5. 45 秒实录脚本
+
+| 时间 | 画面 | 讲清楚什么 |
 |---|---|---|
-| 12/20 有空回复时 | [V2EX 分享创造](https://www.v2ex.com/go/create) | 若账号可发帖，直接公开分享。附两条试用命令和一张脱敏截图，只问能否从图谱找到借调通知 |
-| 12/20 发帖后 | 原帖、GitHub Issues | 有人回复就处理具体问题。无人回复也不重复发帖，不以找到试用者作为发布条件 |
-| 12/21 12:15 | 掘金或知乎，选一处 | 写技术拆解，展示压缩前后路径、出处及一个失败案例。引导自行复现 |
-| 12/21 22:00 | [Show HN](https://news.ycombinator.com/showhn.html) | 对应纽约周一 09:00、伦敦 14:00。作者亲写并提交仓库地址，留 90 分钟回答问题。若英文说明或安装仍有阻塞，延后 |
-| 12/22 09:00 | GitHub 与两端原帖 | 集中修复最高频的 1–3 个问题，在原帖补充修复版本和复测命令 |
-| 12/22 21:00 | 英文开发者社区 | 在 DEV Community 写实现笔记，或选择允许作者自荐的 Reddit 社区发布一次有复现实验的技术讨论。先阅读当天版规，披露作者身份 |
-| 12/23–26 | 已试用者、GitHub | 回访真实接入，发布双语周报。列出一个成功案例、一个失败案例和下一版要修的具体问题。对外引用反馈前取得同意 |
+| 0–8s | 展示 `2,556` 题全量结果对比表 | 锁死 `50K` 窗口做到 `94.81%` / `93.04%` |
+| 8–22s | 打开 Web UI：执行轨迹 → 搜线索 → `read_source` 回读 | 和普通聊天框/黑盒 RAG 的根本区别 |
+| 22–36s | 切到图谱与原文高亮 | 事实、事件、字符坐标可核验、可撤销 |
+| 36–45s | 终端两条命令 + GitHub 地址 | 零密钥 30 秒本地跑起来 |
 
-若只能维护两个平台，保留 V2EX 和 Show HN。GitHub 始终保存最新安装步骤与问题修复。第一周不安排付费推广、批量私信和多群刷屏。
+## 六、反馈跟踪
 
-## 可直接使用的素材
-
-### 中文社区首帖
-
-**标题**　我做了个开源的 Agent 记忆引擎，想让模型顺着线索回查原文
-
-一个人临时借调到市场部，正式编制仍在研发部。如果你问他属于哪个部门，助手能解释两条记录的区别，并指出依据吗？
-
-我做了 MCS，一个开源的 Python 记忆引擎。它用 SQLite 保存实体、事实、事件和原文，让 Agent 沿关系查找线索，再回读文档。今天先开放开发者试用。
-
-在 Python 3.10+ 环境运行 `python -m pip install "mcs-core[agent]==0.2.1"`，然后运行 `mcs serve --demo --lang zh`，打开 http://127.0.0.1:8000 。离线模式展示预设问答、图谱和来源，不需要密钥。导入自己的资料和自由问答需要接入模型。
-
-仓库 https://github.com/Dhyana-c/MCS 。最想知道你在哪一步卡住，或者哪条需要跨文档核对的信息被漏掉了。请只分享脱敏例子。
-
-### X 英文短帖
-
-Alice was on loan to Marketing but still belonged to R&D. Can an agent show both sources? I built MCS, an open-source Python memory engine. Explore the graph and scripted answers in the offline demo. No API key needed. https://github.com/Dhyana-c/MCS
-
-### 技术长文选题
-
-- 中文《借调和编制，Agent 能分得清吗？》用同一个例子讲有向路径、事件保留和回读，末尾给出可复现实验与失败场景。
-- English: *What an agent misses after retrieval*. Show one question, the candidate documents, what the agent actually read, and what it cited. Explain the cost of another read and invite a reproducible counterexample.
-
-### Show HN 作者准备卡
-
-[HN 社区规则](https://news.ycombinator.com/newsguidelines.html)要求自行写作，禁止发布生成文本和自动发帖。请作者自己写标题、正文和回复，不复制本计划中的文案。[Show HN 说明](https://news.ycombinator.com/showhn.html)要求标题以 Show HN 开头，项目可直接试用，作者在场交流，不拉票、不组织评论。
-
-提前准备四个事实。你亲历过什么上下文问题？为什么选择方向性压缩？离线示例中哪些步骤是预设的？目前哪类问题最容易漏读证据？提交可试用的仓库链接，准备好回答使用成本和已有工具的差异。
-
-### 可选录屏
-
-前 10 秒展示借调和编制的问题，再用 20 秒打开图谱、通知和人事记录，最后演示没有薪资证据时如何回答。全程明确标注离线演示和预设回答。真实模型另录，保留等待时间说明。
-
-## 数据与反馈
-
-已公开版本的帖子优先引用能复现的示例。[全量报告](bench/multihop_rag/reports/full_v3_20261220.md)已经覆盖 609 篇文章和 2,556 道题。官方文本匹配评分统计 2,255 道有答案题，实际回读 Hits@10 为 94.81%，对应固定块为 93.04%，两者的 MRR@10 分别为 67.45% 和 61.38%。从 300 题之外新增的有答案题上，片段 Hits@10 为 94.48%，固定块为 92.56%。公开说明使用 V3 英文评测配置、DeepSeek、BGE-M3 和 16 并发，平均累计 87,115 token/题，耗时中位数 41.78 秒。请勿将命中率当作回答正确率，不承诺永不遗忘、绝不溢出或零成本。
-
-**每天 09:00 和 21:00**　记录各渠道的有效反馈、明确跑通 demo 的人数、完成自有资料问答的人数、阻塞问题和修复版本。用自愿回复去重，不加入隐式遥测。[GitHub Traffic](https://docs.github.com/en/repositories/viewing-activity-and-data-for-your-repository/viewing-traffic-to-a-repository) 的访问、完整克隆和来源站点只作辅助信号，不能证明安装成功。
+每天 `09:00` 与 `21:00` 记录：跑通演示人数、完成自有文档问答人数、具体失败案例与阻塞版本（自愿回复去重，不加隐式遥测）。
 
 | 观察到的情况 | 下一步 |
 |---|---|
-| 两位用户遇到同一安装错误 | 暂停下一波发布，补兼容性测试与安装说明 |
-| 运行 demo 的人多，但不会导入自己的资料 | 优先改首屏和可复制示例 |
-| 能问答但没有原文、开销太大 | 收集脱敏案例，优先检查回读选择和停止条件 |
-| 国内外反馈差异明显 | 分开核对下载、模型兼容、语言和文档问题，再决定优化顺序 |
+| 两位以上用户遇到同一安装错误 | 暂停扩大发布，先补兼容性与安装文档 |
+| 跑通 demo 多，但没人导入自己文档 | 优先简化首屏接入和最小 Python 示例 |
+| 反馈太贵或太慢 | 重点落快慢双轨路由和 `null_query` 早退止损 |
+| 反馈图遍历没发挥作用 | 单独设计需要多跳关系/压缩的评测并优化工具选择 |
