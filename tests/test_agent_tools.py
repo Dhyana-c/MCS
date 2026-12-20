@@ -313,8 +313,10 @@ def test_graph_tool_arg_validation_and_chunk_nav_and_lang_framing():
         assert f"next={chunks[1]}" in out
 
         captured = []
+        sys_captured = []
 
         def fake_llm(messages, tools):
+            sys_captured.append(messages[0]["content"])
             captured.append(messages[-1]["content"])
             return {"content": "done", "tool_calls": []}
 
@@ -327,9 +329,9 @@ def test_graph_tool_arg_validation_and_chunk_nav_and_lang_framing():
         configure_graph_tools(agent, ToolsetConfig(enabled=["search", "associate", "read_source"]))
 
         err_rs = agent.dispatch["read_source"][0](graph, {"node_id": "S1", "query": "bad"})
-        assert "unknown argument" in err_rs and "query" in err_rs
-        err_kind = agent.dispatch["search"][0](graph, {"query": "x", "kind": "bogus"})
-        assert "invalid kind" in err_kind
+        assert "unknown argument" in err_rs and "search(query=...)" in err_rs
+        err_kind = agent.dispatch["search"][0](graph, {"query": "x", "kind": "keyword"})
+        assert "invalid kind" in err_kind and "mode='keyword'" in err_kind
         err_assoc = agent.dispatch["associate"][0](graph, {"seed_id": "S123"})
         assert "E..." in err_assoc and "read_source" in err_assoc
         err_assoc_t = agent.dispatch["associate"][0](graph, {"seed_id": "T123"})
@@ -337,8 +339,22 @@ def test_graph_tool_arg_validation_and_chunk_nav_and_lang_framing():
         err_assoc_missing = agent.dispatch["associate"][0](graph, {"seed_id": "E_does_not_exist"})
         assert "not found" in err_assoc_missing
 
-        # Verify English question uses English runtime framing (not Chinese headers).
+        # Verify long document pagination trailer (verified_span stays untouched).
+        long_doc = ("Long sentence. " * 400)
+        graph.ingest_document(long_doc, "https://example.com/paged", chunk_chars=2400)
+        paged_sid = graph.store.rows(
+            "SELECT id FROM documents WHERE doc=? ORDER BY CAST(chunk AS INTEGER), chunk LIMIT 1",
+            "https://example.com/paged",
+        )[0][0]
+        with provenance.capture() as obs:
+            page1 = graph.read_source(paged_sid, scope="document", start=0)
+        assert "[page 1/" in page1 and "start=4000" in page1
+        assert provenance.verified_span(graph.store, obs.spans[0]) is not None
+
+        # Verify English question uses English system language header and runtime framing.
         agent.chat("Where is Alice working?")
         assert captured and "本轮工作材料" not in captured[0]
+        assert sys_captured and "# Response Language" in sys_captured[0]
+        assert "# 当前记忆图主题" not in sys_captured[0]
     finally:
         graph.shutdown()

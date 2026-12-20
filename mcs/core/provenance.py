@@ -293,6 +293,14 @@ def render(store, node_id, scope, limit, offset, before, after, start):
             nav = chunk_nav(store, item["source"])
             if nav:
                 text = f"{text}\n{nav}"
+        elif scope == "document" and end < b:
+            total_pages = (b + 3999) // 4000
+            page_no = (a // 4000) + 1
+            next_start = start + end - a
+            text = (
+                f"{text}\n[page {page_no}/{total_pages} | {end}/{b} chars | "
+                f"next: read_source(node_id={item['source']!r}, scope='document', start={next_start})]"
+            )
         lines.append(header + text)
     if len(docs) > limit:
         lines.append(f"[next offset={offset + limit}]")

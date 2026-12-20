@@ -816,6 +816,13 @@ def _is_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
+_EN_LANG_FOLLOW = (
+    "# Response Language\n"
+    "Always reply strictly in the exact language of the user's question (English for English questions). "
+    "When memory records contain text in another language, paraphrase that information into the question's language."
+)
+
+
 def _run_focus(agent, question, budget):
     zh = _is_cjk(question)
     start = time.perf_counter()
@@ -823,9 +830,13 @@ def _run_focus(agent, question, budget):
     llms = []
     traces = []
     schemas = focus_tools(agent.schemas)
-    system = agent._build_system(agent._fetch_summary()) + (
-        EVIDENCE_POLICY if state.guidance else POLICY
-    )
+    system = agent._build_system(agent._fetch_summary())
+    if not zh:
+        from mcs_agent.loop import LANGUAGE_FOLLOW_PROMPT
+
+        system = system.replace(LANGUAGE_FOLLOW_PROMPT, _EN_LANG_FOLLOW)
+        system = system.replace("\n\n# 当前记忆图主题\n", "\n\n# Current Memory Graph Topics\n")
+    system += EVIDENCE_POLICY if state.guidance else POLICY
     if "revise" in agent.dispatch:
         system += "\n发现明确抽取错误或重复实体时，分别用 read_source 读取原文（每次 limit=1），以 R 编号调用 revise 提议纠错。原文冲突时保留分歧。提交后按原文回答，不要声称已完成永久修改。"
     reply = "（证据不足，无法完成本次查询。）"
@@ -833,6 +844,7 @@ def _run_focus(agent, question, budget):
     followup = False
     gap_check = False
     draft = None
+    search_streak = 0
     with request_scope(budget) as ledger:
         try:
             for turn in range(agent.max_turns + 1):
@@ -888,6 +900,12 @@ def _run_focus(agent, question, budget):
                             "\n检索重复。还有未查询的目标时立即切换焦点搜索，不要重复读取同一份文档。仅复核时用 restore，全部完成则回答。"
                             if zh
                             else "\nSearch repeated. Switch focus to any remaining target rather than re-reading the same document. Use restore only to recheck, or answer if complete."
+                        )
+                    elif not final and search_streak >= 4 and state.hints():
+                        content += (
+                            "\n你已连续搜索多次但尚未读取原文。请先对最相关的未读来源调用 read_source（scope='chunk' 或 'document'）核实，再决定是否继续搜索。"
+                            if zh
+                            else "\nYou have searched 4+ times in a row without reading original sources. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document') before searching again."
                         )
                     if final:
                         content += (
@@ -1007,6 +1025,11 @@ def _run_focus(agent, question, budget):
                                 state.keep.pop(ref, None)
                             state.events.append(ContextEvent(verb.lower(), stub_no=no))
                 for call in answer.tool_calls[:12]:
+                    fn_name = (call.get("function") or {}).get("name")
+                    if fn_name == "search":
+                        search_streak += 1
+                    elif fn_name == "read_source":
+                        search_streak = 0
                     state.execute(agent, call, traces)
                     if agent._shutting_down:
                         return "（记忆服务正在关闭。）"

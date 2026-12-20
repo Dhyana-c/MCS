@@ -46,9 +46,12 @@ def _make_validated_handler(method_name: str, spec: dict):
         allowed_keys = set(props.keys()) | set(valid)
         unknown = [k for k in args if k not in allowed_keys]
         if unknown:
+            extra = ""
+            if method_name in ("read_source", "timeline") and "query" in unknown:
+                extra = " (use search(query=...) to search by keyword)"
             return (
                 f"[error] {method_name}: unknown argument(s) {', '.join(repr(k) for k in unknown)}; "
-                f"valid arguments: {', '.join(props.keys())}"
+                f"valid arguments: {', '.join(props.keys())}{extra}"
             )
         missing = [k for k in required if k not in args or args[k] is None or args[k] == ""]
         if missing:
@@ -58,8 +61,11 @@ def _make_validated_handler(method_name: str, spec: dict):
         for key, value in args.items():
             enum = props.get(key, {}).get("enum")
             if enum is not None and value not in enum:
+                hint = ""
+                if method_name == "search" and key == "kind" and value in ("keyword", "vector", "hybrid"):
+                    hint = f" (did you mean mode={value!r}?)"
                 return (
-                    f"[error] {method_name}: invalid {key}={value!r}; "
+                    f"[error] {method_name}: invalid {key}={value!r}{hint}; "
                     f"allowed: {', '.join(repr(v) for v in enum)}"
                 )
         if method_name == "associate":
@@ -199,7 +205,8 @@ def configure_graph_tools(agent, tools):
             "亲自翻看原文核实（多源/多跳问题须逐一核实涉及的各篇来源，不能只凭搜索线索或印象作答）。"
             "scope 可选 quote 精确证据、context 前后文、paragraph 段落、chunk 分块、document 全文、lineage 修正史；"
             "做报道比对、核验完整陈述或查例外数字时优先 paragraph 或 chunk。"
-            "node_id 必须复制检索所得 ID（不能用焦点名），start 为范围内字符偏移，offset/limit 按条数；读长文后用 restore(ref,offset) 按字符继续。"
+            "node_id 必须复制检索所得 ID（不能用焦点名），start 为范围内字符偏移，offset/limit 按条数。"
+            "单次最多 4000 字符；若出现 [page ...] / next_start，须继续调用 read_source(node_id, scope='document', start=next_start) 翻下一页（restore 只回看已读记录）。"
         )
     for name in ("search", "associate", "timeline", "read_source"):
         if name in specs:
