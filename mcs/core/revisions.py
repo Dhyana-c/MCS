@@ -227,29 +227,72 @@ class Revisions:
             )
             return key
 
-    def review(self, key):
-        row = self.store.rows("SELECT * FROM revisions WHERE id=?", key)[0]
-        if row["status"] != "pending":
-            return row["status"]
-        p = json.loads(row["proposal"])
-        context = self._context(p)
-        if digest(dump(context)) != row["fingerprint"]:
-            raise ValueError("Stale proposal")
-        with request_scope(self.graph.budget):
-            review = self.graph.writer.ask(REVIEW, dump(context))
-        if (
-            type(review.get("approved")) is not bool
-            or not isinstance(review.get("reason"), str)
-            or not review["reason"].strip()
-        ):
-            raise ValueError("Invalid independent review")
+    def list_revisions(self, status=None, limit=50, offset=0):
+        params = []
+        where = ""
+        if status is not None:
+            if status not in ("pending", "applied", "rejected", "undone"):
+                raise ValueError(f"Invalid revision status: {status!r}")
+            where = "WHERE status=?"
+            params.append(status)
+        rows = self.store.rows(
+            f"""SELECT id,target,operation,status,created,run_id,proposal,review
+            FROM revisions {where} ORDER BY rowid DESC LIMIT ? OFFSET ?""",
+            *params,
+            max(1, min(int(limit), 200)),
+            max(0, int(offset)),
+        )
+        return [
+            {
+                "id": r["id"],
+                "target": r["target"],
+                "operation": r["operation"],
+                "status": r["status"],
+                "created": r["created"],
+                "run_id": r["run_id"],
+                "proposal": json.loads(r["proposal"]),
+                "review": json.loads(r["review"] or "null"),
+            }
+            for r in rows
+        ]
+
+    def show(self, key):
+        rows = self.store.rows("SELECT * FROM revisions WHERE id=?", key)
+        if not rows:
+            raise KeyError(key)
+        r = rows[0]
+        proposal = json.loads(r["proposal"])
+        info = {
+            "id": r["id"],
+            "target": r["target"],
+            "operation": r["operation"],
+            "status": r["status"],
+            "created": r["created"],
+            "run_id": r["run_id"],
+            "proposal": proposal,
+            "review": json.loads(r["review"] or "null"),
+            "previous": self._prior(r["journal"], r["target"]),
+        }
+        if r["status"] == "pending":
+            try:
+                ctx = self._context(proposal)
+                info["stale"] = digest(dump(ctx)) != r["fingerprint"]
+                info["context"] = ctx
+            except (KeyError, ValueError) as exc:
+                info["stale"] = True
+                info["context_error"] = str(exc)
+        return info
+
+    def _finalize_decision(self, key, p, row_fingerprint, review):
         status = "applied" if review["approved"] else "rejected"
         with self.graph.lock, self.store.write() as db:
-            if (
-                db.execute("SELECT status FROM revisions WHERE id=?", (key,)).fetchone()[0]
-                != "pending"
-                or digest(dump(self._context(p))) != row["fingerprint"]
-            ):
+            cur = db.execute("SELECT status FROM revisions WHERE id=?", (key,)).fetchone()
+            if not cur or cur[0] != "pending":
+                raise ValueError("Stale proposal")
+            context = self._context(p)
+            if status == "applied" and digest(dump(context)) != row_fingerprint:
+                raise ValueError("Stale proposal")
+            if status == "rejected" and digest(dump(context)) != row_fingerprint:
                 raise ValueError("Stale proposal")
             journal = None
             if status == "applied":
@@ -266,6 +309,43 @@ class Revisions:
         if status == "applied":
             self._refresh()
         return status
+
+    def decide(self, key, *, approved, reason, reviewer="human"):
+        """Apply or reject a pending proposal explicitly without calling any model."""
+        if type(approved) is not bool:
+            raise ValueError("approved must be a boolean")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("A non-empty reason is required")
+        rows = self.store.rows("SELECT * FROM revisions WHERE id=?", key)
+        if not rows:
+            raise KeyError(key)
+        row = rows[0]
+        if row["status"] != "pending":
+            raise ValueError(f"Revision {key} is already {row['status']}")
+        p = json.loads(row["proposal"])
+        context = self._context(p)
+        if digest(dump(context)) != row["fingerprint"]:
+            raise ValueError("Stale proposal")
+        review = {"approved": approved, "reason": reason.strip(), "reviewer": reviewer}
+        return self._finalize_decision(key, p, row["fingerprint"], review)
+
+    def review(self, key):
+        row = self.store.rows("SELECT * FROM revisions WHERE id=?", key)[0]
+        if row["status"] != "pending":
+            return row["status"]
+        p = json.loads(row["proposal"])
+        context = self._context(p)
+        if digest(dump(context)) != row["fingerprint"]:
+            raise ValueError("Stale proposal")
+        with request_scope(self.graph.budget):
+            review = self.graph.writer.ask(REVIEW, dump(context))
+        if (
+            type(review.get("approved")) is not bool
+            or not isinstance(review.get("reason"), str)
+            or not review["reason"].strip()
+        ):
+            raise ValueError("Invalid independent review")
+        return self._finalize_decision(key, p, row["fingerprint"], review)
 
     def _refresh(self):
         if self.graph.index.encoder:
