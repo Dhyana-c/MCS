@@ -29,6 +29,7 @@ from typing import Any
 
 from mcs.core.graph import Graph
 from mcs.core.request_budget import RequestBudget
+from mcs.core.step_ingest import IngestSessionManager
 from mcs.entities.config import MCSConfig
 from mcs_agent.builder import create_agent
 from mcs_agent.host_session import DEFAULT_MAX_OUTPUT_BYTES, HostSessionManager
@@ -328,6 +329,9 @@ class HostNativeMCPServer:
             readonly=self.readonly,
             budget=RequestBudget(strict=False),
         )
+        self.ingest_sessions = (
+            IngestSessionManager(self.graph) if self.allow_learn else None
+        )
         self.sessions = HostSessionManager(
             self.graph,
             allow_learn=self.allow_learn,
@@ -335,6 +339,7 @@ class HostNativeMCPServer:
             max_output_bytes=max_output_bytes,
             max_tasks=max_tasks,
             idle_ttl_seconds=idle_ttl_seconds,
+            learn_driver=self.ingest_sessions.handle if self.ingest_sessions else None,
         )
 
     @property
@@ -345,6 +350,8 @@ class HostNativeMCPServer:
         return self.sessions.call_tool(name, arguments)
 
     def shutdown(self) -> None:
+        if self.ingest_sessions is not None:
+            self.ingest_sessions.close_all()
         self.sessions.close_all()
         try:
             self.graph.shutdown()

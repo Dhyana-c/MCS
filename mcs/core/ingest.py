@@ -128,10 +128,17 @@ def validate(body, data):
                 if not isinstance(local, str) or not local or local in ids:
                     raise ValueError("Invalid local ID")
                 ids.add(local)
-                if not isinstance(item.get("aliases", []), list):
+                aliases = item.get("aliases", [])
+                if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
                     raise ValueError("Invalid aliases")
+                desc = item.get("description")
+                if desc is not None and not isinstance(desc, str):
+                    raise ValueError("Invalid description")
             elif not isinstance(item.get("refs"), list) or not set(item["refs"]) <= ids:
                 raise ValueError("Unknown entity reference")
+            anchor = item.get("anchor")
+            if anchor is not None and not isinstance(anchor, str):
+                raise ValueError("Invalid anchor")
             if section == "events":
                 if not item.get("time") or item["time"] not in item["quote"]:
                     raise ValueError("Missing event time evidence")
@@ -266,7 +273,8 @@ class Writer:
                 continue
         return selected
 
-    def resolve(self, data, universe, anchored=None):
+    def entity_groups(self, data, universe, anchored=None):
+        """Build entity disambiguation groups from aliases and dense vector candidates."""
         items = [i for i in data["entities"] if i["id"] not in (anchored or {})]
         groups = []
         dense = self.index.candidates(
@@ -296,8 +304,10 @@ class Writer:
                         quote[0][0][:200] if quote else "",
                     ]
                 groups.append({"id": item["id"], "item": item, "candidates": candidates})
-        matched = {**self.choose(groups), **(anchored or {})}
-        facts = {}
+        return groups
+
+    def fact_groups(self, data, universe, matched):
+        """Build fact deduplication groups for identical resolved participant sets."""
         groups = []
         # Require identical participant sets even for a model-approved paraphrase.
         for i, f in enumerate(data["facts"]):
@@ -333,8 +343,287 @@ class Writer:
                 candidates = {key: pool[key] for key in list(order)[:8]}
             if candidates:
                 groups.append({"id": str(i), "item": f["text"], "candidates": candidates})
-        facts = self.choose(groups)
+        return groups
+
+    def resolve(self, data, universe, anchored=None):
+        e_groups = self.entity_groups(data, universe, anchored)
+        matched = {**self.choose(e_groups), **(anchored or {})}
+        f_groups = self.fact_groups(data, universe, matched)
+        facts = self.choose(f_groups)
         return matched, facts
+
+    def candidate_snapshot(self, entity_groups, fact_groups):
+        """Capture row fingerprints for every candidate offered to a decision step."""
+        entity_fp = {}
+        for g in entity_groups:
+            for key in g["candidates"]:
+                rows = self.store.rows("SELECT name,content FROM nodes WHERE id=?", key)
+                if not rows:
+                    entity_fp[key] = None
+                    continue
+                aliases = sorted(
+                    r[0] for r in self.store.rows("SELECT name FROM aliases WHERE entity=?", key)
+                )
+                entity_fp[key] = [rows[0][0], rows[0][1], aliases]
+        fact_fp = {}
+        for g in fact_groups:
+            for key in g["candidates"]:
+                rows = self.store.rows("SELECT content FROM nodes WHERE id=?", key)
+                if not rows:
+                    fact_fp[key] = None
+                    continue
+                refs = sorted(
+                    r[0] for r in self.store.rows("SELECT entity FROM fact_entities WHERE fact=?", key)
+                )
+                fact_fp[key] = [rows[0][0], refs]
+        return {"entities": entity_fp, "facts": fact_fp}
+
+    def check_pre_commit(
+        self,
+        db,
+        universe,
+        doc,
+        chunk,
+        sha,
+        data,
+        matched,
+        entity_groups,
+        fact_groups,
+        snapshot,
+        *,
+        anchored=None,
+    ):
+        """Verify source state, offered candidate fingerprints, and phantom new candidates."""
+        existing = db.execute(
+            """SELECT id,hash,EXISTS(SELECT 1 FROM unextracted WHERE source=documents.id)
+            FROM documents WHERE universe=? AND doc=? AND chunk=?""",
+            (universe, doc, chunk),
+        ).fetchone()
+        if existing:
+            if existing[1] != sha:
+                raise ValueError("Changed chunk requires a new document version")
+            if not existing[2]:
+                return "duplicate", existing[0]
+
+        # 1. Fingerprint check for previously offered candidates.
+        for key, expected in snapshot.get("entities", {}).items():
+            row = db.execute("SELECT name,content FROM nodes WHERE id=?", (key,)).fetchone()
+            if row is None:
+                if expected is not None:
+                    return "stale_entities", None
+                continue
+            aliases = sorted(
+                r[0] for r in db.execute("SELECT name FROM aliases WHERE entity=?", (key,))
+            )
+            if [row[0], row[1], aliases] != expected:
+                return "stale_entities", None
+
+        for key, expected in snapshot.get("facts", {}).items():
+            row = db.execute("SELECT content FROM nodes WHERE id=?", (key,)).fetchone()
+            if row is None:
+                if expected is not None:
+                    return "stale_facts", None
+                continue
+            refs = sorted(
+                r[0] for r in db.execute("SELECT entity FROM fact_entities WHERE fact=?", (key,))
+            )
+            if [row[0], refs] != expected:
+                return "stale_facts", None
+
+        # 2. Phantom new-candidate check (catches concurrent A/B both seeing empty candidates).
+        offered_e = {g["id"]: set(g["candidates"]) for g in entity_groups}
+        anchored_ids = set(anchored or ())
+        for item in data["entities"]:
+            if item["id"] in anchored_ids:
+                continue
+            seen = offered_e.get(item["id"], set())
+            found = set()
+            for name in [item["name"], *item.get("aliases", [])]:
+                if not name.strip():
+                    continue
+                for r in db.execute(
+                    "SELECT entity FROM aliases WHERE universe=? AND name=? LIMIT 8",
+                    (universe, norm(name)),
+                ):
+                    found.add(r[0])
+            if found - seen:
+                return "stale_entities", None
+
+        # Also check dense vector candidates if an encoder is configured (outside SQLite write? No, read-only lookup).
+        if self.index.encoder:
+            items = [i for i in data["entities"] if i["id"] not in anchored_ids]
+            dense = self.index.candidates(
+                [i["name"] + " " + i["quote"] for i in items], universe, "entity", 5
+            )
+            for item, similar in zip(items, dense, strict=True):
+                seen = offered_e.get(item["id"], set())
+                new_dense = {k for k, score in similar if score >= 0.65} - seen
+                if new_dense:
+                    return "stale_entities", None
+
+        offered_f = {g["id"]: set(g["candidates"]) for g in fact_groups}
+        for i, f in enumerate(data["facts"]):
+            if not f["refs"] or any(k not in matched for k in f["refs"]):
+                continue
+            refs = sorted({matched[k] for k in f["refs"]})
+            if len(refs) < 2:
+                continue
+            sig = digest(f["text"].strip(), refs)
+            if db.execute(
+                "SELECT 1 FROM nodes WHERE universe=? AND kind='fact' AND signature=?",
+                (universe, sig),
+            ).fetchone():
+                continue
+            slots = ",".join("?" for _ in refs)
+            found_facts = {
+                r[0]
+                for r in db.execute(
+                    f"""SELECT n.id FROM nodes n JOIN fact_entities fe ON n.id=fe.fact
+                    WHERE fe.entity IN ({slots})
+                    GROUP BY n.id HAVING count(*)=? AND
+                    (SELECT count(*) FROM fact_entities WHERE fact=n.id)=?
+                    ORDER BY n.id LIMIT 64""",
+                    (*refs, len(refs), len(refs)),
+                )
+            }
+            if found_facts - offered_f.get(str(i), set()):
+                return "stale_facts", None
+
+        return None, existing[0] if existing else None
+
+    def _commit_tx(
+        self,
+        db,
+        existing_id,
+        source,
+        universe,
+        doc,
+        chunk,
+        sha,
+        body,
+        data,
+        matched,
+        facts,
+        *,
+        supplement=False,
+        endorsements=(),
+        clock="calendar",
+        location=None,
+        repair_rows=(),
+        skip_collapsed=False,
+        structured_timestamp=None,
+        structured_anchor="structured",
+        manifest_record=None,
+    ):
+        from .provenance import save_manifest
+
+        refs = {}
+        written = []
+        pending = 0
+        endorsement_sources = []
+        if manifest_record:
+            save_manifest(db, manifest_record)
+        if not existing_id:
+            db.execute(
+                "INSERT INTO documents(id,universe,doc,chunk,hash,body) VALUES(?,?,?,?,?,?)",
+                (source, universe, doc, chunk, sha, body),
+            )
+            db.execute("INSERT INTO vector_jobs VALUES(?,?,'chunk')", (source, universe))
+        if not supplement:
+            if existing_id:
+                promoted = db.execute("DELETE FROM unextracted WHERE source=?", (source,))
+                if not promoted.rowcount:
+                    raise ValueError("Source was concurrently extracted. Retry ingest.")
+            endorsement_sources = self._endorsement_documents(db, universe, endorsements)
+
+        if run_id():
+            db.execute("INSERT OR IGNORE INTO source_runs VALUES(?,?)", (source, run_id()))
+        if location:
+            db.execute("INSERT OR IGNORE INTO source_locations VALUES(?,?,?)", (source, *location))
+
+        def attach(key, item, kind):
+            db.execute(
+                "INSERT OR IGNORE INTO evidence VALUES(?,?,?,?)",
+                (key, source, *span(body, item)),
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO vector_jobs SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM vectors WHERE obj=?)",
+                (key, universe, kind, key),
+            )
+
+        for item in data["entities"]:
+            local = item["id"]
+            name = item["name"]
+            aliases = item.get("aliases", [])
+            if local in matched:
+                key = matched[local]
+                self.store.aliases(universe, key, [name, *aliases])
+            else:
+                key = self.store.entity(
+                    universe,
+                    name,
+                    item.get("description") or item["quote"],
+                    [source, local, name, item["quote"]],
+                    aliases,
+                )
+            refs[local] = key
+            attach(key, item, "entity")
+        for i, item in enumerate(data["facts"]):
+            keys = {refs[x] for x in item["refs"]}
+            if len(keys) < 2:
+                if supplement:
+                    if skip_collapsed and repair_rows:
+                        continue
+                    raise ValueError("Supplement lacks distinct endpoints")
+                db.execute(
+                    "INSERT INTO pending VALUES(?,?,?)",
+                    (source, json.dumps(item, ensure_ascii=False), "missing endpoints"),
+                )
+                pending += 1
+                continue
+            key = facts.get(str(i)) or self.store.fact(universe, item["text"], keys)
+            attach(key, item, "fact")
+            written.append(key)
+            for failed in repair_rows:
+                prior = json.loads(failed["raw"])
+                if all(prior.get(k) == item.get(k) for k in ("text", "quote")):
+                    db.execute(
+                        "DELETE FROM pending WHERE rowid=? AND source=? AND raw=?",
+                        (failed["rowid"], source, failed["raw"]),
+                    )
+        if endorsement_sources:
+            self._endorse(db, [*refs.values(), *written], endorsement_sources)
+        events = []
+        for item in data["events"]:
+            start, end, precision = event_interval(item)
+            key = self.store.event(
+                universe,
+                item["quote"],
+                [refs[x] for x in item["refs"]],
+                clock,
+                start,
+                end,
+                item["time"],
+                precision,
+                item.get("anchor"),
+            )
+            attach(key, item, "event")
+            events.append(key)
+        structured_event = (
+            self._structured_event(
+                db, source, body, universe, structured_timestamp, structured_anchor
+            )
+            if structured_timestamp is not None
+            else None
+        )
+        result = dict(
+            source=source, entities=refs, facts=written, events=events, pending=pending
+        )
+        if structured_timestamp is not None:
+            result["structured_event"] = structured_event
+        if endorsements:
+            result["endorsement_sources"] = endorsement_sources
+        return result
 
     def _structured_event(self, db, source, body, universe, timestamp, anchor):
         """Commit a direct, evidence-backed event inside the caller's transaction."""
@@ -520,111 +809,26 @@ class Writer:
             else:
                 matched, facts = bindings, {}
             source = existing[0][0] if existing else uid("S")
-            refs = {}
-            written = []
-            pending = 0
-            endorsement_sources = []
             with self.store.write() as db:
-                if manifest_record:
-                    save_manifest(db, manifest_record)
-                if not existing:
-                    db.execute(
-                        "INSERT INTO documents(id,universe,doc,chunk,hash,body) VALUES(?,?,?,?,?,?)",
-                        (source, universe, doc, chunk, sha, body),
-                    )
-                    db.execute("INSERT INTO vector_jobs VALUES(?,?,'chunk')", (source, universe))
-                if not supplement:
-                    if existing:
-                        promoted = db.execute("DELETE FROM unextracted WHERE source=?", (source,))
-                        if not promoted.rowcount:
-                            raise ValueError("Source was concurrently extracted. Retry ingest.")
-                    endorsement_sources = self._endorsement_documents(db, universe, endorsements)
-
-                if run_id():
-                    db.execute("INSERT OR IGNORE INTO source_runs VALUES(?,?)", (source, run_id()))
-                if location:
-                    db.execute("INSERT INTO source_locations VALUES(?,?,?)", (source, *location))
-
-                def attach(key, item, kind):
-                    db.execute(
-                        "INSERT OR IGNORE INTO evidence VALUES(?,?,?,?)",
-                        (key, source, *span(body, item)),
-                    )
-                    db.execute(
-                        "INSERT OR IGNORE INTO vector_jobs SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM vectors WHERE obj=?)",
-                        (key, universe, kind, key),
-                    )
-
-                for item in data["entities"]:
-                    local = item["id"]
-                    name = item["name"]
-                    aliases = item.get("aliases", [])
-                    if local in matched:
-                        key = matched[local]
-                        self.store.aliases(universe, key, [name, *aliases])
-                    else:
-                        key = self.store.entity(
-                            universe,
-                            name,
-                            item.get("description") or item["quote"],
-                            [source, local, name, item["quote"]],
-                            aliases,
-                        )
-                    refs[local] = key
-                    attach(key, item, "entity")
-                for i, item in enumerate(data["facts"]):
-                    keys = {refs[x] for x in item["refs"]}
-                    if len(keys) < 2:
-                        if supplement:
-                            if skip_collapsed and repair_rows:
-                                continue
-                            raise ValueError("Supplement lacks distinct endpoints")
-                        db.execute(
-                            "INSERT INTO pending VALUES(?,?,?)",
-                            (source, json.dumps(item, ensure_ascii=False), "missing endpoints"),
-                        )
-                        pending += 1
-                        continue
-                    key = facts.get(str(i)) or self.store.fact(universe, item["text"], keys)
-                    attach(key, item, "fact")
-                    written.append(key)
-                    for failed in repair_rows:
-                        prior = json.loads(failed["raw"])
-                        if all(prior.get(k) == item.get(k) for k in ("text", "quote")):
-                            db.execute(
-                                "DELETE FROM pending WHERE rowid=? AND source=? AND raw=?",
-                                (failed["rowid"], source, failed["raw"]),
-                            )
-                if endorsement_sources:
-                    self._endorse(db, [*refs.values(), *written], endorsement_sources)
-                events = []
-                for item in data["events"]:
-                    start, end, precision = event_interval(item)
-                    key = self.store.event(
-                        universe,
-                        item["quote"],
-                        [refs[x] for x in item["refs"]],
-                        clock,
-                        start,
-                        end,
-                        item["time"],
-                        precision,
-                        item.get("anchor"),
-                    )
-                    attach(key, item, "event")
-                    events.append(key)
-                structured_event = (
-                    self._structured_event(
-                        db, source, body, universe, structured_timestamp, structured_anchor
-                    )
-                    if structured_timestamp is not None
-                    else None
+                return self._commit_tx(
+                    db,
+                    existing[0][0] if existing else None,
+                    source,
+                    universe,
+                    doc,
+                    chunk,
+                    sha,
+                    body,
+                    data,
+                    matched,
+                    facts,
+                    supplement=supplement,
+                    endorsements=endorsements,
+                    clock=clock,
+                    location=location,
+                    repair_rows=repair_rows,
+                    skip_collapsed=skip_collapsed,
+                    structured_timestamp=structured_timestamp,
+                    structured_anchor=structured_anchor,
+                    manifest_record=manifest_record,
                 )
-            result = dict(
-                source=source, entities=refs, facts=written, events=events, pending=pending
-            )
-            if structured_timestamp is not None:
-                result["structured_event"] = structured_event
-            if endorsements:
-                result["endorsement_sources"] = endorsement_sources
-            return result
