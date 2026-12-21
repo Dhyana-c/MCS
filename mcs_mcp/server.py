@@ -27,15 +27,17 @@ import signal
 import sys
 from typing import Any
 
+from mcs.core.graph import Graph
 from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
 from mcs_agent.builder import create_agent
+from mcs_agent.host_session import DEFAULT_MAX_OUTPUT_BYTES, HostSessionManager
 from mcs_agent.llms import AGENT_LLM_REGISTRY
 from mcs_agent.loop import MemoryAgent
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["MCPServer", "main"]
+__all__ = ["MCPServer", "HostNativeMCPServer", "main"]
 
 
 class _McpConfigError(Exception):
@@ -46,11 +48,13 @@ class _McpConfigError(Exception):
     """
 
 
-def _resolve_cli_args(argv: list[str] | None) -> tuple[str | None, bool]:
-    """解析配置路径与预算估算开关：CLI 参数优先，否则读环境变量。"""
+def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="mcs-mcp",
-        description="MCS MCP server (stdio). Reads a YAML config and serves query/ingest via mcs_agent.",
+        description=(
+            "MCS MCP server (stdio). Supports legacy YAML mode (query/ingest) and "
+            "keyless --host-native mode (shared native Graph tools)."
+        ),
     )
     parser.add_argument(
         "--config",
@@ -62,11 +66,56 @@ def _resolve_cli_args(argv: list[str] | None) -> tuple[str | None, bool]:
         action="store_true",
         help="allow local UTF-8 byte estimation instead of a verified provider counter",
     )
+    parser.add_argument(
+        "--host-native",
+        action="store_true",
+        help="serve shared native Graph tools directly without an MCS API key",
+    )
+    parser.add_argument(
+        "--db",
+        help="path to native SQLite graph database (required with --host-native)",
+    )
+    parser.add_argument(
+        "--allow-learn",
+        action="store_true",
+        help="enable host-driven incremental learn tool (host-native mode only)",
+    )
+    parser.add_argument(
+        "--allow-revise",
+        action="store_true",
+        help="enable pending revise proposal tool (host-native mode only; no self-approval)",
+    )
+    parser.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_BYTES,
+        help=f"maximum serialized UTF-8 bytes per host-native tool response (default {DEFAULT_MAX_OUTPUT_BYTES})",
+    )
+    parser.add_argument(
+        "--max-tasks",
+        type=int,
+        default=64,
+        help="maximum concurrent task handles retained in memory (default 64)",
+    )
+    parser.add_argument(
+        "--task-ttl",
+        type=int,
+        default=1800,
+        help="idle task handle TTL in seconds (default 1800)",
+    )
     args, _ = parser.parse_known_args(argv)
-    allow_estimate = args.allow_estimate or os.environ.get(
+    args.allow_estimate = args.allow_estimate or os.environ.get(
         "MCS_ALLOW_ESTIMATE", ""
     ).strip().lower() in {"1", "true", "yes", "on"}
-    return args.config or os.environ.get("MCS_CONFIG"), allow_estimate
+    if not args.host_native:
+        args.config = args.config or os.environ.get("MCS_CONFIG")
+    return args
+
+
+def _resolve_cli_args(argv: list[str] | None) -> tuple[str | None, bool]:
+    """解析配置路径与预算估算开关：CLI 参数优先，否则读环境变量。"""
+    args = _parse_cli_args(argv)
+    return args.config, args.allow_estimate
 
 
 def _resolve_config_path(argv: list[str] | None) -> str | None:
@@ -256,6 +305,107 @@ def build_fastmcp(server: MCPServer) -> Any:
     return mcp_server
 
 
+class HostNativeMCPServer:
+    """Keyless stdio host-native server exposing the shared native Graph tool contract."""
+
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        allow_learn: bool = False,
+        allow_revise: bool = False,
+        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+        max_tasks: int = 64,
+        idle_ttl_seconds: int = 1800,
+    ) -> None:
+        self.db_path = db_path
+        self.allow_learn = bool(allow_learn)
+        self.allow_revise = bool(allow_revise)
+        self.readonly = not (self.allow_learn or self.allow_revise)
+        self.graph = Graph(
+            db_path,
+            llm=None,
+            readonly=self.readonly,
+            budget=RequestBudget(strict=False),
+        )
+        self.sessions = HostSessionManager(
+            self.graph,
+            allow_learn=self.allow_learn,
+            allow_revise=self.allow_revise,
+            max_output_bytes=max_output_bytes,
+            max_tasks=max_tasks,
+            idle_ttl_seconds=idle_ttl_seconds,
+        )
+
+    @property
+    def tool_specs(self) -> dict[str, dict[str, Any]]:
+        return self.sessions.tool_specs
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.sessions.call_tool(name, arguments)
+
+    def shutdown(self) -> None:
+        self.sessions.close_all()
+        try:
+            self.graph.shutdown()
+        except Exception:
+            logger.warning("host-native graph shutdown raised", exc_info=True)
+
+
+def build_host_native_fastmcp(server: HostNativeMCPServer) -> Any:
+    """Build a FastMCP 1.x server preserving exact shared JSON schemas without Pydantic coercion."""
+    try:
+        from mcp.server.fastmcp import FastMCP
+        from mcp.types import TextContent
+    except ImportError as exc:
+        raise ImportError(
+            "the 'mcp' package is required to run the MCP server. "
+            "Install it with: pip install mcs[mcp]"
+        ) from exc
+
+    import asyncio
+    import json
+
+    mcp_server = FastMCP("mcs-mcp-host-native")
+
+    class _RawTool:
+        def __init__(self, name: str, description: str, parameters: dict[str, Any]) -> None:
+            self.name = name
+            self.title = None
+            self.description = description
+            self.parameters = parameters
+            self.output_schema = None
+            self.annotations = None
+            self.icons = None
+            self.meta = None
+
+        async def run(
+            self,
+            arguments: dict[str, Any],
+            context: Any = None,
+            convert_result: bool = False,
+        ) -> list[Any]:
+            try:
+                payload = await asyncio.to_thread(server.call_tool, self.name, arguments or {})
+            except Exception as exc:
+                logger.warning("host-native tool %s failed", self.name, exc_info=True)
+                payload = {
+                    "status": "error",
+                    "tool": self.name,
+                    "error": f"[error] {self.name} failed: {type(exc).__name__}: {exc}",
+                }
+            return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))]
+
+    for name, schema in server.tool_specs.items():
+        fn_meta = schema["function"]
+        mcp_server._tool_manager._tools[name] = _RawTool(
+            name=name,
+            description=fn_meta.get("description", ""),
+            parameters=fn_meta["parameters"],
+        )
+    return mcp_server
+
+
 def _on_sigterm(signum: Any, frame: Any) -> None:
     """SIGTERM → KeyboardInterrupt，保证 main finally 在强制退出下可达（design D5）。"""
     raise KeyboardInterrupt
@@ -273,11 +423,53 @@ def _install_sigterm_handler() -> None:
 def main(argv: list[str] | None = None) -> int:
     """MCP server 入口（stdio）。返回退出码。
 
-    读 ``MCS_CONFIG`` 环境变量（或 ``--config`` CLI 参数）指向的 YAML → ``MCSConfig.from_file``
-    → 反推 ``LLMConfig`` → ``create_agent`` 构 ``MemoryAgent`` → 经 FastMCP stdio 服务。
-    缺配置 / 文件不存在 / mcp 缺失 / 反推失败 / build 失败 MUST 清晰报错并以非零码退出。
+    支持两种显式模式：
+    - 默认 YAML 模式：``MCS_CONFIG`` / ``--config`` → ``MCPServer``（``query`` / ``ingest``）。
+    - 宿主驱动无密钥模式：``--host-native --db PATH`` → ``HostNativeMCPServer``（共享原生工具）。
+    配置缺失不会自动切换为宿主模式。
     """
-    config_path, allow_estimate = _resolve_cli_args(argv)
+    args = _parse_cli_args(argv)
+    if args.host_native:
+        if not args.db:
+            sys.stderr.write("error: --host-native requires --db PATH.\n")
+            return 2
+        if args.config:
+            sys.stderr.write("error: --host-native cannot be combined with --config.\n")
+            return 2
+        try:
+            import mcp  # noqa: F401
+        except ImportError:
+            sys.stderr.write(
+                "error: the 'mcp' package is required to run the MCP server. "
+                "Install it with: pip install mcs[mcp]\n"
+            )
+            return 1
+        _install_sigterm_handler()
+        host_server: HostNativeMCPServer | None = None
+        try:
+            host_server = HostNativeMCPServer(
+                args.db,
+                allow_learn=args.allow_learn,
+                allow_revise=args.allow_revise,
+                max_output_bytes=args.max_output_bytes,
+                max_tasks=args.max_tasks,
+                idle_ttl_seconds=args.task_ttl,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"error: failed to open host-native graph {args.db!r}: {exc}\n")
+            return 1
+        try:
+            mcp_server = build_host_native_fastmcp(host_server)
+            mcp_server.run(transport="stdio")
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if host_server is not None:
+                host_server.shutdown()
+        return 0
+
+    config_path = args.config
+    allow_estimate = args.allow_estimate
     if not config_path:
         sys.stderr.write(
             "error: no MCS config. Set the MCS_CONFIG env var or pass --config PATH.\n"

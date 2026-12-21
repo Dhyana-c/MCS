@@ -131,10 +131,32 @@ class Cut:
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, readonly=False):
         self.before_commit = None
         self.lock = threading.RLock()
         self._closed = False
+        self.readonly = bool(readonly)
+        if self.readonly:
+            if not path or str(path) == ":memory:":
+                raise ValueError("Cannot open :memory: in read-only mode")
+            db_path = Path(path)
+            if not db_path.is_file():
+                raise FileNotFoundError(f"Database file not found: {path}")
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            self.db = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=10)
+            self.db.row_factory = sqlite3.Row
+            try:
+                self.db.execute("PRAGMA query_only=ON")
+                app = self.db.execute("PRAGMA application_id").fetchone()[0]
+                ver = self.db.execute("PRAGMA user_version").fetchone()[0]
+                if app != APP_ID or ver != 1:
+                    raise ValueError(
+                        "Expected a native MCS graph database; migrate legacy stores explicitly"
+                    )
+            except Exception:
+                self.db.close()
+                raise
+            return
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=10)
         self.db.row_factory = sqlite3.Row
         try:
@@ -198,11 +220,18 @@ class Store:
             self.db.close()
             raise
 
+    def has_table(self, name):
+        return bool(
+            self.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name)
+        )
+
     @contextmanager
     def write(self):
         with self.lock:
             if self._closed:
                 raise MemoryShuttingDown("Memory graph is shutting down")
+            if self.readonly:
+                raise PermissionError("Database is opened in read-only mode")
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 yield self.db

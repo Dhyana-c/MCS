@@ -1,0 +1,376 @@
+"""Task-scoped, model-free execution layer for host-driven MCP and agent callers."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+import time
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import dataclass, field
+from typing import Any
+
+from mcs_agent.attention import Attention, terms
+from mcs_agent.focus import QueryState
+from mcs_agent.graph_tools import (
+    build_native_tools,
+    enforce_tool_permission,
+    validate_tool_args,
+)
+from mcs_agent.trace import ToolCallTrace
+
+DEFAULT_MAX_OUTPUT_BYTES = 16000
+MIN_OUTPUT_BYTES = 1024
+
+
+def _json_bytes(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+class _TaskAgentAdapter:
+    """Minimal collaborator satisfying QueryState.execute without an LLM backend."""
+
+    def __init__(self, memory: Any, schemas: list[dict[str, Any]], dispatch: dict[str, Any]):
+        self.memory = memory
+        self.schemas = schemas
+        self.dispatch = dispatch
+
+    def _dispatch(self, tool_call: dict[str, Any]) -> tuple[str, ToolCallTrace | None]:
+        fn = tool_call.get("function", {})
+        name = fn.get("name", "")
+        raw_args = fn.get("arguments", "{}")
+        summary = (
+            raw_args[:200]
+            if isinstance(raw_args, str)
+            else json.dumps(raw_args, ensure_ascii=False)[:200]
+        )
+        t0 = time.perf_counter()
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+        except json.JSONDecodeError:
+            err = "工具参数不是合法 JSON"
+            return f"[error] {err}", ToolCallTrace(name, summary, err, 0.0, err)
+        entry = self.dispatch.get(name)
+        if entry is None:
+            err = f"未知工具：{name}"
+            return f"[error] {err}", ToolCallTrace(name, summary, err, 0.0, err)
+        handler, params = entry
+        try:
+            merged = {**args, **params} if isinstance(args, dict) else args
+            out = handler(self.memory, merged)
+            latency = (time.perf_counter() - t0) * 1000
+            err_flag = out if isinstance(out, str) and out.startswith("[error]") else None
+            return str(out), ToolCallTrace(
+                name, summary, str(out)[:200], latency, err_flag
+            )
+        except Exception as exc:
+            latency = (time.perf_counter() - t0) * 1000
+            err = f"{type(exc).__name__}: {exc}"
+            return f"[error] {err}", ToolCallTrace(name, summary, err, latency, err)
+
+
+@dataclass
+class _TaskEntry:
+    task_id: str
+    state: QueryState
+    last_used: float
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class HostSessionManager:
+    """Manage isolated, bounded, model-free query tasks over a single Graph."""
+
+    def __init__(
+        self,
+        graph: Any,
+        *,
+        allow_learn: bool = False,
+        allow_revise: bool = False,
+        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+        max_tasks: int = 64,
+        idle_ttl_seconds: int = 1800,
+        learn_driver: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_output_bytes < MIN_OUTPUT_BYTES:
+            raise ValueError(f"max_output_bytes must be >= {MIN_OUTPUT_BYTES}")
+        if max_tasks < 1:
+            raise ValueError("max_tasks must be >= 1")
+        if idle_ttl_seconds < 1:
+            raise ValueError("idle_ttl_seconds must be >= 1")
+
+        self.graph = graph
+        self.allow_learn = bool(allow_learn)
+        self.allow_revise = bool(allow_revise)
+        self.max_output_bytes = int(max_output_bytes)
+        self.max_tasks = int(max_tasks)
+        self.idle_ttl_seconds = int(idle_ttl_seconds)
+        self._learn_driver = learn_driver
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._tasks: dict[str, _TaskEntry] = {}
+
+        specs, schemas, dispatch = build_native_tools(
+            allow_learn=self.allow_learn,
+            allow_revise=self.allow_revise,
+            include_restore=True,
+            include_focus_controls=True,
+            allow_restore_group=True,
+            learn_handler=(
+                (lambda m, a: "[error] host-native learn requires step driver")
+                if self.allow_learn
+                else None
+            ),
+        )
+        self._base_specs = specs
+        self._agent_schemas = schemas
+        self._agent_dispatch = dispatch
+        self._adapter = _TaskAgentAdapter(graph, schemas, dispatch)
+
+        # Expose transport-level task_id on every tool schema; step fields are added by P3.
+        self.tool_specs: dict[str, dict[str, Any]] = {}
+        for name, spec in specs.items():
+            schema = deepcopy(spec.schema)
+            props = schema["function"]["parameters"].setdefault("properties", {})
+            props["task_id"] = {
+                "type": "string",
+                "description": (
+                    "Optional task handle returned by an earlier call in this connection. "
+                    "Omit to start a new isolated task."
+                ),
+            }
+            if name == "learn" and self._learn_driver is not None:
+                props.update(
+                    {
+                        "step_id": {"type": "string"},
+                        "response": {"type": "object"},
+                    }
+                )
+            self.tool_specs[name] = schema
+
+    def _evict_expired_locked(self, now: float) -> None:
+        expired = [
+            tid
+            for tid, entry in self._tasks.items()
+            if now - entry.last_used > self.idle_ttl_seconds
+        ]
+        for tid in expired:
+            self._tasks.pop(tid, None)
+
+    def _get_or_create_task(self, task_id: str | None) -> tuple[_TaskEntry | None, str | None]:
+        now = self._clock()
+        with self._lock:
+            self._evict_expired_locked(now)
+            if task_id is None or task_id == "":
+                while len(self._tasks) >= self.max_tasks:
+                    oldest = min(self._tasks.values(), key=lambda e: e.last_used)
+                    self._tasks.pop(oldest.task_id, None)
+                new_id = secrets.token_urlsafe(18)
+                entry = _TaskEntry(
+                    task_id=new_id,
+                    state=QueryState(attention=Attention(), guidance=False),
+                    last_used=now,
+                )
+                self._tasks[new_id] = entry
+                return entry, None
+            if not isinstance(task_id, str):
+                return None, "[error] task_id must be a string"
+            entry = self._tasks.get(task_id)
+            if entry is None:
+                return None, "[error] unknown or expired task_id; omit task_id to start a new task"
+            entry.last_used = now
+            return entry, None
+
+    def close_task(self, task_id: str) -> bool:
+        with self._lock:
+            return self._tasks.pop(task_id, None) is not None
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._tasks.clear()
+
+    def active_task_count(self) -> int:
+        with self._lock:
+            self._evict_expired_locked(self._clock())
+            return len(self._tasks)
+
+    def _navigation_payload(self, state: QueryState, nav: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not nav:
+            return None
+        seen = {
+            r.navigation["group"]
+            for r in state.records.values()
+            if r.navigation and r.navigation["ref"] == nav["ref"]
+        }
+        remaining = next((i for i in range(1, nav["groups"] + 1) if i not in seen), None)
+        return {
+            **nav,
+            "next_restore": {"ref": nav["ref"], "group": remaining} if remaining else None,
+        }
+
+    def call_tool(self, name: str, raw_args: Any = None) -> dict[str, Any]:
+        """Execute one tool call in an isolated task and return a bounded JSON envelope."""
+        if name not in self._base_specs:
+            # Check whether it is a disabled write tool or truly unknown.
+            if name == "learn" and not self.allow_learn:
+                return {"status": "error", "error": "[error] learn is disabled in read-only mode"}
+            if name == "revise" and not self.allow_revise:
+                return {"status": "error", "error": "[error] revise is disabled in this mode"}
+            return {"status": "error", "error": f"[error] unknown tool: {name}"}
+
+        spec = self._base_specs[name]
+        perm_err = enforce_tool_permission(
+            spec, allow_learn=self.allow_learn, allow_revise=self.allow_revise
+        )
+        if perm_err:
+            return {"status": "error", "error": perm_err}
+
+        if raw_args is None:
+            args = {}
+        elif isinstance(raw_args, dict):
+            args = dict(raw_args)
+        else:
+            return {"status": "error", "error": f"[error] {name}: arguments must be a JSON object"}
+
+        # Transport-only handle is stripped before tool schema validation.
+        task_id = args.pop("task_id", None)
+        entry, task_err = self._get_or_create_task(task_id)
+        if task_err or entry is None:
+            return {"status": "error", "error": task_err or "[error] invalid task"}
+
+        # P3 step-based learn bypasses single-shot dispatch and returns structured protocol status.
+        if name == "learn":
+            if self._learn_driver is None:
+                return {
+                    "status": "error",
+                    "task_id": entry.task_id,
+                    "error": "[error] host-native learn driver is not configured",
+                }
+            step_id = args.pop("step_id", None)
+            response = args.pop("response", None)
+            if step_id is None and response is None:
+                val_err = validate_tool_args("learn", spec.schema, args)
+                if val_err:
+                    return {"status": "error", "task_id": entry.task_id, "error": val_err}
+            elif step_id is not None and not isinstance(step_id, str):
+                return {
+                    "status": "error",
+                    "task_id": entry.task_id,
+                    "error": "[error] learn: step_id must be a string",
+                }
+            elif response is not None and not isinstance(response, dict):
+                return {
+                    "status": "error",
+                    "task_id": entry.task_id,
+                    "error": "[error] learn: response must be an object",
+                }
+            payload = dict(args)
+            if step_id is not None:
+                payload["step_id"] = step_id
+            if response is not None:
+                payload["response"] = response
+            with entry.lock:
+                entry.last_used = self._clock()
+                result = self._learn_driver(entry.task_id, payload)
+                if result.get("status") in {"committed", "duplicate"}:
+                    entry.state.cache.clear()
+                result.setdefault("task_id", entry.task_id)
+                return result
+
+        # Strictly validate against exposed MCP schema (blocks universe/work_id/limit on associate).
+        val_err = validate_tool_args(name, spec.schema, args)
+        if val_err:
+            return {"status": "error", "task_id": entry.task_id, "error": val_err}
+
+        with entry.lock:
+            entry.last_used = self._clock()
+            state = entry.state
+            if name == "search" and not state.attention.question and isinstance(args.get("query"), str):
+                state.attention.question = args["query"]
+            # Each MCP response completes a request/response cycle; reset incoming so
+            # consecutive associate or restore(group=...) calls are permitted.
+            state.incoming = None
+            traces: list[ToolCallTrace] = []
+            call = {
+                "id": f"mcp-{len(state.records) + 1}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }
+            state.execute(self._adapter, call, traces)
+            ref = state.recent[-1]
+            rec = state.records[ref]
+            text = rec.text
+
+            if text.startswith("[error]"):
+                return {
+                    "status": "error",
+                    "task_id": entry.task_id,
+                    "ref": ref,
+                    "tool": name,
+                    "error": text,
+                }
+
+            status = "ok"
+            note = None
+            if name == "revise" and text.startswith("M"):
+                status = "pending"
+                note = (
+                    "Revision proposal saved as pending. Host-native mode cannot self-approve; "
+                    f"review it with `mcs revisions approve {text}` or `mcs revisions reject {text}`."
+                )
+
+            envelope: dict[str, Any] = {
+                "status": status,
+                "task_id": entry.task_id,
+                "ref": ref,
+                "tool": name,
+                "content": text,
+            }
+            if note:
+                envelope["note"] = note
+            nav = self._navigation_payload(state, rec.navigation)
+            if nav:
+                envelope["navigation"] = nav
+
+            if _json_bytes(envelope) > self.max_output_bytes:
+                if rec.atomic and rec.observation and len(rec.observation.neighborhood) >= 3:
+                    skeleton = dict(envelope, content="", navigation={
+                        "ref": ref,
+                        "group": 1,
+                        "groups": 999,
+                        "instruction": "仅当前组。若信息不足，按 next_restore 调用 restore；重复 associate 会从头开始。",
+                        "next_restore": {"ref": ref, "group": 2},
+                    })
+                    overhead = _json_bytes(skeleton) + 64
+                    budget = max(256, self.max_output_bytes - overhead)
+                    keywords = terms(state.attention.question) | terms(
+                        state.queries.get(rec.focus, "")
+                    )
+                    if rec.split(ref, budget, keywords):
+                        envelope["content"] = rec.text
+                        envelope["navigation"] = self._navigation_payload(state, rec.navigation)
+                        if _json_bytes(envelope) > self.max_output_bytes:
+                            return {
+                                "status": "error",
+                                "task_id": entry.task_id,
+                                "ref": ref,
+                                "tool": name,
+                                "error": (
+                                    f"[error] indivisible record exceeds max_output_bytes "
+                                    f"({self.max_output_bytes}); increase --max-output-bytes"
+                                ),
+                            }
+                        return envelope
+                return {
+                    "status": "error",
+                    "task_id": entry.task_id,
+                    "ref": ref,
+                    "tool": name,
+                    "error": (
+                        f"[error] output exceeds max_output_bytes ({self.max_output_bytes} bytes); "
+                        "narrow scope/limit or increase --max-output-bytes"
+                    ),
+                }
+
+            return envelope
