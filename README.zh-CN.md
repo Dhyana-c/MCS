@@ -138,9 +138,18 @@ finally:
 
 > `RequestBudget` 默认 `strict=True`（防止低估真实 token）。本地试用需显式传 `--allow-estimate` 或设置 `MCS_ALLOW_ESTIMATE=1`。
 
-## MCP 接入（Claude Desktop 等）
+## MCP 接入（Claude Code / Codex / Claude Desktop）
 
-安装 `pip install "mcs-core[mcp]"`，复制 [mcs.example.yaml](mcs.example.yaml) 为 `mcs.yaml`：
+安装 `pip install "mcs-core[mcp]"`，支持两种显式 stdio 模式：
+
+- **宿主驱动无密钥模式（Claude Code / Codex）**：无需额外 MCS API Key，默认物理只读，默认库位于项目外 `~/.mcs/projects/<hash>/memory.db`（`--allow-learn` 开启四阶段增量建图，`--allow-revise` 仅落 `pending` 提案并由 `mcs revisions` 人工审批）：
+
+```bash
+mcs install-host --host claude --dry-run
+mcs install-host --host claude
+```
+
+- **传统 YAML 模式（`query` / `ingest`）**：复制 [mcs.example.yaml](mcs.example.yaml) 为 `mcs.yaml`：
 
 ```json
 {
@@ -156,7 +165,7 @@ finally:
 }
 ```
 
-通过 stdio 暴露 `query(query)` 和 `ingest(text, work_id=None)`，详见 [MCP Server](docs/mcp-server.md)。
+详见 [MCP Server](docs/mcp-server.md)。
 
 ## 相关产品与文档
 

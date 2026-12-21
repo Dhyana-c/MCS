@@ -130,9 +130,18 @@ finally:
 - **Attention & Reversible Forgetting**: Query-local focus state (`focus_id`, `pending`, `conclude`, `restore`) drops stale working text while keeping verifiable `R#` handles to bring exact source passages back.
 - **Grounded Provenance & Revisions**: Names, propositions, and dated events must locate verbatim spans in versioned sources. Source-backed corrections run through independent review (`auto_revise=True`, off by default) and support `undo`.
 
-## MCP Server (Claude Desktop / Clients)
+## MCP Server (Claude Code / Codex / Clients)
 
-Install `pip install "mcs-core[mcp]"`, copy [mcs.example.yaml](mcs.example.yaml) to `mcs.yaml`, and add:
+Install `pip install "mcs-core[mcp]"`. Two explicit stdio modes are available:
+
+- **Host-native keyless mode (Claude Code / Codex)** — no extra MCS API key required; the host model drives shared native tools directly (`--allow-learn` enables four-stage incremental ingest, `--allow-revise` writes `pending` proposals reviewed via `mcs revisions approve/reject`):
+
+```bash
+mcs install-host --host claude --dry-run
+mcs install-host --host claude   # default read-only, DB outside Git under ~/.mcs/projects/<hash>/memory.db
+```
+
+- **Legacy YAML mode (`query` / `ingest`)** — copy [mcs.example.yaml](mcs.example.yaml) to `mcs.yaml` and add:
 
 ```json
 {
@@ -148,7 +157,7 @@ Install `pip install "mcs-core[mcp]"`, copy [mcs.example.yaml](mcs.example.yaml)
 }
 ```
 
-Exposes `query(query)` and `ingest(text, work_id=None)` over stdio. See [docs/mcp-server.md](docs/mcp-server.md).
+See [docs/mcp-server.md](docs/mcp-server.md) for flags, `mcs revisions` approval commands, and known limits.
 
 ## MultiHop-RAG evaluation
 

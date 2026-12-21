@@ -1,0 +1,259 @@
+"""Safe, idempotent installer for MCS host-native MCP config and bundled Skill."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import sys
+from importlib.resources import files
+from pathlib import Path
+from typing import Any
+
+SKILL_NAME = "mcs-memory"
+SERVER_NAME = "mcs"
+_TOML_HEADER = f"[mcp_servers.{SERVER_NAME}]"
+_TOML_BLOCK_RE = re.compile(
+    rf"(?ms)^\[mcp_servers\.{re.escape(SERVER_NAME)}\]\r?\n.*?(?=^\[|\Z)"
+)
+
+
+def load_skill_text() -> str:
+    """Read the canonical Skill body from package data (works from wheel or source checkout)."""
+    return files("mcs_mcp").joinpath("skills", SKILL_NAME, "SKILL.md").read_text(encoding="utf-8")
+
+
+def default_project_db(project_dir: Path) -> Path:
+    """Place default project databases outside the Git repo under ~/.mcs/projects/<hash>/."""
+    resolved = str(project_dir.resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:12]
+    return Path.home() / ".mcs" / "projects" / digest / "memory.db"
+
+
+def _server_args(
+    db_path: Path,
+    *,
+    allow_learn: bool = False,
+    allow_revise: bool = False,
+) -> list[str]:
+    args = ["--host-native", "--db", str(db_path.resolve())]
+    if allow_learn:
+        args.append("--allow-learn")
+    if allow_revise:
+        args.append("--allow-revise")
+    return args
+
+
+def _expected_command() -> str:
+    return shutil.which("mcs-mcp") or sys.executable
+
+
+def _expected_entry(
+    db_path: Path,
+    *,
+    allow_learn: bool,
+    allow_revise: bool,
+) -> dict[str, Any]:
+    cmd = _expected_command()
+    args = _server_args(db_path, allow_learn=allow_learn, allow_revise=allow_revise)
+    if Path(cmd).stem.lower().startswith("python"):
+        args = ["-m", "mcs_mcp", *args]
+    return {"command": cmd, "args": args}
+
+
+def _toml_quote(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _format_toml_block(entry: dict[str, Any]) -> str:
+    args_str = ", ".join(_toml_quote(a) for a in entry["args"])
+    return f"{_TOML_HEADER}\ncommand = {_toml_quote(entry['command'])}\nargs = [{args_str}]\n"
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _plan_claude(
+    project_dir: Path,
+    home_dir: Path,
+    entry: dict[str, Any],
+    *,
+    uninstall: bool,
+) -> tuple[list[str], list[tuple[str, Path, str | None]]]:
+    actions: list[str] = []
+    writes: list[tuple[str, Path, str | None]] = []
+    mcp_file = project_dir / ".mcp.json"
+    skill_file = home_dir / ".claude" / "skills" / SKILL_NAME / "SKILL.md"
+
+    existing: dict[str, Any] = {}
+    if mcp_file.is_file():
+        existing = json.loads(mcp_file.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict):
+            raise ValueError(f"{mcp_file} must contain a JSON object")
+    servers = existing.get("mcpServers")
+    if servers is None:
+        servers = {}
+    if not isinstance(servers, dict):
+        raise ValueError(f"{mcp_file}: mcpServers must be a JSON object")
+
+    current = servers.get(SERVER_NAME)
+    if uninstall:
+        if current is not None:
+            if current != entry:
+                raise ValueError(
+                    f"Conflict in {mcp_file}: existing '{SERVER_NAME}' entry does not match MCS installer config"
+                )
+            servers.pop(SERVER_NAME)
+            if servers:
+                existing["mcpServers"] = servers
+            else:
+                existing.pop("mcpServers", None)
+            new_text = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+            actions.append(f"remove '{SERVER_NAME}' from {mcp_file}")
+            writes.append(("write", mcp_file, new_text))
+        if skill_file.is_file():
+            actions.append(f"remove {skill_file}")
+            writes.append(("delete", skill_file, None))
+        return actions, writes
+
+    if current is not None and current != entry:
+        raise ValueError(
+            f"Conflict in {mcp_file}: existing '{SERVER_NAME}' entry differs from requested config"
+        )
+    if current != entry:
+        servers[SERVER_NAME] = entry
+        existing["mcpServers"] = servers
+        new_text = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+        actions.append(f"update {mcp_file} (add/verify '{SERVER_NAME}')")
+        writes.append(("write", mcp_file, new_text))
+    else:
+        actions.append(f"keep {mcp_file} (already configured)")
+
+    skill_text = load_skill_text()
+    if not skill_file.is_file() or skill_file.read_text(encoding="utf-8") != skill_text:
+        actions.append(f"write {skill_file}")
+        writes.append(("write", skill_file, skill_text))
+    else:
+        actions.append(f"keep {skill_file} (already up to date)")
+    return actions, writes
+
+
+def _plan_codex(
+    home_dir: Path,
+    entry: dict[str, Any],
+    *,
+    uninstall: bool,
+) -> tuple[list[str], list[tuple[str, Path, str | None]]]:
+    actions: list[str] = []
+    writes: list[tuple[str, Path, str | None]] = []
+    config_file = home_dir / ".codex" / "config.toml"
+    skill_file = home_dir / ".codex" / "skills" / SKILL_NAME / "SKILL.md"
+
+    text = config_file.read_text(encoding="utf-8") if config_file.is_file() else ""
+    block = _format_toml_block(entry)
+    match = _TOML_BLOCK_RE.search(text)
+
+    if uninstall:
+        if match:
+            found = match.group(0).strip() + "\n"
+            if found != block:
+                raise ValueError(
+                    f"Conflict in {config_file}: existing '{_TOML_HEADER}' block does not match MCS installer config"
+                )
+            updated = (text[: match.start()] + text[match.end() :]).strip()
+            updated = (updated + "\n") if updated else ""
+            actions.append(f"remove '{_TOML_HEADER}' from {config_file}")
+            writes.append(("write", config_file, updated))
+        if skill_file.is_file():
+            actions.append(f"remove {skill_file}")
+            writes.append(("delete", skill_file, None))
+        return actions, writes
+
+    if match:
+        found = match.group(0).strip() + "\n"
+        if found != block:
+            raise ValueError(
+                f"Conflict in {config_file}: existing '{_TOML_HEADER}' block differs from requested config"
+            )
+        actions.append(f"keep {config_file} (already configured)")
+    else:
+        prefix = (text.rstrip() + "\n\n") if text.strip() else ""
+        updated = prefix + block
+        actions.append(f"update {config_file} (append '{_TOML_HEADER}')")
+        writes.append(("write", config_file, updated))
+
+    skill_text = load_skill_text()
+    if not skill_file.is_file() or skill_file.read_text(encoding="utf-8") != skill_text:
+        actions.append(f"write {skill_file}")
+        writes.append(("write", skill_file, skill_text))
+    else:
+        actions.append(f"keep {skill_file} (already up to date)")
+    return actions, writes
+
+
+def install_host(
+    *,
+    host: str = "both",
+    project_dir: str | Path | None = None,
+    db_path: str | Path | None = None,
+    allow_learn: bool = False,
+    allow_revise: bool = False,
+    dry_run: bool = False,
+    uninstall: bool = False,
+    home_dir: str | Path | None = None,
+    entry_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Install, preview, or uninstall MCS host-native MCP config and canonical Skill."""
+    if host not in ("claude", "codex", "both"):
+        raise ValueError(f"Unsupported host: {host!r}")
+    project = Path(project_dir or Path.cwd()).resolve()
+    home = Path(home_dir or Path.home()).resolve()
+    db = Path(db_path).resolve() if db_path else default_project_db(project)
+    entry = entry_override or _expected_entry(
+        db, allow_learn=allow_learn, allow_revise=allow_revise
+    )
+
+    warnings: list[str] = []
+    if _is_within(db, project) and not uninstall:
+        warnings.append(
+            f"Database path {db} is inside the project directory; add it (and *.db-wal/*.db-shm) to .gitignore."
+        )
+
+    actions: list[str] = []
+    writes: list[tuple[str, Path, str | None]] = []
+    targets = ("claude", "codex") if host == "both" else (host,)
+    if "claude" in targets:
+        a, w = _plan_claude(project, home, entry, uninstall=uninstall)
+        actions.extend(a)
+        writes.extend(w)
+    if "codex" in targets:
+        a, w = _plan_codex(home, entry, uninstall=uninstall)
+        actions.extend(a)
+        writes.extend(w)
+
+    if not dry_run:
+        for op, path, content in writes:
+            if op == "write" and content is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            elif op == "delete" and path.is_file():
+                path.unlink()
+                # Clean up empty skill directory if nothing else lives there.
+                if path.parent.name == SKILL_NAME and not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+
+    return {
+        "host": host,
+        "project": str(project),
+        "db": str(db),
+        "dry_run": dry_run,
+        "uninstall": uninstall,
+        "actions": actions,
+        "warnings": warnings,
+    }
