@@ -18,7 +18,7 @@
 | 6. 旧版 Agent 建图 + Agent 查询 | 200 | 53.50% | 26.83% | 79.50% | 52.83% | 33.80% | 53.72% |
 | 7. 旧版 Agent + 32K 上下文 | 200 | 54.50% | 26.42% | 78.00% | 50.54% | 31.75% | 53.53% |
 
-[旧版上下文报告](agent_context_autonomy_20260718.md)中的 Hit@10 为 85.50%，对应的是启用 USED 提示后按词法分排序的结果。本表从旧版逐题记录取 `ranked_used` 重新计算，以便比较同一种证据优先策略，得到 86.00%。
+旧版上下文报告（`agent_context_autonomy_20260718.md`，已归入 Git 历史）中的 Hit@10 为 85.50%，对应的是启用 USED 提示后按词法分排序的结果。本表从旧版逐题记录取 `ranked_used` 重新计算，以便比较同一种证据优先策略，得到 86.00%。
 
 ## 同题对照
 
@@ -32,7 +32,7 @@
 | 本轮 · 词法排序 | 13 | 84.62% | 51.28% | 100.00% | 83.33% | 58.80% | 75.58% |
 | 本轮 · USED 优先 | 13 | 92.31% | 57.69% | 100.00% | 87.18% | 67.65% | 85.71% |
 
-### [历史千题评测](metrics_1000_full.md) · 69 题
+### 历史千题评测（`metrics_1000_full.md`，见 Git 历史）· 69 题
 
 | 配置 | 题数 | Hit@2 | Recall@2 | Hit@10 | Recall@10 | MAP@10 | MRR@10 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,4 +56,4 @@ USED 优先排序时，169 题都在前十命中至少一篇标准文档，但�
 
 - 统一使用 [aggregate_metrics](../metrics.py)，排除 `null_query` 后逐题计算再取平均。Hit 统计至少命中一篇，Recall 统计标准文档覆盖比例，MAP 衡量相关文档整体排序，MRR 衡量首篇相关文档的位置。
 - 本轮读取 `full609-seed42-repair/answers` 与 `retry/answers`。字段 `ranked_docs`、`ranked_used`、`ranked` 分别对应词法排序、证据优先排序和原文校验后的引用顺序。
-- 旧版 Agent 结果来自 `agent_full_run`、`agent_build_full_run`、`agent_build_full_run_ctx32k` 和 `ctx32k_used200`。最后一组合并主文件和 5 个分片，核对 200 个唯一问题 ID。历史千题结果使用[仓库里的逐题排名](retrieval_results_1000.json)。本次仅重算已有记录，未发起模型请求。
+- 旧版 Agent 结果来自 `agent_full_run`、`agent_build_full_run`、`agent_build_full_run_ctx32k` 和 `ctx32k_used200`。最后一组合并主文件和 5 个分片，核对 200 个唯一问题 ID。历史千题结果使用此前随库保存的 `retrieval_results_1000.json`（已从当前分支移除，见 Git 历史）。本次仅重算已有记录，未发起模型请求。

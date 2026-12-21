@@ -13,5 +13,4 @@
 2. **Strong non-graph baseline & ablations**: Compare `BM25 + vector + source-readback Agent` (same model and token budget) against native `Graph`, and ablate directional compression vs. uncompressed hubs and fact nodes vs. flat triples.
 3. **Latency & token efficiency**: Fast/slow routing to cut simple-query latency and average tokens per query well below ~70K.
 4. **Conversational memory improvements**: Root-cause and fix historical LoCoMo gaps (multi-hop, temporal anchoring, state updates).
-5. **Document lifecycle**: Multi-universe and versioned support in `bulk.py`, plus explicit document deprecation / retraction workflows.
-6. **Repository hygiene**: Archive remaining legacy plugin-era specs under `openspec/`.
+5. **Document lifecycle**: Versioned support in `bulk.py`, plus explicit document deprecation / retraction workflows.

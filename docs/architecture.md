@@ -2,7 +2,7 @@
 
 [文档索引](INDEX.md) · [核心理念](concepts.md) · [图模型](graph.md) · [多跳检索](retrieval.md) · [迁移与兼容边界](migration.md)
 
-本文描述提交 `47c2169` 之后的**单一原生 `Graph` 实现架构**。旧插件架构已整体移除，原设计留存于[旧图模型](graph-model-design.md)、[插件体系（已退役）](plugin-system.md)和[图检索提案](design/graph.md)。
+本文描述提交 `47c2169` 之后的**单一原生 `Graph` 实现架构**。旧插件架构已整体移除，历史规范归档于 `openspec/archive/legacy-specs/`。
 
 ## 1. 系统全景
 

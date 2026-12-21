@@ -59,7 +59,7 @@
 
 兼容 OpenAI 协议且支持 thinking 参数的端点，可用 CLI 的 `--thinking disabled` 或 Python 的 `create_agent(..., thinking="disabled")` 关闭推理。未设置时保持端点默认行为。使用前核对服务返回的 reasoning_tokens，字段缺失时保留未知状态。CLI 的 rounds 分别报告 input、output、reasoning、visible。output 含 reasoning，visible 为差值并包含工具参数。
 
-当前轮若开启推理，其推理仍会占用本轮输出额度，不能从本轮安全预留中扣掉。详见[真实端点小样本](../bench/moyu_trial.md)。
+当前轮若开启推理，其推理仍会占用本轮输出额度，不能从本轮安全预留中扣掉。
 
 ## 如何核查检索过程
 
