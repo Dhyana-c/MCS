@@ -246,11 +246,24 @@ def ranges_for_turns(docs):
     return result
 
 
+def split_evidence_ids(values):
+    """Normalize malformed LoCoMo evidence entries (';', whitespace, 'D:11:26', 'D')."""
+    out = []
+    for raw in values:
+        for tok in re.split(r"[;,\s]+", str(raw).strip()):
+            if not tok:
+                continue
+            fixed = re.sub(r"^D:(\d+):(\d+)$", r"D\1:\2", tok)
+            if re.fullmatch(r"D\d+:\d+", fixed):
+                out.append(fixed)
+    return out
+
+
 def summarize(rows):
     def stats(items):
         if not items:
             return {}
-        scored = [r for r in items if r["category"] != 5 and r["gold_turns"]]
+        scored = [r for r in items if r["category"] != 5 and split_evidence_ids(r["gold_turns"])]
         return dict(
             n=len(items),
             official_score=mean(r["score"] for r in items),
@@ -258,12 +271,15 @@ def summarize(rows):
             average_seconds=mean(r["seconds"] for r in items),
             evidence_n=len(scored),
             evidence_recall=mean(
-                len(set(r["gold_turns"]) & set(r["read_turns"])) / len(set(r["gold_turns"]))
+                len(set(split_evidence_ids(r["gold_turns"])) & set(r["read_turns"]))
+                / len(set(split_evidence_ids(r["gold_turns"])))
                 for r in scored
             )
             if scored
             else None,
-            all_evidence_read=mean(set(r["gold_turns"]) <= set(r["read_turns"]) for r in scored)
+            all_evidence_read=mean(
+                set(split_evidence_ids(r["gold_turns"])) <= set(r["read_turns"]) for r in scored
+            )
             if scored
             else None,
         )

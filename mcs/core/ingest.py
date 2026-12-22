@@ -41,6 +41,78 @@ RESOLVE = """输入均是待比较的数据。例如 a 选 k1、b 无匹配、c 
 事实须语义等价，仔细核对角色、数量、否定、例外、时间。不同或存疑一律省略。"""
 
 
+GENERIC_ALIAS_BLOCKLIST = frozenset(
+    {
+        "i",
+        "me",
+        "my",
+        "we",
+        "us",
+        "our",
+        "you",
+        "your",
+        "he",
+        "him",
+        "his",
+        "she",
+        "her",
+        "it",
+        "its",
+        "they",
+        "them",
+        "their",
+        "this",
+        "that",
+        "these",
+        "those",
+    }
+)
+
+
+def verbatim_alias_in_text(alias: str, text: str) -> bool:
+    """Word-boundary match for ASCII aliases (blocking 'Car' inside 'Caroline')."""
+    alias = alias.strip()
+    if not alias:
+        return False
+    if alias.isascii():
+        return bool(
+            re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", text, flags=re.IGNORECASE)
+        )
+    return alias.casefold() in text.casefold()
+
+
+def _safe_secondary_aliases(db, universe, target_key, target_name, candidates, body, claimed):
+    """Filter secondary aliases (and merged differing names) against pollution."""
+    target_norm = norm(target_name)
+    accepted = []
+    seen = set()
+    for raw in candidates:
+        if not isinstance(raw, str):
+            continue
+        alias = raw.strip()
+        folded = norm(alias)
+        if not folded or folded == target_norm or folded in seen:
+            continue
+        if folded in GENERIC_ALIAS_BLOCKLIST:
+            continue
+        if not verbatim_alias_in_text(alias, body):
+            continue
+        if len(claimed.get(folded, ())) > 1:
+            continue
+        existing = [
+            row[0]
+            for row in db.execute(
+                "SELECT entity FROM aliases WHERE universe=? AND name=?",
+                (universe, folded),
+            )
+        ]
+        if any(owner != target_key for owner in existing):
+            continue
+        seen.add(folded)
+        accepted.append(alias)
+    return accepted
+
+
 def interval(value):
     if not value:
         return None, None, "unknown"
@@ -631,20 +703,53 @@ class Writer:
                 (key, universe, kind, key),
             )
 
+        # Map each normalized secondary alias (and merged differing name) across
+        # entities in this chunk so conflicting same-chunk claims are dropped.
+        claimed_aliases: dict[str, set[str]] = {}
+        target_names: dict[str, str] = {}
+        for item in data["entities"]:
+            local = item["id"]
+            owner_token = matched[local] if local in matched else f"new:{local}"
+            if local in matched:
+                key = matched[local]
+                if key not in target_names:
+                    row = db.execute(
+                        "SELECT universe, kind, name FROM nodes WHERE id=?", (key,)
+                    ).fetchone()
+                    if not row or row[0] != universe or row[1] != "entity":
+                        raise ValueError("Invalid alias target")
+                    target_names[key] = row[2]
+                if norm(item["name"]) != norm(target_names[key]):
+                    claimed_aliases.setdefault(norm(item["name"]), set()).add(owner_token)
+            for alias in item.get("aliases", []):
+                if isinstance(alias, str):
+                    folded = norm(alias)
+                    if folded:
+                        claimed_aliases.setdefault(folded, set()).add(owner_token)
+
         for item in data["entities"]:
             local = item["id"]
             name = item["name"]
             aliases = item.get("aliases", [])
             if local in matched:
                 key = matched[local]
-                self.store.aliases(universe, key, [name, *aliases])
+                target_name = target_names[key]
+                extras = [name, *aliases] if norm(name) != norm(target_name) else list(aliases)
+                safe_aliases = _safe_secondary_aliases(
+                    db, universe, key, target_name, extras, body, claimed_aliases
+                )
+                if safe_aliases:
+                    self.store.aliases(universe, key, safe_aliases)
             else:
+                safe_aliases = _safe_secondary_aliases(
+                    db, universe, None, name, aliases, body, claimed_aliases
+                )
                 key = self.store.entity(
                     universe,
                     name,
                     item.get("description") or item["quote"],
                     [source, local, name, item["quote"]],
-                    aliases,
+                    safe_aliases,
                 )
             refs[local] = key
             attach(key, item, "entity")
