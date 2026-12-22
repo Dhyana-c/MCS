@@ -144,7 +144,9 @@ def test_step_ingest_detects_concurrent_empty_candidate_phantom_and_forged_ids(t
                 {"id": "p", "name": "张三", "quote": "张三"},
                 {"id": "co", "name": "星海科技", "quote": "星海科技"},
             ],
-            "facts": [{"text": "张三在星海科技工作", "refs": ["p", "co"], "quote": "张三在星海科技工作"}],
+            "facts": [
+                {"text": "张三在星海科技工作", "refs": ["p", "co"], "quote": "张三在星海科技工作"}
+            ],
             "events": [],
         }
         text_b = "张三负责星海科技研发。"
@@ -153,7 +155,13 @@ def test_step_ingest_detects_concurrent_empty_candidate_phantom_and_forged_ids(t
                 {"id": "p", "name": "张三", "quote": "张三"},
                 {"id": "co", "name": "星海科技", "quote": "星海科技"},
             ],
-            "facts": [{"text": "张三负责星海科技研发", "refs": ["p", "co"], "quote": "张三负责星海科技研发"}],
+            "facts": [
+                {
+                    "text": "张三负责星海科技研发",
+                    "refs": ["p", "co"],
+                    "quote": "张三负责星海科技研发",
+                }
+            ],
             "events": [],
         }
 
@@ -167,19 +175,28 @@ def test_step_ingest_detects_concurrent_empty_candidate_phantom_and_forged_ids(t
         assert {item["id"] for item in sb1["material"]} == {"co"}
 
         # Cross-task step_id rejected.
-        assert mgr.handle("taskB", {"step_id": sa1["step_id"], "response": {"matches": {}}})["status"] == "stale"
+        assert (
+            mgr.handle("taskB", {"step_id": sa1["step_id"], "response": {"matches": {}}})["status"]
+            == "stale"
+        )
 
         # Forged raw DB ID rejected.
-        forged = mgr.handle("taskA", {"step_id": sa1["step_id"], "response": {"matches": {"co": co_id}}})
+        forged = mgr.handle(
+            "taskA", {"step_id": sa1["step_id"], "response": {"matches": {"co": co_id}}}
+        )
         assert forged["status"] == "rejected"
 
         # Task A commits first, creating 张三.
-        done_a = mgr.handle("taskA", {"step_id": sa1["step_id"], "response": {"matches": {"co": "k0"}}})
+        done_a = mgr.handle(
+            "taskA", {"step_id": sa1["step_id"], "response": {"matches": {"co": "k0"}}}
+        )
         assert done_a["status"] == "committed"
         assert len(g.store.rows("SELECT id FROM nodes WHERE name='张三'")) == 1
 
         # Task B submits stale decision; phantom re-check must catch new 张三 and return stale!
-        stale_b = mgr.handle("taskB", {"step_id": sb1["step_id"], "response": {"matches": {"co": "k0"}}})
+        stale_b = mgr.handle(
+            "taskB", {"step_id": sb1["step_id"], "response": {"matches": {"co": "k0"}}}
+        )
         assert stale_b["status"] == "stale" and stale_b["action"] == "resolve_entities"
         assert {item["id"] for item in stale_b["material"]} == {"p", "co"}
 
@@ -332,7 +349,9 @@ async def test_stdio_allow_learn_offline_write_and_read(tmp_path: Path):
                             },
                         },
                     )
-                ).content[0].text
+                )
+                .content[0]
+                .text
             )
             assert done["status"] == "committed"
 
@@ -353,7 +372,9 @@ def test_step_ingest_handles_more_than_eight_shared_facts_without_stale_loop(tmp
                     {"id": "a", "name": "张三", "quote": "张三"},
                     {"id": "b", "name": "星海科技", "quote": "星海科技"},
                 ],
-                "facts": [{"text": f"张三在星海科技完成第{i}项工作", "refs": ["a", "b"], "quote": text}],
+                "facts": [
+                    {"text": f"张三在星海科技完成第{i}项工作", "refs": ["a", "b"], "quote": text}
+                ],
                 "events": [],
             }
             done = _drive(
@@ -370,7 +391,7 @@ def test_step_ingest_handles_more_than_eight_shared_facts_without_stale_loop(tmp
             assert done["status"] == "committed", f"failed on fact {i}: {done}"
         assert len(g.store.rows("SELECT id FROM nodes WHERE kind='fact'")) == 9
 
-        # 10th fact must see at most 8 displayed candidates and commit without false stale loop.
+        # 10th fact must see all 9 candidates across bounded steps without false stale loop.
         text10 = "张三在星海科技完成第9项工作。"
         data10 = {
             "entities": [
@@ -383,10 +404,19 @@ def test_step_ingest_handles_more_than_eight_shared_facts_without_stale_loop(tmp
         s0 = mgr.handle("t9", {"text": text10})
         s1 = mgr.handle("t9", {"step_id": s0["step_id"], "response": data10})
         assert s1["action"] == "resolve_entities"
-        s2 = mgr.handle("t9", {"step_id": s1["step_id"], "response": {"matches": {"a": "k0", "b": "k0"}}})
+        s2 = mgr.handle(
+            "t9", {"step_id": s1["step_id"], "response": {"matches": {"a": "k0", "b": "k0"}}}
+        )
         assert s2["status"] == "pending" and s2["action"] == "resolve_facts"
         assert len(s2["material"][0]["candidates"]) == 8
-        done10 = mgr.handle("t9", {"step_id": s2["step_id"], "response": {"matches": {}}})
+        s3 = mgr.handle("t9", {"step_id": s2["step_id"], "response": {"matches": {}}})
+        assert s3["status"] == "pending" and s3["action"] == "resolve_facts"
+        assert len(s3["material"][0]["candidates"]) == 1
+        candidate_texts = set(s2["material"][0]["candidates"].values()) | set(
+            s3["material"][0]["candidates"].values()
+        )
+        assert len(candidate_texts) == 9
+        done10 = mgr.handle("t9", {"step_id": s3["step_id"], "response": {"matches": {}}})
         assert done10["status"] == "committed"
         assert len(g.store.rows("SELECT id FROM nodes WHERE kind='fact'")) == 10
     finally:
@@ -464,3 +494,132 @@ def test_step_ingest_respects_max_output_bytes_and_learn_schema(tmp_path: Path):
         assert len(json.dumps(out2, ensure_ascii=False).encode("utf-8")) <= 8192
     finally:
         g.shutdown()
+
+
+def test_resolution_rounds_consider_all_candidates_and_compare_nominees():
+    from mcs.core.resolution import candidate_rounds
+
+    candidates = {f"E{i}": [str(i)] for i in range(19)}
+    plan = candidate_rounds([{"id": "a", "item": "person", "candidates": candidates}])
+    first = next(plan)
+    second = plan.send({"a": "E2"})
+    third = plan.send({"a": "E12"})
+    assert set(first[0]["candidates"]) | set(second[0]["candidates"]) | set(
+        third[0]["candidates"]
+    ) == set(candidates)
+    final = plan.send({"a": "E18"})
+    assert set(final[0]["candidates"]) == {"E2", "E12", "E18"}
+    with pytest.raises(StopIteration) as done:
+        plan.send({"a": "E18"})
+    assert done.value.value == {"a": "E18"}
+
+
+def test_resolution_rounds_reject_indivisible_candidate_or_finalists():
+    from mcs.core.request_budget import TooLarge
+    from mcs.core.resolution import candidate_rounds
+
+    group = {"id": "a", "item": "person", "candidates": {"E0": "a", "E1": "b"}}
+    impossible = candidate_rounds([group], fits=lambda batch: False)
+    with pytest.raises(TooLarge, match="complete resolution candidate"):
+        next(impossible)
+    single = candidate_rounds(
+        [group], fits=lambda batch: sum(len(g["candidates"]) for g in batch) <= 1
+    )
+    assert list(next(single)[0]["candidates"]) == ["E0"]
+    assert list(single.send({"a": "E0"})[0]["candidates"]) == ["E1"]
+    with pytest.raises(TooLarge, match="Final resolution candidates"):
+        single.send({"a": "E1"})
+
+
+def test_native_and_host_resolution_can_select_candidate_past_first_page(tmp_path):
+    from tests.graph_helpers import provider
+
+    graph = Graph(tmp_path / "all_candidates.db", budget=RequestBudget(strict=False))
+    try:
+        ids = []
+        for i in range(12):
+            body = f"Alex works in department {i}"
+            data = {
+                "entities": [
+                    {"id": "a", "name": "Alex", "quote": body, "description": f"department {i}"}
+                ],
+                "facts": [],
+                "events": [],
+            }
+            ids.append(graph.ingest(body, data=data, bindings={})["entities"]["a"])
+        groups = graph.writer.entity_groups(
+            {"entities": [{"id": "a", "name": "Alex", "quote": "Alex visits department 10"}]},
+            "__reality__",
+        )
+        assert len(groups[0]["candidates"]) == 12
+        wanted = next(
+            key for key, detail in groups[0]["candidates"].items() if detail[1] == "department 10"
+        )
+        assert wanted == ids[10]
+        seen = set()
+
+        def respond(payload):
+            request = json.loads(payload["messages"][-1]["content"])
+            matches = {}
+            for group in request:
+                for token, candidate in group["candidates"].items():
+                    seen.add(candidate[1])
+                    if candidate[1] == "department 10":
+                        matches[group["id"]] = token
+            return {"content": json.dumps({"matches": matches})}
+
+        graph.writer.llm = provider(respond)
+        assert graph.writer.choose(groups) == {"a": wanted}
+        assert len(seen) == 12
+
+        mgr = IngestSessionManager(graph, max_output_bytes=8192)
+        text = "Alex visits department 10"
+        data = {"entities": [{"id": "a", "name": "Alex", "quote": text}], "facts": [], "events": []}
+        host_seen = set()
+
+        def pick(step):
+            matches = {}
+            for group in step["material"]:
+                for token, candidate in group["candidates"].items():
+                    host_seen.add(candidate[1])
+                    if candidate[1] == "department 10":
+                        matches[group["id"]] = token
+            assert len(json.dumps(step, ensure_ascii=False).encode()) <= 8192
+            return {"matches": matches}
+
+        done = _drive(mgr, "host", text, data, pick=pick)
+        assert done["status"] == "committed" and done["entities"] == [wanted]
+        assert host_seen == seen
+    finally:
+        graph.shutdown()
+
+
+def test_entity_vector_threshold_keeps_all_qualifying_candidates(tmp_path):
+    np = pytest.importorskip("numpy")
+
+    class Encoder:
+        dim = 2
+        fingerprint = "all-qualifying"
+
+        def encode(self, texts):
+            return np.array([[1, 0] for _ in texts], dtype="<f4")
+
+    graph = Graph(tmp_path / "dense.db", embedding=Encoder())
+    try:
+        names = [f"Entity{i}" for i in range(12)]
+        body = " ".join(names)
+        data = {
+            "entities": [
+                {"id": str(i), "name": name, "quote": name} for i, name in enumerate(names)
+            ],
+            "facts": [],
+            "events": [],
+        }
+        graph.ingest(body, data=data, bindings={})
+        graph.index.refresh(100)
+        groups = graph.writer.entity_groups(
+            {"entities": [{"id": "new", "name": "Unknown", "quote": "Unknown"}]}, "__reality__"
+        )
+        assert len(groups[0]["candidates"]) == 12
+    finally:
+        graph.shutdown()

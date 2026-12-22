@@ -289,7 +289,7 @@ class Index:
             ranked = sorted(ranked, reverse=True)[:limit]
         return [key for _, key in ranked]
 
-    def candidates(self, texts, universe, kind, k, *, contextual=False, goal=None):
+    def candidates(self, texts, universe, kind, k, *, contextual=False, goal=None, min_score=None):
         """Ingestion always uses V0. Querying blends V1 with the center's own V0."""
         if not texts or not self.encoder:
             return [[] for _ in texts]
@@ -300,7 +300,7 @@ class Index:
         if entry is None:
             return [[] for _ in texts]
         ids, matrix, hop = entry
-        return self._rank_candidates(texts, k, contextual, goal, key, ids, matrix, hop)
+        return self._rank_candidates(texts, k, contextual, goal, key, ids, matrix, hop, min_score)
 
     def _load_matrix(self, key):
         if key not in self.cache:
@@ -328,7 +328,7 @@ class Index:
             self.cache[key] = ([r[0] for r in rows], matrix, hop)
         return self.cache[key]
 
-    def _rank_candidates(self, texts, k, contextual, goal, key, ids, matrix, hop):
+    def _rank_candidates(self, texts, k, contextual, goal, key, ids, matrix, hop, min_score=None):
         output = []
         for begin in range(0, len(texts), 16):
             batch = texts[begin : begin + 16]
@@ -347,5 +347,8 @@ class Index:
             for focus in vectors:
                 original = goal_vec[0] if goal_vec is not None else focus
                 scores = self.scores(matrix, hop if contextual else None, focus, original)
-                output.append([(ids[i], float(scores[i])) for i in (-scores).argsort()[:k]])
+                order = (-scores).argsort()
+                if min_score is not None:
+                    order = order[scores[order] >= min_score]
+                output.append([(ids[i], float(scores[i])) for i in order[:k]])
         return output
