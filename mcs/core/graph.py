@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,6 +17,7 @@ from mcs.stores.graph_store import REALITY, Cut, Store, norm
 from . import audit, capacity, provenance
 from .index import Index
 from .ingest import EXTRACT, InvalidObject, Writer, ranges
+from .ranking import STOPWORDS
 from .revisions import Revisions
 
 query_context = ContextVar("query_context", default=("", ""))
@@ -52,6 +54,62 @@ def query_scope(goal, focus):
         yield
     finally:
         query_context.reset(token)
+
+
+_SEARCH_EXTRA_STOPWORDS = frozenset(
+    {
+        "about",
+        "also",
+        "any",
+        "been",
+        "can",
+        "could",
+        "he",
+        "her",
+        "him",
+        "his",
+        "just",
+        "ll",
+        "me",
+        "more",
+        "my",
+        "no",
+        "not",
+        "our",
+        "over",
+        "re",
+        "she",
+        "should",
+        "some",
+        "their",
+        "them",
+        "they",
+        "us",
+        "ve",
+        "very",
+        "we",
+        "why",
+        "will",
+        "would",
+        "you",
+        "your",
+    }
+)
+
+
+def _search_terms(query: str) -> list[str]:
+    """Extract up to 8 content terms without English stopwords or punctuation noise."""
+    raw = re.findall(r"[A-Za-z0-9]+|[^\x00-\x7f\s\u3000-\u303f\uff00-\uffef]+", query)
+    terms: list[str] = []
+    for token in raw:
+        folded = token.lower() if token.isascii() else token
+        if token.isascii() and (
+            len(folded) < 2 or folded in STOPWORDS or folded in _SEARCH_EXTRA_STOPWORDS
+        ):
+            continue
+        if folded not in terms:
+            terms.append(folded)
+    return terms[:8] or list(dict.fromkeys(query.split()))[:8]
 
 
 class Graph:
@@ -475,7 +533,7 @@ class Graph:
     def search(self, query, mode="hybrid", universe=REALITY, kind="all", limit=12, offset=0):
         limit, offset = bounds(limit, offset)
         k = offset + limit + 1
-        kinds = ["entity", "fact", "event"] if kind == "all" else [kind]
+        kinds = ["entity", "fact", "event", "chunk"] if kind == "all" else [kind]
         if mode not in {"keyword", "vector", "hybrid"}:
             raise ValueError("Unknown search mode")
         from .ranking import add_ranking
@@ -522,14 +580,15 @@ class Graph:
                     query,
                     k,
                 )
-            terms = list(dict.fromkeys(query.split()))[:8]
-            if category == "chunk" and not rows and terms:
+            raw_terms = list(dict.fromkeys(query.split()))[:8]
+            terms = _search_terms(query)
+            if category == "chunk" and not rows and raw_terms:
                 # Exact document names are stronger than ubiquitous words in the body.
-                titles = ",".join("?" for _ in terms)
+                titles = ",".join("?" for _ in raw_terms)
                 rows = self.store.rows(
                     f"SELECT id FROM documents WHERE universe=? AND doc IN ({titles}) ORDER BY doc,chunk LIMIT ?",
                     universe,
-                    *terms,
+                    *raw_terms,
                     k,
                 )
             if not rows and len(terms) > 1:
@@ -544,6 +603,19 @@ class Graph:
                     "WHERE hits>0 ORDER BY hits DESC,id LIMIT ?",
                     *terms,
                     *params,
+                    k,
+                )
+            elif not rows and len(terms) == 1 and terms[0].casefold() != query.strip().casefold():
+                if category in {"entity", "fact"}:
+                    table, col = "nodes", "name || ' ' || content"
+                    where, params = "universe=? AND kind=?", [universe, category]
+                else:
+                    where, params = "universe=?", [universe]
+                rows = self.store.rows(
+                    f"SELECT id FROM {table} WHERE {where} AND instr(lower({col}),lower(?))>0 "
+                    "ORDER BY id LIMIT ?",
+                    *params,
+                    terms[0],
                     k,
                 )
             add_ranking(matches, (r[0] for r in rows))

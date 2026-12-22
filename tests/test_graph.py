@@ -216,3 +216,35 @@ def test_extract_and_search_and_compress():
     assert "研发部" not in g.search("研发部", universe="elsewhere")
     assert not g.propose(r["entities"]["0"])
     g.shutdown()
+
+
+def test_search_cleans_stopwords_punctuation_and_includes_chunks(graph):
+    from mcs_agent.graph_tools import _call_events_for
+
+    text = "Nate took his turtles to the beach in Tampa. Joanna loves painting and hiking."
+    graph.ingest(
+        text,
+        doc="s29",
+        data={
+            "entities": [
+                {"id": "n", "name": "Nate", "quote": "Nate"},
+                {"id": "t", "name": "beach in Tampa", "quote": "beach in Tampa"},
+                {"id": "j", "name": "Joanna", "quote": "Joanna"},
+                {"id": "p", "name": "painting", "quote": "painting"},
+            ],
+            "facts": [
+                {"text": "Nate visited the beach in Tampa.", "refs": ["n", "t"], "quote": text.split(".")[0] + "."},
+                {"text": "Joanna enjoys painting and hiking.", "refs": ["j", "p"], "quote": "Joanna loves painting and hiking."},
+            ],
+            "events": [],
+        },
+        bindings={},
+    )
+    # Trailing punctuation and leading stopwords must not sabotage keyword search.
+    res = graph.search("What does Nate want to do at the beach in Tampa?", mode="keyword", limit=12)
+    assert "Tampa" in res
+    # Default kind='all' includes raw chunk candidates as well as entities/facts.
+    assert "原文预览" in res
+    # Passing a name instead of an entity ID to events_for tool returns a friendly hint.
+    msg = _call_events_for(graph, {"entity_id": "Nate"})
+    assert "Error: entity_id 'Nate' not found" in msg and "E..." in msg

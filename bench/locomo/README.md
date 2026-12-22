@@ -113,3 +113,67 @@ bench/locomo/
 ├── data/                # 数据（不入 git）
 └── outputs/             # 图 db + 结果 jsonl + REPORT.md（不入 git）
 ```
+
+## 当前原生 Graph 官方原始数据评测（2026-12）
+
+新增入口 `native_eval.py` 直接使用产品的 `Graph.ingest_documents` 与默认 `MemoryAgent`，直接复用产品检索策略。默认评测在 Agent 完成回答后使用独立短答案格式插件，避免解释与引用影响官方 F1。输入为官方 `locomo10.json`，1986 题、10 个独立对话库。使用原文的说话者、会话时间和已有 BLIP 图片描述；不会读取标准答案、证据编号、摘要或事件标注用于建图与检索。每次运行选择一个对话，按类别固定随机抽题（省略 `--count` 即该对话全量）。
+
+先确保本机向量服务可用，安装评测额外依赖：
+
+```powershell
+python -m pip install nltk
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot --sample conv-26 --count 20 --workers 8 --build-workers 8 --cap 12000000
+```
+
+模型密钥从环境变量 MCS_API_KEY 或隐藏交互输入获取。默认模型为 DeepSeek-V4.1-Flash-1017，关闭推理，窗口 50K，使用本地 BGE-M3；模型计量和预算沿用 MultiHop-RAG 评测器。续跑同一目录加 `--resume`，原始数据、代码和选题等配置必须一致。一个目录只运行一个评测进程。
+
+输出保存在 Git 忽略的目录。每块抽取缓存、图库、每道题的结果、用量账本和进度均可复用。建图完成后逐篇检查分块拼接是否与原文一致。报告使用官方源码中的归一化、Porter stemming、多答案及 adversarial 判分规则（对原始回答直接评分）。该规则的拒答短语匹配十分有限，不等同于语义正确率。证据诊断另列，通过真实回读范围与原始对话 utterance 坐标相交得到，完整读回的轮次也单独保存。第一轮不启用模型判分，后续可单独对保存的答案进行语义评判。
+
+历史 V2 对话变体和旧运行结果独立保留，不与本入口直接混算。第一次试点先验证链路、用量和时间推理，再以其他对话作未调优对照，最后冻结产品策略并全量评估。
+
+
+### 最终答案格式插件
+
+默认使用 `--answer-format postprocess`。在默认 Agent 完成检索和自然语言回答后，[LoCoMoAnswerFormatter](answer_format.py) 独立调用同一模型整理答案格式。插件只接收问题与原回答，不能调用图工具。原回答、格式整理后的回答、原证据追踪和格式整理 token 分别保存。产品的 Graph、Agent 和检索提示词均无需修改。使用 `--answer-format default` 可以跳过格式插件，直接评估原回答。
+
+```powershell
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-plugin --sample conv-26 --count 20 --workers 8 --cap 1000000 --format-source bench/locomo/outputs/native-official-pilot
+```
+
+此命令从已完成的原回答开展格式整理对照，不重复查询。报告的单题累计 token 包含原查询加格式整理，当前运行使用量只统计格式整理调用。`--source-run` 则验证原有建库的语料、对话、模型、分块及产品代码指纹，复制图库后重跑查询。输出目录通过操作系统锁防止两个进程同时续跑。
+
+之前曾试验将短答案要求放入整轮 Agent 系统提示，发现检索行为发生变化，故该实验入口已退役。结果仍保存在各自的运行目录中，并在试点报告中单列。
+
+### 说话者身份预处理对照
+
+`--speaker-identity` 仅使用原始 conversation 中的 `speaker_a`、`speaker_b`、每轮 `speaker` 及对话编号。每个分块附相同的对话参与者清单（P1/P2 仅在当前对话有效），每轮发言标注稳定说话者编号。发言内提到的同名第三人保持原文，不自动绑定。时间、发言原文及已有图片描述保持不变；按完整发言划分块，通过现有 manifest 接口传给原生批量建图。不会读 QA 及证据标签来处理语料，Graph 和 Agent 的模型提示词与写入管线保持原版。
+
+```powershell
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-speaker --sample conv-26 --count 20 --workers 8 --build-workers 8 --cap 12000000 --speaker-identity
+```
+
+conv-26 原格式 67 块，保留身份信息及整轮边界后为 81 块（同为 1400 字符上限）。本次对照会同时受到身份元数据和分块边界变化的影响。比较同名实体的实际来源、数量、答案分数、证据回读和 Token 消耗，再决定是否值得继续优化。保持对照测试的原始图与结果完整，禁止跨两种预处理配置复用图库。
+
+### 显式参与者身份消歧提示对照
+
+`--strict-participant-resolution` 在测评模型的请求边界，仅为实体消歧追加规则：同一对话的已知参与者身份由原始 speaker 字段声明，姓名或编号指向同一参与者且没有明确同名第三人的证据时，必须复用已有候选。普通实体和事实消歧原样执行。独立 Agent、建图抽取提示、Graph 代码与答案格式插件不变。
+
+`--extraction-cache` 校验语料、模型、产品代码、分块及预处理配置，然后按分块正文哈希复制并验证每份抽取缓存。新建图不复用原图库、ID 或历史合并决策。
+
+```powershell
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-strict-resolution --sample conv-26 --count 20 --workers 8 --build-workers 8 --cap 6000000 --speaker-identity --strict-participant-resolution --extraction-cache bench/locomo/outputs/native-official-pilot-speaker
+```
+
+这是使用原始会话结构的评测专用身份约束实验，仍不能保证适合任意语料；在考虑产品默认策略之前需要独立同名第三人场景测试。结果与原格式、身份预处理两组单列。
+
+### 别名语义与抽取语言独立对照
+
+`extraction_probe.py` 使用同一份身份预处理后的语料分块，复用产品抽取、校验和计量管线，仅在评测模型请求中追加抽取提示。分别运行别名约束、语言约束及两者叠加，和已有抽取缓存比较。该步骤无需向量服务，也不执行消歧、图写入或查询。
+
+```powershell
+python -m bench.locomo.extraction_probe bench/locomo/outputs/native-extraction-alias-language --baseline bench/locomo/outputs/native-official-pilot-speaker --known-alias Melanie=Mel,Mell --workers 12 --cap-per-profile 2000000
+```
+
+`--known-alias` 仅供离线检查参与者别名归属，模型请求不包含其内容。每组独立计量并保存缓存；同一目录可加 `--resume` 继续。详见[实验报告](reports/extraction-alias-language-20261222.md)。
+
+后续增加了 `--profiles entity-ownership`、`alias-evidence`、`alias-links`、`alias-definition` 四组对照。每组使用独立输出目录。`alias-definition` 仅在 JSON 示例旁定义别名语义，最终采用为产品默认抽取提示。评测器保留改动前的基础提示，以便继续进行同口径对照。详见[别名定义实验报告](reports/extraction-alias-definition-20261222.md)。

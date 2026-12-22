@@ -64,7 +64,7 @@ mcs-mcp --host-native --db /absolute/path/to/memory.db --allow-learn --allow-rev
 | `timeline` / `events_for` / `recall` | 只读 | 事件时间线、随机抽样事件、最近写入文档 |
 | `read_source` | 只读 | 按 `quote`/`context`/`paragraph`/`chunk`/`document`/`lineage` 回读原文与分页 |
 | `restore` | 只读 | 按 `task_id` 与 `R` 编号恢复本任务已读记录或后续完整分组（`group`） |
-| `learn` | `--allow-learn` | 四阶段协议：`extract → resolve_entities → resolve_facts → commit`，无候选自动提交 |
+| `learn` | `--allow-learn` | 四阶段协议：`extract → resolve_entities → resolve_facts → commit`，候选过多按预算分批，同一阶段可能重复多次，无候选自动提交 |
 | `revise` | `--allow-revise` | 仅接受本任务 `read_source` 的 `R` 引用，写入 `pending` 提案（`M...`） |
 
 `generalize` 默认不暴露；所有隐藏/未实现参数（如 `universe`、`work_id`、`associate.limit`）在校验层直接拒绝。省略 `task_id` 会新建独立任务，禁止跨任务引用 `R` 编号。

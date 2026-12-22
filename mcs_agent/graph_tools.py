@@ -161,6 +161,17 @@ def _schema(name: str, description: str, properties: dict[str, Any], required=()
     }
 
 
+def _call_events_for(memory: Any, args: dict[str, Any]) -> str:
+    try:
+        return memory.events_for(**args)
+    except KeyError:
+        entity_id = args.get("entity_id")
+        return (
+            f"Error: entity_id {entity_id!r} not found. "
+            "Pass an entity ID starting with E... returned by search (not a name)."
+        )
+
+
 def _call_associate(memory: Any, args: dict[str, Any]) -> str:
     seed = str(args["seed_id"])
     try:
@@ -299,7 +310,7 @@ def _base_native_specs(
                 },
                 required=("entity_id",),
             ),
-            handler=lambda m, a: m.events_for(**a),
+            handler=_call_events_for,
             readonly=True,
         ),
         "read_source": ToolSpec(

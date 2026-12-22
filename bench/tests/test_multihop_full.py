@@ -93,7 +93,10 @@ def test_recheck_changed_candidates(tmp_path):
     with_graph = Graph(tmp_path / "choices.db")
     try:
         writer = with_graph.writer
-        writer.llm = Mock()
+        writer.llm = Mock(spec=["chat"])
+        from mcs.core.request_budget import RequestBudget
+
+        writer.budget = RequestBudget(strict=False)
         writer.ask = Mock(return_value={"matches": {"a": "k0"}})
         memo = {}
         groups = [{"id": "a", "item": "甲", "candidates": {"E1": ["甲"]}}]

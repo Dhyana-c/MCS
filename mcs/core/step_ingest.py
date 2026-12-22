@@ -15,6 +15,8 @@ from mcs.stores.graph_store import REALITY, uid
 
 from . import provenance
 from .ingest import EXTRACT, EXTRACT_RETRY, RESOLVE, ranges, validate
+from .request_budget import TooLarge
+from .resolution import candidate_rounds, pack_groups
 
 EXTRACT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -27,9 +29,16 @@ EXTRACT_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "id": {"type": "string", "description": "块内局部 ID（如 a、b）"},
                     "name": {"type": "string", "description": "实体名称（保留原文语言）"},
-                    "description": {"type": "string", "description": "简短身份限定（如同名区分、所属组织）"},
+                    "description": {
+                        "type": "string",
+                        "description": "简短身份限定（如同名区分、所属组织）",
+                    },
                     "quote": {"type": "string", "description": "逐字连续复制自 material 的片段"},
-                    "aliases": {"type": "array", "items": {"type": "string"}, "description": "原文出现过的别名/简称"},
+                    "aliases": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "原文出现过的别名/简称",
+                    },
                 },
                 "required": ["id", "name", "quote"],
             },
@@ -41,8 +50,15 @@ EXTRACT_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "description": "用明确人名替代代词后的事实陈述"},
-                    "refs": {"type": "array", "items": {"type": "string"}, "description": "已声明的实体局部 ID 列表"},
-                    "quote": {"type": "string", "description": "逐字连续复制自 material 的完整句片段（禁止拼接）"},
+                    "refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "已声明的实体局部 ID 列表",
+                    },
+                    "quote": {
+                        "type": "string",
+                        "description": "逐字连续复制自 material 的完整句片段（禁止拼接）",
+                    },
                 },
                 "required": ["text", "refs", "quote"],
             },
@@ -54,11 +70,27 @@ EXTRACT_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "description": "事件简要陈述"},
-                    "refs": {"type": "array", "items": {"type": "string"}, "description": "已声明的实体局部 ID 列表"},
-                    "quote": {"type": "string", "description": "完整事件原文（逐字连续复制，禁止改写或概括）"},
-                    "time": {"type": "string", "description": "逐字连续出现在本条 quote 内的时间表达"},
-                    "date": {"type": ["string", "null"], "description": "YYYY、YYYY-MM、YYYY-MM-DD；无可靠参照时填 null"},
-                    "through": {"type": ["string", "null"], "description": "时间范围结束日期（含末日），否则省略或 null"},
+                    "refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "已声明的实体局部 ID 列表",
+                    },
+                    "quote": {
+                        "type": "string",
+                        "description": "完整事件原文（逐字连续复制，禁止改写或概括）",
+                    },
+                    "time": {
+                        "type": "string",
+                        "description": "逐字连续出现在本条 quote 内的时间表达",
+                    },
+                    "date": {
+                        "type": ["string", "null"],
+                        "description": "YYYY、YYYY-MM、YYYY-MM-DD；无可靠参照时填 null",
+                    },
+                    "through": {
+                        "type": ["string", "null"],
+                        "description": "时间范围结束日期（含末日），否则省略或 null",
+                    },
                     "anchor": {"type": ["string", "null"], "description": "可选时间锚点说明"},
                 },
                 "required": ["text", "refs", "quote", "time"],
@@ -79,17 +111,6 @@ RESOLVE_SCHEMA: dict[str, Any] = {
     },
     "required": ["matches"],
 }
-
-
-def _pack_groups(groups: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
-    """Replace internal entity/fact IDs with step-local k0/k1 tokens."""
-    request = []
-    allow: dict[str, dict[str, str]] = {}
-    for g in groups:
-        local = {f"k{i}": key for i, key in enumerate(g["candidates"])}
-        allow[g["id"]] = local
-        request.append({**g, "candidates": {k: g["candidates"][v] for k, v in local.items()}})
-    return request, allow
 
 
 def _validate_matches(response: dict[str, Any], allow: dict[str, dict[str, str]]) -> dict[str, str]:
@@ -128,6 +149,7 @@ class _ChunkSession:
     matched_entities: dict[str, str] = field(default_factory=dict)
     fact_groups: list[dict[str, Any]] = field(default_factory=list)
     fact_allow: dict[str, dict[str, str]] = field(default_factory=dict)
+    resolution_plan: Any = None
     matched_facts: dict[str, str] = field(default_factory=dict)
     snapshot: dict[str, Any] = field(default_factory=dict)
     entity_snapshot: dict[str, Any] = field(default_factory=dict)
@@ -184,9 +206,7 @@ class IngestSessionManager:
 
     def _evict_locked(self, now: float) -> None:
         expired = [
-            sid
-            for sid, s in self._sessions.items()
-            if now - s.last_used > self.idle_ttl_seconds
+            sid for sid, s in self._sessions.items() if now - s.last_used > self.idle_ttl_seconds
         ]
         for sid in expired:
             self._drop_session_locked(sid)
@@ -207,7 +227,9 @@ class IngestSessionManager:
             self._step_to_session[step_id] = session.session_id
         return step_id
 
-    def _finish_step(self, session: _ChunkSession, step_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    def _finish_step(
+        self, session: _ChunkSession, step_id: str, result: dict[str, Any]
+    ) -> dict[str, Any]:
         session.completed_steps[step_id] = result
         # Keep replay cache bounded per session.
         while len(session.completed_steps) > 32:
@@ -393,16 +415,22 @@ class IngestSessionManager:
             out["retry_reason"] = retry_error
         return out
 
-    def _issue_resolve_entities(self, session: _ChunkSession, *, stale: bool = False) -> dict[str, Any]:
-        request, allow = _pack_groups(session.entity_groups)
-        session.entity_allow = allow
-        session.stage = "resolve_entities"
-        step_id = self._register_step(session)
+    def _issue_resolve_entities(
+        self, session: _ChunkSession, *, stale: bool = False
+    ) -> dict[str, Any]:
+        return self._start_resolution(session, "resolve_entities", session.entity_groups, stale)
+
+    def _issue_resolve_facts(
+        self, session: _ChunkSession, *, stale: bool = False
+    ) -> dict[str, Any]:
+        return self._start_resolution(session, "resolve_facts", session.fact_groups, stale)
+
+    def _resolution_envelope(self, session, request, step_id, stale=False):
         return {
             "status": "stale" if stale else "pending",
             "task_id": session.task_id,
             "step_id": step_id,
-            "action": "resolve_entities",
+            "action": session.stage,
             "chunk_index": session.chunk_index,
             "total_chunks": len(session.parts),
             "instructions": RESOLVE,
@@ -410,24 +438,57 @@ class IngestSessionManager:
             "schema": RESOLVE_SCHEMA,
         }
 
-    def _issue_resolve_facts(self, session: _ChunkSession, *, stale: bool = False) -> dict[str, Any]:
-        request, allow = _pack_groups(session.fact_groups)
-        session.fact_allow = allow
-        session.stage = "resolve_facts"
-        step_id = self._register_step(session)
-        return {
-            "status": "stale" if stale else "pending",
-            "task_id": session.task_id,
-            "step_id": step_id,
-            "action": "resolve_facts",
-            "chunk_index": session.chunk_index,
-            "total_chunks": len(session.parts),
-            "instructions": RESOLVE,
-            "material": request,
-            "schema": RESOLVE_SCHEMA,
-        }
+    def _send_resolution(self, session, batch, stale=False):
+        request, allow = pack_groups(batch)
+        if session.stage == "resolve_entities":
+            session.entity_allow = allow
+        else:
+            session.fact_allow = allow
+        return self._resolution_envelope(session, request, self._register_step(session), stale)
 
-    def _advance(self, session: _ChunkSession, step_id: str, response: dict[str, Any]) -> dict[str, Any]:
+    def _start_resolution(self, session, stage, groups, stale):
+        session.stage = stage
+
+        def fits(batch):
+            if self.max_output_bytes is None:
+                return True
+            request, _ = pack_groups(batch)
+            envelope = self._resolution_envelope(session, request, "x" * 16)
+            return (
+                len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+                <= self.max_output_bytes
+            )
+
+        session.resolution_plan = candidate_rounds(groups, fits=fits)
+        try:
+            return self._send_resolution(session, next(session.resolution_plan), stale)
+        except TooLarge as exc:
+            return self._resolution_error(session, exc)
+        except StopIteration:
+            # A stale refresh may find no surviving candidates. The same tool
+            # protocol still asks for an empty match response before commit.
+            session.resolution_plan = None
+            return self._send_resolution(session, [], stale)
+
+    def _resolution_error(self, session, exc):
+        self._cleanup_session(session.session_id)
+        return {"status": "rejected", "task_id": session.task_id, "error": f"[error] {exc}"}
+
+    def _continue_resolution(self, session, step_id, matched):
+        if session.resolution_plan is None:
+            return matched, None
+        try:
+            batch = session.resolution_plan.send(matched)
+        except StopIteration as done:
+            session.resolution_plan = None
+            return done.value, None
+        except TooLarge as exc:
+            return None, self._resolution_error(session, exc)
+        return None, self._finish_step(session, step_id, self._send_resolution(session, batch))
+
+    def _advance(
+        self, session: _ChunkSession, step_id: str, response: dict[str, Any]
+    ) -> dict[str, Any]:
         if session.stage == "extract":
             session.attempts += 1
             try:
@@ -469,6 +530,9 @@ class IngestSessionManager:
                     "action": "resolve_entities",
                     "error": f"[error] invalid entity resolution: {exc}",
                 }
+            matched, next_step = self._continue_resolution(session, step_id, matched)
+            if next_step is not None:
+                return next_step
             # Immediately detect entity changes made while waiting for resolve_entities
             # instead of overwriting the frozen baseline snapshot.
             with self.graph.lock:
@@ -501,6 +565,9 @@ class IngestSessionManager:
                     "action": "resolve_facts",
                     "error": f"[error] invalid fact resolution: {exc}",
                 }
+            matched_facts, next_step = self._continue_resolution(session, step_id, matched_facts)
+            if next_step is not None:
+                return next_step
             session.matched_facts = matched_facts
             return self._try_commit(session, step_id)
 
@@ -548,9 +615,7 @@ class IngestSessionManager:
                     session.data, session.universe, session.matched_entities, return_observed=True
                 )
                 session.matched_facts = {}
-                session.fact_snapshot = self.graph.writer.fact_snapshot(
-                    session.fact_groups, obs_f
-                )
+                session.fact_snapshot = self.graph.writer.fact_snapshot(session.fact_groups, obs_f)
                 session.snapshot = {**session.entity_snapshot, **session.fact_snapshot}
                 out = self._issue_resolve_facts(session, stale=True)
         return self._finish_step(session, step_id, out)
