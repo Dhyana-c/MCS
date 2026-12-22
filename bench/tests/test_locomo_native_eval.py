@@ -231,6 +231,8 @@ def test_extraction_profile_changes_only_extraction_payload(tmp_path, monkeypatc
         ALIAS_DEFINITION_PROMPT,
         ALIAS_RULE,
         BASELINE_EXTRACT,
+        DIALOGUE_FORMAT_PROMPT,
+        DIALOGUE_FORMAT_RULE,
         ENTITY_OWNERSHIP_PROMPT,
         ENTITY_OWNERSHIP_RULE,
         LANGUAGE_RULE,
@@ -264,6 +266,7 @@ def test_extraction_profile_changes_only_extraction_payload(tmp_path, monkeypatc
         '{"entities"'
     )
     assert ALIAS_DEFINITION_PROMPT == EXTRACT
+    assert DIALOGUE_FORMAT_PROMPT.replace(DIALOGUE_FORMAT_RULE, "", 1) == EXTRACT
     assert model.prepare_payload(resolve, [])["messages"] == resolve
 
 

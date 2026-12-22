@@ -92,6 +92,13 @@ ALIAS_LINK_PROMPT = (
 ALIAS_DEFINITION_PROMPT = BASELINE_EXTRACT.replace(
     "示例仅示字段", ALIAS_DEFINITION_RULE + "示例仅示字段", 1
 )
+DIALOGUE_FORMAT_RULE = (
+    "当前语料是对话记录。每条记录的格式为 [时间] Speaker 编号 (姓名): 发言内容。"
+    "冒号左侧标记实际说话者，右侧是这个人说的话。每个 Speaker 行是一轮独立发言。\n"
+)
+DIALOGUE_FORMAT_PROMPT = ALIAS_DEFINITION_PROMPT.replace(
+    "输出单个 JSON 对象。\n", "输出单个 JSON 对象。\n" + DIALOGUE_FORMAT_RULE, 1
+)
 PROFILES = {
     "alias": BASELINE_EXTRACT + ALIAS_RULE,
     "language": BASELINE_EXTRACT + LANGUAGE_RULE,
@@ -100,6 +107,7 @@ PROFILES = {
     "alias-evidence": ALIAS_EVIDENCE_PROMPT,
     "alias-links": ALIAS_LINK_PROMPT,
     "alias-definition": ALIAS_DEFINITION_PROMPT,
+    "dialogue-format": DIALOGUE_FORMAT_PROMPT,
 }
 CJK = re.compile(r"[\u3400-\u9fff]")
 

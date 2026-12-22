@@ -54,3 +54,29 @@ python -m bench.locomo.extraction_probe bench/locomo/outputs/native-extraction-a
 ```
 
 完整结果分别保存在本地忽略目录 `native-extraction-entity-ownership`、`native-extraction-alias-evidence`、`native-extraction-alias-links`、`native-extraction-alias-definition`。通用语料的缓存和运行脚本位于 `native-extraction-alias-evidence/generic-cases` 及其父目录。每组为单次模型采样；后续需在未参与调优的真实语料上验证最终图准确率及问答指标。
+
+## 对话格式声明复验
+
+逐条核对简短定义组的 8 个错误分块，11 次 `Mel` 的原始发言完整保留，其中 9 次有前置逗号。为检验模型是否误解冒号的用途，在简短定义组的完全相同的输入与系统提示基础上，仅增加对话格式声明：
+
+> 当前语料是对话记录。每条记录的格式为 [时间] Speaker 编号 (姓名): 发言内容。冒号左侧标记实际说话者，右侧是这个人说的话。每个 Speaker 行是一轮独立发言。
+
+| 指标 | 简短定义 | 加对话格式声明 |
+| --- | ---: | ---: |
+| 完成分块 | 81 | 81 |
+| 实体 | 466 | 433 |
+| 事实 | 612 | 586 |
+| 事件 | 53 | 56 |
+| 拒绝抽取项 | 18 | 11 |
+| 参与者别名 | 107 | 84 |
+| 已知正确参与者别名 | 96 | 62 |
+| 已知跨参与者别名冲突 | 8 | 19 |
+| 冲突占参与者别名比例 | 7.48% | 22.62% |
+| 抽取请求 | 102 | 104 |
+| token 合计 | 137,147 | 144,282 |
+
+原有 8 个冲突分块中，4 个本次不再出现冲突，4 个仍存在冲突，另产生 15 个新的冲突分块。单次采样未显示对话声明带来的别名质量改善。最短的单轮发言分块仍将同一昵称错误赋予两位参与者。此次声明仅用于已知对话格式的评测请求，产品默认提示继续使用简短别名定义。
+
+```powershell
+python -m bench.locomo.extraction_probe bench/locomo/outputs/native-extraction-dialogue-format --baseline bench/locomo/outputs/native-official-pilot-speaker --profiles dialogue-format --known-alias Melanie=Mel,Mell --workers 12 --cap-per-profile 2000000
+```
