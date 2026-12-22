@@ -153,3 +153,15 @@ python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-sp
 ```
 
 conv-26 原格式 67 块，保留身份信息及整轮边界后为 81 块（同为 1400 字符上限）。本次对照会同时受到身份元数据和分块边界变化的影响。比较同名实体的实际来源、数量、答案分数、证据回读和 Token 消耗，再决定是否值得继续优化。保持对照测试的原始图与结果完整，禁止跨两种预处理配置复用图库。
+
+### 显式参与者身份消歧提示对照
+
+`--strict-participant-resolution` 在测评模型的请求边界，仅为实体消歧追加规则：同一对话的已知参与者身份由原始 speaker 字段声明，姓名或编号指向同一参与者且没有明确同名第三人的证据时，必须复用已有候选。普通实体和事实消歧原样执行。独立 Agent、建图抽取提示、Graph 代码与答案格式插件不变。
+
+`--extraction-cache` 校验语料、模型、产品代码、分块及预处理配置，然后按分块正文哈希复制并验证每份抽取缓存。新建图不复用原图库、ID 或历史合并决策。
+
+```powershell
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-strict-resolution --sample conv-26 --count 20 --workers 8 --build-workers 8 --cap 6000000 --speaker-identity --strict-participant-resolution --extraction-cache bench/locomo/outputs/native-official-pilot-speaker
+```
+
+这是使用原始会话结构的评测专用身份约束实验，仍不能保证适合任意语料；在考虑产品默认策略之前需要独立同名第三人场景测试。结果与原格式、身份预处理两组单列。

@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import shutil
 import string
 import time
 from collections import Counter
@@ -28,10 +29,81 @@ from bench.stress.admission import backup
 from mcs import Embedding, RequestBudget
 from mcs.core import provenance
 from mcs.core.checkpoint import read, write
+from mcs.core.ingest import RESOLVE, validate
 from mcs.stores.graph_store import REALITY
 from mcs_agent import create_agent
 
 DEFAULT_DATA = DATA_DIR / "locomo_repo" / "data" / "locomo10.json"
+
+
+def participant_resolve_prompt(record):
+    conv = record["conversation"]
+    participants = json.dumps(
+        {"P1": conv["speaker_a"], "P2": conv["speaker_b"]}, ensure_ascii=False
+    )
+    return (
+        "\n本次实体消歧的数据来自同一段具有明确说话者身份的对话。"
+        f"对话内已知参与者映射为 {participants}。"
+        "以下规则优先于关于同名不确定的默认规则："
+        "所有指向同一位已知对话参与者的实体必须合并为同一人。"
+        "如果待比较实体与候选实体具有相同的参与者姓名或身份编号，并且没有原文证据表明是另一个同名人，"
+        "必须选择其中一个已有候选，禁止仅因经历、爱好、职业、身份描述、家庭状态或引用片段不同而拆分。"
+        "说话者之外的同名第三人、其他实体仍须正常语义消歧；两个不同的参与者不得合并。"
+        "只执行实体身份判定，输出仍严格遵循 matches 格式。"
+    )
+
+
+def entity_resolution_messages(messages, addendum):
+    """Only amend the final payload of entity disambiguation, preserving fact resolution."""
+    if not addendum or not messages or messages[0]["content"] != RESOLVE:
+        return messages
+    groups = json.loads(messages[1]["content"])
+    if not groups or not all(isinstance(g.get("item"), dict) for g in groups):
+        return messages
+    return [{**messages[0], "content": RESOLVE + addendum}, *messages[1:]]
+
+
+class SpeakerIdentityModel(CappedModel):
+    """Use the same capped meter; change only the entity-resolution provider payload."""
+
+    def __init__(self, args, addendum):
+        super().__init__(args)
+        self.addendum = addendum
+
+    def prepare_payload(self, messages, tools):
+        return super().prepare_payload(entity_resolution_messages(messages, self.addendum), tools)
+
+
+def reuse_extraction_cache(source, target, layouts, config):
+    """Verify and copy every cached extraction by its immutable source body hash."""
+    previous = read(source / "config.json")
+    for key in (
+        "data_sha",
+        "sample",
+        "model",
+        "base_url",
+        "chunk",
+        "caption",
+        "code",
+        "speaker_identity",
+    ):
+        if previous.get(key) != config[key]:
+            raise ValueError(f"Incompatible extraction cache: {key}")
+    build = read(source / "build.json")
+    if build["result"]["remaining"] or not build["result"]["index_ready"]:
+        raise ValueError("Source build is incomplete")
+    target.mkdir(parents=True, exist_ok=True)
+    for parts in layouts.values():
+        for body in parts:
+            name = hashlib.sha256(body.encode()).hexdigest() + ".json"
+            src = source / "build" / "cache" / name
+            dst = target / name
+            validate(body, read(src))
+            if dst.exists():
+                if dst.read_bytes() != src.read_bytes():
+                    raise ValueError(f"Cached extraction has changed: {name}")
+            else:
+                shutil.copyfile(src, dst)
 
 
 def speaker_parts(timestamp, turns, identities, roster, chunk_chars):
@@ -222,6 +294,16 @@ def main():
         action="store_true",
         help="Preserve stable conversation-local participant IDs from the raw speaker fields",
     )
+    p.add_argument(
+        "--strict-participant-resolution",
+        action="store_true",
+        help="Experimental conversation-local participant identity rule for entity resolution",
+    )
+    p.add_argument(
+        "--extraction-cache",
+        type=Path,
+        help="Reuse verified extraction cache without copying the graph",
+    )
     p.add_argument("--answer-format", choices=("default", "postprocess"), default="postprocess")
     p.add_argument(
         "--source-run", type=Path, help="Copy an already complete graph for the same conversation"
@@ -232,6 +314,12 @@ def main():
     args = p.parse_args()
     if args.count is not None and args.count < 1:
         p.error("--count must be positive")
+    if args.strict_participant_resolution and not args.speaker_identity:
+        p.error("--strict-participant-resolution requires --speaker-identity")
+    if args.extraction_cache and (
+        not args.speaker_identity or args.source_run or args.format_source
+    ):
+        p.error("--extraction-cache requires --speaker-identity and a new graph")
     if args.format_source and args.answer_format != "postprocess":
         p.error("--format-source requires --answer-format postprocess")
     if args.format_source and not args.source_run:
@@ -256,6 +344,9 @@ def evaluate(args):
         )
     )
     selected = select_questions(record, args.count, args.seed)
+    resolve_addendum = (
+        participant_resolve_prompt(record) if args.strict_participant_resolution else None
+    )
     args.folder.mkdir(parents=True, exist_ok=True)
     config = dict(
         data_sha=hashlib.sha256(raw).hexdigest(),
@@ -269,6 +360,8 @@ def evaluate(args):
         runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         caption="original blip_caption",
         speaker_identity=args.speaker_identity,
+        entity_resolve_addendum=resolve_addendum,
+        extraction_cache=str(args.extraction_cache.resolve()) if args.extraction_cache else None,
         query="default native agent",
         answer_format=args.answer_format,
         answer_prompt=FORMAT_ONLY_PROMPT if args.answer_format == "postprocess" else None,
@@ -291,6 +384,8 @@ def evaluate(args):
         source_config = read(source / "config.json")
         if source_config.get("speaker_identity", False) != config["speaker_identity"]:
             raise ValueError("Incompatible source run: speaker identity preprocessing")
+        if source_config.get("entity_resolve_addendum") != config["entity_resolve_addendum"]:
+            raise ValueError("Incompatible source run: entity resolution policy")
         for key in ("data_sha", "sample", "model", "base_url", "chunk", "caption", "code"):
             if source_config[key] != config[key]:
                 raise ValueError(f"Incompatible source run: {key}")
@@ -306,7 +401,11 @@ def evaluate(args):
             staging.replace(graph_path)
         if not (args.folder / "build.json").exists():
             write(args.folder / "build.json", build)
-    model = CappedModel(args)
+    if args.extraction_cache:
+        reuse_extraction_cache(
+            args.extraction_cache.resolve(), args.folder / "build" / "cache", layouts, config
+        )
+    model = SpeakerIdentityModel(args, resolve_addendum)
     meter = CachedMeter(Embedding(timeout=60))
     if meter.encode(["health"]).shape != (1, 1024):
         raise ValueError("Expected BGE-M3 embedding service")

@@ -143,3 +143,84 @@ def test_speaker_identity_preserves_utterances_and_scope():
             assert parts == layouts[doc]
     finally:
         g.shutdown()
+
+
+def test_strict_participant_rule_only_rewrites_entity_resolution(tmp_path, monkeypatch):
+    import json
+
+    from bench.locomo.native_eval import SpeakerIdentityModel, participant_resolve_prompt
+    from mcs.core.ingest import EXTRACT, RESOLVE
+
+    monkeypatch.setenv("MCS_API_KEY", "offline-test")
+    args = SimpleNamespace(
+        model="test", base_url="http://localhost", folder=tmp_path, cap=500000, window=50000
+    )
+    addendum = participant_resolve_prompt(
+        {"conversation": {"speaker_a": "Alice", "speaker_b": "Bob"}}
+    )
+    llm = SpeakerIdentityModel(args, addendum)
+    entity_messages = [
+        {"role": "system", "content": RESOLVE},
+        {
+            "role": "user",
+            "content": json.dumps(
+                [{"id": "a", "item": {"name": "Alice"}, "candidates": {"k0": ["Alice", ""]}}]
+            ),
+        },
+    ]
+    result = llm.prepare_payload(entity_messages, [])
+    assert result["messages"][0]["content"] == RESOLVE + addendum
+    assert entity_messages[0]["content"] == RESOLVE
+    fact_messages = [
+        {"role": "system", "content": RESOLVE},
+        {
+            "role": "user",
+            "content": json.dumps(
+                [
+                    {
+                        "id": "0",
+                        "item": "Alice likes cycling",
+                        "candidates": {"k0": "Alice likes cycling"},
+                    }
+                ]
+            ),
+        },
+    ]
+    assert llm.prepare_payload(fact_messages, [])["messages"] == fact_messages
+    extract_messages = [
+        {"role": "system", "content": EXTRACT},
+        {"role": "user", "content": "Alice likes cycling."},
+    ]
+    assert llm.prepare_payload(extract_messages, [])["messages"] == extract_messages
+
+
+def test_extraction_cache_reuse_verifies_exact_source(tmp_path):
+    import hashlib
+
+    from bench.locomo.native_eval import reuse_extraction_cache
+    from mcs.core.checkpoint import write
+
+    source = tmp_path / "old"
+    cache = source / "build" / "cache"
+    cache.mkdir(parents=True)
+    config = dict(
+        data_sha="data",
+        sample="conv-1",
+        model="test",
+        base_url="test",
+        chunk=1400,
+        caption="original blip_caption",
+        code="code",
+        speaker_identity=True,
+    )
+    write(source / "config.json", config)
+    write(source / "build.json", {"result": {"remaining": 0, "index_ready": True}})
+    body = "Alice likes cycling."
+    name = hashlib.sha256(body.encode()).hexdigest() + ".json"
+    data = {"entities": [{"id": "a", "name": "Alice", "quote": "Alice"}], "facts": [], "events": []}
+    write(cache / name, data)
+    dest = tmp_path / "new"
+    reuse_extraction_cache(source, dest, {"session_1": [body]}, config)
+    assert (dest / name).read_bytes() == (cache / name).read_bytes()
+    with pytest.raises(ValueError, match="Incompatible extraction cache"):
+        reuse_extraction_cache(source, dest, {"session_1": [body]}, {**config, "sample": "conv-2"})
