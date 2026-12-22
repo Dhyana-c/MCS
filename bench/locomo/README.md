@@ -116,7 +116,7 @@ bench/locomo/
 
 ## 当前原生 Graph 官方原始数据评测（2026-12）
 
-新增入口 `native_eval.py` 直接使用产品的 `Graph.ingest_documents` 与默认 `MemoryAgent`，无需旧插件、旧查询包装器或 LoCoMo 专用提示词。输入为官方 `locomo10.json`，1986 题、10 个独立对话库。使用原文的说话者、会话时间和已有 BLIP 图片描述；不会读取标准答案、证据编号、摘要或事件标注用于建图与检索。每次运行选择一个对话，按类别固定随机抽题（省略 `--count` 即该对话全量）。
+新增入口 `native_eval.py` 直接使用产品的 `Graph.ingest_documents` 与默认 `MemoryAgent`，直接复用产品检索策略。默认评测在 Agent 完成回答后使用独立短答案格式插件，避免解释与引用影响官方 F1。输入为官方 `locomo10.json`，1986 题、10 个独立对话库。使用原文的说话者、会话时间和已有 BLIP 图片描述；不会读取标准答案、证据编号、摘要或事件标注用于建图与检索。每次运行选择一个对话，按类别固定随机抽题（省略 `--count` 即该对话全量）。
 
 先确保本机向量服务可用，安装评测额外依赖：
 
@@ -130,3 +130,16 @@ python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot --
 输出保存在 Git 忽略的目录。每块抽取缓存、图库、每道题的结果、用量账本和进度均可复用。建图完成后逐篇检查分块拼接是否与原文一致。报告使用官方源码中的归一化、Porter stemming、多答案及 adversarial 判分规则（对原始回答直接评分）。该规则的拒答短语匹配十分有限，不等同于语义正确率。证据诊断另列，通过真实回读范围与原始对话 utterance 坐标相交得到，完整读回的轮次也单独保存。第一轮不启用模型判分，后续可单独对保存的答案进行语义评判。
 
 历史 V2 对话变体和旧运行结果独立保留，不与本入口直接混算。第一次试点先验证链路、用量和时间推理，再以其他对话作未调优对照，最后冻结产品策略并全量评估。
+
+
+### 最终答案格式插件
+
+默认使用 `--answer-format postprocess`。在默认 Agent 完成检索和自然语言回答后，[LoCoMoAnswerFormatter](answer_format.py) 独立调用同一模型整理答案格式。插件只接收问题与原回答，不能调用图工具。原回答、格式整理后的回答、原证据追踪和格式整理 token 分别保存。产品的 Graph、Agent 和检索提示词均无需修改。使用 `--answer-format default` 可以跳过格式插件，直接评估原回答。
+
+```powershell
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-plugin --sample conv-26 --count 20 --workers 8 --cap 1000000 --format-source bench/locomo/outputs/native-official-pilot
+```
+
+此命令从已完成的原回答开展格式整理对照，不重复查询。报告的单题累计 token 包含原查询加格式整理，当前运行使用量只统计格式整理调用。`--source-run` 则验证原有建库的语料、对话、模型、分块及产品代码指纹，复制图库后重跑查询。输出目录通过操作系统锁防止两个进程同时续跑。
+
+之前曾试验将短答案要求放入整轮 Agent 系统提示，发现检索行为发生变化，故该实验入口已退役。结果仍保存在各自的运行目录中，并在试点报告中单列。

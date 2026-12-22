@@ -19,10 +19,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from statistics import mean
 
+from bench.locomo.answer_format import FORMAT_ONLY_PROMPT, LoCoMoAnswerFormatter
 from bench.locomo.builder import format_session_text
 from bench.locomo.data import DATA_DIR, LoCoMoSession, LoCoMoTurn, parse_timestamp
 from bench.multihop_rag.full_eval import CachedMeter, CappedModel
-from bench.multihop_rag.official_probe import code_fingerprint
+from bench.multihop_rag.official_probe import code_fingerprint, run_lock
+from bench.stress.admission import backup
 from mcs import Embedding, RequestBudget
 from mcs.core import provenance
 from mcs.core.checkpoint import read, write
@@ -177,7 +179,26 @@ def main():
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--cap", type=int, default=12_000_000)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--answer-format", choices=("default", "postprocess"), default="postprocess")
+    p.add_argument(
+        "--source-run", type=Path, help="Copy an already complete graph for the same conversation"
+    )
+    p.add_argument(
+        "--format-source", type=Path, help="Format cached answers only; requires postprocess mode"
+    )
     args = p.parse_args()
+    if args.count is not None and args.count < 1:
+        p.error("--count must be positive")
+    if args.format_source and args.answer_format != "postprocess":
+        p.error("--format-source requires --answer-format postprocess")
+    if args.format_source and not args.source_run:
+        args.source_run = args.format_source
+    args.folder.mkdir(parents=True, exist_ok=True)
+    with run_lock(args.folder):
+        evaluate(args)
+
+
+def evaluate(args):
     if not os.environ.get("MCS_API_KEY"):
         import getpass
 
@@ -200,6 +221,13 @@ def main():
         runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         caption="original blip_caption",
         query="default native agent",
+        answer_format=args.answer_format,
+        answer_prompt=FORMAT_ONLY_PROMPT if args.answer_format == "postprocess" else None,
+        formatter_code=hashlib.sha256(
+            Path(__file__).with_name("answer_format.py").read_bytes()
+        ).hexdigest(),
+        format_source=str(args.format_source.resolve()) if args.format_source else None,
+        source_run=str(args.source_run.resolve()) if args.source_run else None,
     )
     cp = args.folder / "config.json"
     if cp.exists():
@@ -207,6 +235,26 @@ def main():
             raise ValueError("Resume needs identical configuration/code/data")
     else:
         write(cp, config)
+    if args.source_run:
+        source = args.source_run.resolve()
+        if source == args.folder.resolve():
+            raise ValueError("Source run must be different from the output directory")
+        source_config = read(source / "config.json")
+        for key in ("data_sha", "sample", "model", "base_url", "chunk", "caption", "code"):
+            if source_config[key] != config[key]:
+                raise ValueError(f"Incompatible source run: {key}")
+        build = read(source / "build.json")
+        if build["result"]["remaining"] or not build["result"]["index_ready"]:
+            raise ValueError("Source graph is incomplete")
+        graph_path = args.folder / "graph.db"
+        if not graph_path.exists():
+            if any(args.folder.glob("q-*.json")):
+                raise ValueError("Missing original graph snapshot")
+            staging = args.folder / "graph.partial.db"
+            backup(source / "graph.db", staging)
+            staging.replace(graph_path)
+        if not (args.folder / "build.json").exists():
+            write(args.folder / "build.json", build)
     model = CappedModel(args)
     meter = CachedMeter(Embedding(timeout=60))
     if meter.encode(["health"]).shape != (1, 1024):
@@ -217,6 +265,11 @@ def main():
         embedding=meter,
         budget=RequestBudget(window=args.window, strict=False, output=8192),
         allow_learn=False,
+    )
+    formatter = (
+        LoCoMoAnswerFormatter(model, RequestBudget(window=args.window, strict=False, output=1024))
+        if args.answer_format == "postprocess"
+        else None
     )
     graph = agent.memory
     progress_file = args.folder / "progress.json"
@@ -265,6 +318,25 @@ def main():
                 rows[i] = r
 
         def query_one(i, q):
+            if args.format_source:
+                original = read(args.format_source / f"q-{i}.json")
+                if original["question"] != q["question"] or original["category"] != q["category"]:
+                    raise ValueError("Cached format source question mismatch")
+                if "raw_reply" in original:
+                    raise ValueError("Format source must contain unformatted answers")
+                start = time.monotonic()
+                reply, tokens = formatter(q["question"], original["reply"])
+                row = dict(
+                    original,
+                    raw_reply=original["reply"],
+                    reply=reply,
+                    score=official_score(reply, q),
+                    format_tokens=tokens,
+                    tokens=original["tokens"] + tokens,
+                    seconds=original["seconds"] + time.monotonic() - start,
+                )
+                write(args.folder / f"q-{i}.json", row)
+                return i, row
             local = copy.copy(agent)
             traces = []
             local.on_trace = traces.append
@@ -297,6 +369,16 @@ def main():
                 used_refs=trace.used_refs,
                 tools=[t.tool_name for t in trace.tool_calls],
             )
+            if formatter is not None:
+                formatted, tokens = formatter(q["question"], reply)
+                row.update(
+                    raw_reply=reply,
+                    reply=formatted,
+                    score=official_score(formatted, q),
+                    format_tokens=tokens,
+                    tokens=trace.total_tokens + tokens,
+                    seconds=time.monotonic() - start,
+                )
             write(args.folder / f"q-{i}.json", row)
             return i, row
 

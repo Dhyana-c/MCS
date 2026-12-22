@@ -65,3 +65,28 @@ def test_official_score_rules():
     assert official_score("cycling", {"category": 3, "answer": "cycling; swimming"}) == 1
     assert official_score("It was not mentioned.", {"category": 5}) == 1
     assert official_score("I cannot tell.", {"category": 5}) == 0
+
+
+def test_format_only_receives_question_and_answer():
+    import json
+
+    from bench.locomo.answer_format import LoCoMoAnswerFormatter
+    from mcs.core.request_budget import RequestBudget
+
+    calls = []
+
+    class Formatter:
+        def chat(self, messages, tools):
+            calls.append(messages)
+            assert tools == []
+            return SimpleNamespace(
+                content="2022", trace=SimpleNamespace(token_usage=SimpleNamespace(total_tokens=42))
+            )
+
+    assert LoCoMoAnswerFormatter(Formatter(), RequestBudget(strict=False))(
+        "When?", "In 2022 [R1]."
+    ) == (
+        "2022",
+        42,
+    )
+    assert json.loads(calls[0][1]["content"]) == {"question": "When?", "answer": "In 2022 [R1]."}
