@@ -228,7 +228,11 @@ def test_extraction_cache_reuse_verifies_exact_source(tmp_path):
 
 def test_extraction_profile_changes_only_extraction_payload(tmp_path, monkeypatch):
     from bench.locomo.extraction_probe import (
+        ALIAS_DEFINITION_PROMPT,
         ALIAS_RULE,
+        BASELINE_EXTRACT,
+        ENTITY_OWNERSHIP_PROMPT,
+        ENTITY_OWNERSHIP_RULE,
         LANGUAGE_RULE,
         ExtractionProfileModel,
     )
@@ -242,16 +246,24 @@ def test_extraction_profile_changes_only_extraction_payload(tmp_path, monkeypatc
         cap=500000,
         window=50000,
     )
-    model = ExtractionProfileModel(args, ALIAS_RULE + LANGUAGE_RULE)
+    model = ExtractionProfileModel(args, BASELINE_EXTRACT + ALIAS_RULE + LANGUAGE_RULE)
     messages = [
         {"role": "system", "content": EXTRACT},
         {"role": "user", "content": "Alice: Hey Bob!"},
     ]
     payload = model.prepare_payload(messages, [])
-    assert payload["messages"][0]["content"] == EXTRACT + ALIAS_RULE + LANGUAGE_RULE
+    assert payload["messages"][0]["content"] == BASELINE_EXTRACT + ALIAS_RULE + LANGUAGE_RULE
     assert payload["messages"][1] == messages[1]
     assert messages[0]["content"] == EXTRACT
     resolve = [{"role": "system", "content": RESOLVE}, {"role": "user", "content": "[]"}]
+    assert model.prepare_payload(resolve, [])["messages"] == resolve
+    model = ExtractionProfileModel(args, ENTITY_OWNERSHIP_PROMPT)
+    assert model.prepare_payload(messages, [])["messages"][0]["content"] == ENTITY_OWNERSHIP_PROMPT
+    assert ENTITY_OWNERSHIP_PROMPT.replace(ENTITY_OWNERSHIP_RULE, "", 1) == BASELINE_EXTRACT
+    assert ENTITY_OWNERSHIP_PROMPT.index(ENTITY_OWNERSHIP_RULE) < ENTITY_OWNERSHIP_PROMPT.index(
+        '{"entities"'
+    )
+    assert ALIAS_DEFINITION_PROMPT == EXTRACT
     assert model.prepare_payload(resolve, [])["messages"] == resolve
 
 
@@ -288,3 +300,25 @@ def test_extraction_diagnostics_catches_cross_alias_and_language_drift(tmp_path)
     assert counts["aliases_absent"] == 0
     assert counts["entities_description_cjk"] == 1
     assert problems[0]["entity"] == "Alice"
+
+
+def test_alias_links_bind_to_explicit_entity_id(monkeypatch):
+    from bench.locomo.extraction_probe import AliasLinkWriter
+    from mcs.core.ingest import EXTRACT, Writer
+
+    data = {
+        "entities": [
+            {"id": "a", "name": "Alice", "aliases": ["Bee"]},
+            {"id": "b", "name": "Bob"},
+        ],
+        "alias_assignments": [
+            {"entity_id": "b", "alias": "Bee", "quote": "Bob, nicknamed Bee"},
+            {"entity_id": "c", "alias": "Bee", "quote": "Bob, nicknamed Bee"},
+            {"entity_id": "a", "alias": "Bobby", "quote": "Alice spoke"},
+        ],
+    }
+    monkeypatch.setattr(Writer, "ask", lambda *args: data)
+    writer = object.__new__(AliasLinkWriter)
+    result = writer.ask(EXTRACT, "Alice spoke to Bob, nicknamed Bee")
+    assert result["entities"][0]["aliases"] == []
+    assert result["entities"][1]["aliases"] == ["Bee"]

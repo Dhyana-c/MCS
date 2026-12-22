@@ -21,6 +21,12 @@ from mcs.core.bulk import extract
 from mcs.core.checkpoint import read, write
 from mcs.core.ingest import EXTRACT, Writer, validate
 
+ALIAS_DEFINITION_RULE = (
+    "aliases 表示原文中与该实体指向同一个实际对象的其他名称，例如全称、简称、昵称。"
+    "实体提到或称呼的其他对象的名称不属于该实体的别名；没有明确别名时填 []。\n"
+)
+# Preserve the pre-definition prompt for comparisons against existing extraction caches.
+BASELINE_EXTRACT = EXTRACT.replace(ALIAS_DEFINITION_RULE, "", 1)
 ALIAS_RULE = (
     "\n别名语义约束：aliases 中的每一项必须是原文明确用于指称该实体自身的别名、简称、"
     "昵称或身份编号。区分说话者、被称呼者和发言中提到的第三人。"
@@ -35,21 +41,104 @@ LANGUAGE_RULE = (
     "不要因为指令或 JSON 示例使用中文就把其他语言译成中文。"
     "专有名词、编号和逐字引文保持原样，时间原文不翻译；结构字段名与 JSON 格式无需变化。"
 )
-PROFILES = {"alias": ALIAS_RULE, "language": LANGUAGE_RULE, "both": ALIAS_RULE + LANGUAGE_RULE}
+ENTITY_OWNERSHIP_RULE = (
+    "实体识别步骤：先识别原文中各个独立实体及其每次出现时所指的对象，"
+    "再给同一对象分配唯一局部 ID，并填写 entities，最后以这些 ID 抽取 facts 和 events。\n"
+    "entities.name 是该对象在原文中的主要名称；aliases 是同一个对象的其他实际名称，"
+    "包括原文有证据的全称、简称、昵称或身份编号。只在确认两个名称指向同一对象时添加。"
+    "aliases 不是该实体说过、提到或认识的其他对象的名称。"
+    "只使用原文实际出现的名称，指代不明确时保留独立对象或留空 aliases。\n"
+    "判断名称的指代时，区分动作主体、发言者、被称呼者、被提及者、组织及其成员。"
+    "例如：‘Robert，又名 Bob’中 Bob 指向 Robert；"
+    "‘Alice: Hi, Bob!’中 Alice 是发言者，Bob 是另一个对象，Alice 的 aliases 为 []；"
+    "‘星河科技（简称星河）聘用了赵明’中星河是星河科技的别名，赵明是另一个对象；"
+    "两家公司的员工分别叫张伟时，两个张伟各有独立 ID。"
+    "输出前逐项核对每个别名与所属实体是否确指同一对象，删除指向其他对象或无法确认的别名。\n"
+)
+ENTITY_OWNERSHIP_PROMPT = BASELINE_EXTRACT.replace(
+    "输出单个 JSON 对象。\n", "输出单个 JSON 对象。\n" + ENTITY_OWNERSHIP_RULE, 1
+)
+ALIAS_EVIDENCE_RULE = (
+    "\n对每个实体，先输出 alias_evidence 数组，再输出 aliases。"
+    'alias_evidence 每项为 {"alias":"原文中的另一个名称","quote":"原文连续引文",'
+    '"referent":"引文中该名称指向的实际对象及判断依据"}。'
+    "引文需包含该别名；可以跨越连续多句。核对别名指向该实体自身的依据，"
+    "仅当原文能建立两个名称的同一指称时，才同时写入 alias_evidence 和 aliases。"
+    "实体出现的周边文本、发言中叫到其他人、两个名称同时出现，均不构成同一指称的依据。"
+    "没有足够的依据时，两个数组均留空。不要因为别名存疑而遗漏该实体或其事实、事件。"
+)
+ALIAS_EVIDENCE_PROMPT = ENTITY_OWNERSHIP_PROMPT.replace(
+    "同一实体复用局部 ID。", "同一实体复用局部 ID。" + ALIAS_EVIDENCE_RULE + "\n", 1
+)
+ALIAS_LINK_RULE = (
+    "先识别原文中独立的实体，为每个实际对象分配局部 ID。"
+    "再识别明确指向这些对象的其他名称（全称、简称、昵称、身份编号），"
+    "在 alias_assignments 中记录每个名称实际指向的 entity_id 和含有该名称的原文 quote。"
+    "entity_id 必须是所指对象的 ID，即该名称指向谁，而不是提到或说出该名称的人的 ID。"
+    "例如‘李华：小周你好！’中的小周指被称呼者；‘周敏，又称小周’中的小周指周敏。"
+    "原文无法确定名称的具体所指时不建立别名关系；同名的不同对象仍分配不同 ID。"
+    "entities 中不要填写 aliases，所有别名统一输出在 alias_assignments 数组。\n"
+)
+ALIAS_LINK_PROMPT = (
+    BASELINE_EXTRACT.replace("输出单个 JSON 对象。\n", "输出单个 JSON 对象。\n" + ALIAS_LINK_RULE, 1)
+    .replace(',"aliases":[]', "")
+    .replace(
+        '"facts":',
+        '"alias_assignments":[{"entity_id":"a","alias":"小张","quote":"张三（又称小张）"}],\n'
+        '"facts":',
+        1,
+    )
+)
+ALIAS_DEFINITION_PROMPT = BASELINE_EXTRACT.replace(
+    "示例仅示字段", ALIAS_DEFINITION_RULE + "示例仅示字段", 1
+)
+PROFILES = {
+    "alias": BASELINE_EXTRACT + ALIAS_RULE,
+    "language": BASELINE_EXTRACT + LANGUAGE_RULE,
+    "both": BASELINE_EXTRACT + ALIAS_RULE + LANGUAGE_RULE,
+    "entity-ownership": ENTITY_OWNERSHIP_PROMPT,
+    "alias-evidence": ALIAS_EVIDENCE_PROMPT,
+    "alias-links": ALIAS_LINK_PROMPT,
+    "alias-definition": ALIAS_DEFINITION_PROMPT,
+}
 CJK = re.compile(r"[\u3400-\u9fff]")
 
 
 class ExtractionProfileModel(CappedModel):
     """The standard meter receives the original stage; only extraction payload changes."""
 
-    def __init__(self, args, addendum):
+    def __init__(self, args, prompt):
         super().__init__(args)
-        self.addendum = addendum
+        self.prompt = prompt
 
     def prepare_payload(self, messages, tools):
         if messages and messages[0]["content"] == EXTRACT:
-            messages = [{**messages[0], "content": EXTRACT + self.addendum}, *messages[1:]]
+            messages = [{**messages[0], "content": self.prompt}, *messages[1:]]
         return super().prepare_payload(messages, tools)
+
+
+class AliasLinkWriter(Writer):
+    """Translate explicit local-ID assignments into the existing entity shape."""
+
+    def ask(self, system, text):
+        data = super().ask(system, text)
+        if system != EXTRACT:
+            return data
+        entities = {item["id"]: item for item in data["entities"]}
+        for item in entities.values():
+            item["aliases"] = []
+        for link in data.get("alias_assignments", []):
+            if not isinstance(link, dict):
+                continue
+            entity_id, alias, quote = (link.get(key) for key in ("entity_id", "alias", "quote"))
+            if not all(isinstance(value, str) and value for value in (entity_id, alias, quote)):
+                continue
+            if entity_id not in entities or quote not in text or alias not in quote:
+                continue
+            item = entities[entity_id]
+            if alias != item["name"] and alias not in item["aliases"]:
+                item["aliases"].append(alias)
+        return data
 
 
 def cache_name(text):
@@ -99,11 +188,30 @@ def diagnostics(parts, cache_dir, labels):
                 if section != "entities":
                     continue
                 owner = item["name"].casefold()
+                proof = (
+                    {
+                        entry.get("alias", "").casefold(): entry
+                        for entry in item.get("alias_evidence", [])
+                        if isinstance(entry, dict) and isinstance(entry.get("alias"), str)
+                    }
+                    if isinstance(item.get("alias_evidence"), list)
+                    else {}
+                )
                 counts["participant_entities"] += owner in labels
                 for alias in item.get("aliases", []):
                     counts["aliases"] += 1
                     counts["aliases_cjk"] += bool(CJK.search(alias))
                     folded = alias.casefold()
+                    if "alias_evidence" in item:
+                        counts["aliases_requiring_evidence"] += 1
+                        entry = proof.get(folded, {})
+                        quote = entry.get("quote")
+                        counts["aliases_with_literal_evidence"] += bool(
+                            isinstance(quote, str)
+                            and quote in part
+                            and folded in quote.casefold()
+                            and entry.get("referent")
+                        )
                     absent = folded not in part.casefold()
                     counts["aliases_absent"] += absent
                     clash = owner in labels and any(
@@ -134,7 +242,9 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--sample", default="conv-26")
-    parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
+    parser.add_argument(
+        "--profiles", nargs="+", choices=PROFILES, default=["alias", "language", "both"]
+    )
     parser.add_argument(
         "--known-alias", action="append", default=[], help="Diagnostic only (name=alias,alias)"
     )
@@ -182,8 +292,8 @@ def evaluate(args):
         base_url=baseline_config["base_url"],
         window=baseline_config["window"],
         source_cache=hashes,
-        prompts={k: EXTRACT + PROFILES[k] for k in args.profiles},
-        baseline_prompt=EXTRACT,
+        prompts={k: PROFILES[k] for k in args.profiles},
+        baseline_prompt=BASELINE_EXTRACT,
         code=code_fingerprint(),
         runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         labels={k: sorted(v) for k, v in labels.items()},
@@ -225,7 +335,8 @@ def evaluate(args):
             ),
             PROFILES[name],
         )
-        writer = Writer(
+        writer_type = AliasLinkWriter if name == "alias-links" else Writer
+        writer = writer_type(
             None, None, model, RequestBudget(window=config["window"], strict=False, output=8192)
         )
         completed = sum((cache / cache_name(part)).exists() for part in parts)

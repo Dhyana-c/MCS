@@ -175,3 +175,5 @@ python -m bench.locomo.extraction_probe bench/locomo/outputs/native-extraction-a
 ```
 
 `--known-alias` 仅供离线检查参与者别名归属，模型请求不包含其内容。每组独立计量并保存缓存；同一目录可加 `--resume` 继续。详见[实验报告](reports/extraction-alias-language-20261222.md)。
+
+后续增加了 `--profiles entity-ownership`、`alias-evidence`、`alias-links`、`alias-definition` 四组对照。每组使用独立输出目录。`alias-definition` 仅在 JSON 示例旁定义别名语义，最终采用为产品默认抽取提示。评测器保留改动前的基础提示，以便继续进行同口径对照。详见[别名定义实验报告](reports/extraction-alias-definition-20261222.md)。
