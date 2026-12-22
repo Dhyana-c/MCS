@@ -21,42 +21,45 @@ EXTRACT_SCHEMA: dict[str, Any] = {
     "properties": {
         "entities": {
             "type": "array",
+            "description": "原文中出现的实体与有意义的公共组织/概念；同一实体复用局部 id",
             "items": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string"},
-                    "name": {"type": "string"},
-                    "description": {"type": "string"},
-                    "quote": {"type": "string"},
-                    "aliases": {"type": "array", "items": {"type": "string"}},
+                    "id": {"type": "string", "description": "块内局部 ID（如 a、b）"},
+                    "name": {"type": "string", "description": "实体名称（保留原文语言）"},
+                    "description": {"type": "string", "description": "简短身份限定（如同名区分、所属组织）"},
+                    "quote": {"type": "string", "description": "逐字连续复制自 material 的片段"},
+                    "aliases": {"type": "array", "items": {"type": "string"}, "description": "原文出现过的别名/简称"},
                 },
                 "required": ["id", "name", "quote"],
             },
         },
         "facts": {
             "type": "array",
+            "description": "无明确发生时间的独立命题；保留否定、范围与例外，至少引用两个不同实体",
             "items": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string"},
-                    "refs": {"type": "array", "items": {"type": "string"}},
-                    "quote": {"type": "string"},
+                    "text": {"type": "string", "description": "用明确人名替代代词后的事实陈述"},
+                    "refs": {"type": "array", "items": {"type": "string"}, "description": "已声明的实体局部 ID 列表"},
+                    "quote": {"type": "string", "description": "逐字连续复制自 material 的完整句片段（禁止拼接）"},
                 },
                 "required": ["text", "refs", "quote"],
             },
         },
         "events": {
             "type": "array",
+            "description": "带明确发生时间的命题；每次发生独立一条，不得由过去事件猜测当前状态",
             "items": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string"},
-                    "refs": {"type": "array", "items": {"type": "string"}},
-                    "quote": {"type": "string"},
-                    "time": {"type": "string"},
-                    "date": {"type": ["string", "null"]},
-                    "through": {"type": ["string", "null"]},
-                    "anchor": {"type": ["string", "null"]},
+                    "text": {"type": "string", "description": "事件简要陈述"},
+                    "refs": {"type": "array", "items": {"type": "string"}, "description": "已声明的实体局部 ID 列表"},
+                    "quote": {"type": "string", "description": "完整事件原文（逐字连续复制，禁止改写或概括）"},
+                    "time": {"type": "string", "description": "逐字连续出现在本条 quote 内的时间表达"},
+                    "date": {"type": ["string", "null"], "description": "YYYY、YYYY-MM、YYYY-MM-DD；无可靠参照时填 null"},
+                    "through": {"type": ["string", "null"], "description": "时间范围结束日期（含末日），否则省略或 null"},
+                    "anchor": {"type": ["string", "null"], "description": "可选时间锚点说明"},
                 },
                 "required": ["text", "refs", "quote", "time"],
             },
@@ -70,6 +73,7 @@ RESOLVE_SCHEMA: dict[str, Any] = {
     "properties": {
         "matches": {
             "type": "object",
+            "description": "键为当前组 id，值为本组提供的候选令牌（如 k0）；不同或存疑一律省略，禁止填原始 E.../F... ID",
             "additionalProperties": {"type": "string"},
         }
     },

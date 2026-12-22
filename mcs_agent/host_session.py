@@ -14,6 +14,8 @@ from typing import Any
 from mcs_agent.attention import Attention, terms
 from mcs_agent.focus import QueryState
 from mcs_agent.graph_tools import (
+    HOST_FOCUS_DESCRIPTIONS,
+    HOST_PARAM_DESCRIPTIONS,
     build_native_tools,
     enforce_tool_permission,
     validate_tool_args,
@@ -133,6 +135,12 @@ class HostSessionManager:
         for name, spec in specs.items():
             schema = deepcopy(spec.schema)
             props = schema["function"]["parameters"].setdefault("properties", {})
+            for param_name, desc in HOST_PARAM_DESCRIPTIONS.get(name, {}).items():
+                if param_name in props:
+                    props[param_name]["description"] = desc
+            for param_name, desc in HOST_FOCUS_DESCRIPTIONS.items():
+                if param_name in props:
+                    props[param_name]["description"] = desc
             props["task_id"] = {
                 "type": "string",
                 "description": (
@@ -141,11 +149,29 @@ class HostSessionManager:
                 ),
             }
             if name == "learn" and self._learn_driver is not None:
+                schema["function"]["description"] = (
+                    "宿主驱动四阶段增量写入：首次只传 text 获取当前分块抽取要求；"
+                    "随后携带返回的 task_id、step_id 和 response 依次完成 extract → "
+                    "可选 resolve_entities → 可选 resolve_facts → 自动提交。"
+                    "禁止写入密钥/凭据或倾倒整段聊天记录；不确定时省略候选以保持区分。"
+                )
                 props.update(
                     {
-                        "step_id": {"type": "string"},
-                        "response": {"type": "object"},
+                        "step_id": {
+                            "type": "string",
+                            "description": "上一步 learn 返回的步骤令牌（继续当前待决策步骤时必填，不要与 text 同传）",
+                        },
+                        "response": {
+                            "type": "object",
+                            "description": "按上一步返回的 schema 提交的结构化结果（extract 含 entities/facts/events；resolve_* 含 matches，仅用本组 k0/k1 令牌）",
+                        },
                     }
+                )
+            elif name == "revise":
+                schema["function"]["description"] = (
+                    "基于本任务 read_source 证据提出纠错提案（仅落 pending，禁止自审生效）。"
+                    "correct 事实只改文字用 text，改端点才传完整 entities 数组，事件用 time/date；"
+                    "merge 用 other；split 用 name 和 sources。提交后须提示用户用 mcs revisions approve/reject 审批。"
                 )
             self.tool_specs[name] = schema
 

@@ -47,6 +47,65 @@ SEARCH_FOCUS_PROPS: dict[str, dict[str, Any]] = {
     },
     "pending": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
 }
+# Parameter-level semantic hints attached only in HostSessionManager (where POLICY is absent),
+# avoiding repeated UTF-8 schema bloat on every turn of standalone MemoryAgent.
+HOST_PARAM_DESCRIPTIONS: dict[str, dict[str, str]] = {
+    "search": {
+        "mode": "keyword / vector / hybrid (default hybrid; falls back to keyword)",
+        "kind": "all / entity / fact / event / chunk (do not put mode values here)",
+        "offset": "result offset (default 0)",
+        "limit": "max results (1-100)",
+    },
+    "associate": {
+        "seed_id": "entity E... or fact F... ID (use read_source for S..., events_for/timeline for T...)",
+        "complete": "set true only when raw unfolded participation is explicitly required",
+    },
+    "recall": {
+        "limit": "max documents to return (1-100)",
+    },
+    "timeline": {
+        "refs": "optional entity E... or fact F... IDs to filter events",
+        "start": "inclusive start date YYYY-MM-DD",
+        "end": "exclusive end date YYYY-MM-DD",
+        "clock": "time system (default calendar)",
+        "reverse": "return newest first when true",
+        "offset": "result offset (default 0)",
+        "limit": "max events (1-100)",
+    },
+    "events_for": {
+        "entity_id": "entity E... ID from search/associate",
+        "limit": "random sample size (default 5; no duplicates within one call)",
+    },
+    "read_source": {
+        "node_id": "exact E.../F.../T.../S... ID returned by tools (never a focus label)",
+        "scope": "quote / context / paragraph / chunk / document / lineage",
+        "before": "chars before match when scope='context'",
+        "after": "chars after match when scope='context'",
+        "start": "character offset within scope (pass next_start to paginate)",
+        "offset": "evidence entry offset (not characters)",
+        "limit": "max evidence entries (1-100)",
+    },
+    "revise": {
+        "target": "target E.../F.../T... ID",
+        "operation": "correct / merge / split",
+        "replacement": "correct fact: text (+ full entities if changing endpoints); event: time/date; merge: other; split: name & sources",
+        "evidence": "R... handle(s) from read_source in this task (never raw S... IDs)",
+        "reason": "short source-backed reason",
+    },
+    "restore": {
+        "ref": "R... handle captured in this task; omit to list archive",
+        "offset": "character offset (0 for start; cannot combine nonzero with group)",
+        "group": "complete neighborhood group number from navigation.next_restore",
+    },
+}
+HOST_FOCUS_DESCRIPTIONS: dict[str, str] = {
+    "focus_id": "active sub-question/focus label",
+    "note": "brief working note (not evidence)",
+    "keep": "R... handles to retain for review",
+    "done": "mark current focus resolved",
+    "conclude": "save provisional conclusion with R... evidence before switching search",
+    "pending": "unresolved sub-questions/focus labels",
+}
 RESTORE_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -82,6 +141,8 @@ def graph_prompt(enabled):
     parts.append(_PROMPT_COMMON)
     if "learn" in enabled:
         parts.append("仅当用户明确要求记住时使用 learn 写入。")
+    if "revise" in enabled:
+        parts.append("仅在通过 read_source 亲自核实原文并确认存在明确提取错误时使用 revise；提议须引用本轮 R 编号，经独立复核或人工审批后才生效。")
     return "\n".join(parts)
 
 
@@ -187,7 +248,7 @@ def _base_native_specs(
             name="reason",
             schema=_schema(
                 "reason",
-                "在当前可见出边中查有向路径。",
+                "在当前可见出边中查有向路径（只供找线索，不能单凭连通断言语义关系）。",
                 {
                     "source_id": {"type": "string", "description": "起点节点 id"},
                     "target_id": {"type": "string", "description": "终点节点 id"},
@@ -201,7 +262,7 @@ def _base_native_specs(
             name="recall",
             schema=_schema(
                 "recall",
-                "回忆最近写入的文档，按记录顺序。",
+                "回忆最近写入的文档（按记录顺序，非事件时间；查先后用 timeline）。",
                 {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 },

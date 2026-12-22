@@ -137,3 +137,26 @@ def test_revise_rejects_untrusted_direct_call_without_read_source():
         assert out.startswith("[error]")
     finally:
         graph.shutdown()
+
+
+def test_host_native_tools_and_parameters_have_semantic_descriptions():
+    from mcs_agent.graph_tools import graph_prompt
+    from mcs_agent.host_session import HostSessionManager
+
+    assert "revise" in graph_prompt({"search", "read_source", "revise"})
+    graph = Graph(":memory:")
+    try:
+        mgr = HostSessionManager(
+            graph, allow_learn=True, allow_revise=True, learn_driver=lambda *_: {"status": "ok"}
+        )
+        for name, schema in mgr.tool_specs.items():
+            fn = schema["function"]
+            assert fn.get("description", "").strip(), f"missing description on tool {name}"
+            for prop_name, prop in fn["parameters"].get("properties", {}).items():
+                assert prop.get("description", "").strip(), f"missing description on {name}.{prop_name}"
+        assert "连通" in mgr.tool_specs["reason"]["function"]["description"]
+        assert "R..." in mgr.tool_specs["revise"]["function"]["parameters"]["properties"]["evidence"]["description"]
+        assert "pending" in mgr.tool_specs["revise"]["function"]["description"]
+        assert "四阶段" in mgr.tool_specs["learn"]["function"]["description"]
+    finally:
+        graph.shutdown()
