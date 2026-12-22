@@ -113,3 +113,20 @@ bench/locomo/
 ├── data/                # 数据（不入 git）
 └── outputs/             # 图 db + 结果 jsonl + REPORT.md（不入 git）
 ```
+
+## 当前原生 Graph 官方原始数据评测（2026-12）
+
+新增入口 `native_eval.py` 直接使用产品的 `Graph.ingest_documents` 与默认 `MemoryAgent`，无需旧插件、旧查询包装器或 LoCoMo 专用提示词。输入为官方 `locomo10.json`，1986 题、10 个独立对话库。使用原文的说话者、会话时间和已有 BLIP 图片描述；不会读取标准答案、证据编号、摘要或事件标注用于建图与检索。每次运行选择一个对话，按类别固定随机抽题（省略 `--count` 即该对话全量）。
+
+先确保本机向量服务可用，安装评测额外依赖：
+
+```powershell
+python -m pip install nltk
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot --sample conv-26 --count 20 --workers 8 --build-workers 8 --cap 12000000
+```
+
+模型密钥从环境变量 MCS_API_KEY 或隐藏交互输入获取。默认模型为 DeepSeek-V4.1-Flash-1017，关闭推理，窗口 50K，使用本地 BGE-M3；模型计量和预算沿用 MultiHop-RAG 评测器。续跑同一目录加 `--resume`，原始数据、代码和选题等配置必须一致。一个目录只运行一个评测进程。
+
+输出保存在 Git 忽略的目录。每块抽取缓存、图库、每道题的结果、用量账本和进度均可复用。建图完成后逐篇检查分块拼接是否与原文一致。报告使用官方源码中的归一化、Porter stemming、多答案及 adversarial 判分规则（对原始回答直接评分）。该规则的拒答短语匹配十分有限，不等同于语义正确率。证据诊断另列，通过真实回读范围与原始对话 utterance 坐标相交得到，完整读回的轮次也单独保存。第一轮不启用模型判分，后续可单独对保存的答案进行语义评判。
+
+历史 V2 对话变体和旧运行结果独立保留，不与本入口直接混算。第一次试点先验证链路、用量和时间推理，再以其他对话作未调优对照，最后冻结产品策略并全量评估。

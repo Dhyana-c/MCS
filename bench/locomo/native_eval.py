@@ -1,0 +1,330 @@
+"""Official LoCoMo corpus through the native MCS graph and default agent.
+
+Raw results stay in ignored outputs. Resume requires unchanged data, code/settings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import random
+import re
+import string
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from statistics import mean
+
+from bench.locomo.builder import format_session_text
+from bench.locomo.data import DATA_DIR, LoCoMoSession, LoCoMoTurn, parse_timestamp
+from bench.multihop_rag.full_eval import CachedMeter, CappedModel
+from bench.multihop_rag.official_probe import code_fingerprint
+from mcs import Embedding, RequestBudget
+from mcs.core import provenance
+from mcs.core.checkpoint import read, write
+from mcs_agent import create_agent
+
+DEFAULT_DATA = DATA_DIR / "locomo_repo" / "data" / "locomo10.json"
+
+
+def sessions(record):
+    """Preserve speaker, exact utterances, supplied captions and session time."""
+    conversation = record["conversation"]
+    for key in sorted(
+        (k for k in conversation if re.fullmatch(r"session_\d+", k)),
+        key=lambda k: int(k.split("_")[1]),
+    ):
+        number = int(key.split("_")[1])
+        timestamp = conversation[key + "_date_time"]
+        turns = [
+            LoCoMoTurn(t["speaker"], t["text"], t["dia_id"], number, t.get("blip_caption"))
+            for t in conversation[key]
+        ]
+        session = LoCoMoSession(number, timestamp, parse_timestamp(timestamp).isoformat(), turns)
+        yield key, format_session_text(session), turns
+
+
+def select_questions(record, count, seed):
+    rows = list(enumerate(record["qa"]))
+    if count is None or count >= len(rows):
+        return rows
+    rng = random.Random(seed)
+    groups = {}
+    for i, q in rows:
+        groups.setdefault(q["category"], []).append((i, q))
+    for group in groups.values():
+        rng.shuffle(group)
+    selected = []
+    while len(selected) < count:
+        for category in sorted(groups):
+            if groups[category] and len(selected) < count:
+                selected.append(groups[category].pop())
+    return sorted(selected)
+
+
+def official_score(reply, q):
+    """LoCoMo official task_eval/evaluation.py F1/adversarial rules, with raw reply."""
+    from nltk.stem import PorterStemmer
+
+    stem = PorterStemmer().stem
+
+    def tokens(value):
+        value = str(value).lower().translate(str.maketrans("", "", string.punctuation))
+        value = re.sub(r"\b(a|an|the|and)\b", " ", value)
+        return [stem(word) for word in value.split()]
+
+    def f1(pred, gold):
+        a, b = tokens(pred), tokens(gold)
+        shared = sum((Counter(a) & Counter(b)).values())
+        return 2 * shared / (len(a) + len(b)) if shared else 0.0
+
+    category = q["category"]
+    if category == 5:
+        return float(any(s in reply.lower() for s in ("no information available", "not mentioned")))
+    gold = str(q.get("answer", ""))
+    if category == 3:
+        gold = gold.split(";")[0].strip()
+    if category == 1:
+        return mean(
+            max(f1(p.strip(), g.strip()) for p in reply.split(",")) for g in gold.split(",")
+        )
+    return f1(reply, gold)
+
+
+def read_turn_ids(graph, trace, turn_ranges):
+    """Only verified source reads count. Match full or overlapping utterances by coordinates."""
+    seen, full = set(), set()
+    for observation in trace.observations.values():
+        if observation["tool"] != "read_source":
+            continue
+        for span in observation["spans"]:
+            entry = provenance.verified_span(graph.store, span)
+            if not entry:
+                raise ValueError("Unverifiable source span")
+            source, url, _, coords, _, pos, excerpt = entry
+            if coords == "chunk":
+                rows = graph.store.rows("SELECT pos FROM source_locations WHERE source=?", source)
+                if not rows:
+                    continue
+                pos += rows[0][0]
+            end = pos + len(excerpt)
+            for key, a, b in turn_ranges.get(url, ()):
+                if pos < b and end > a:
+                    seen.add(key)
+                if pos <= a and end >= b:
+                    full.add(key)
+    return sorted(seen), sorted(full)
+
+
+def ranges_for_turns(docs):
+    result = {}
+    for doc, body, turns in docs:
+        pos = 0
+        entries = []
+        for turn in turns:
+            start = body.index(turn.text, pos)
+            end = start + len(turn.text)
+            entries.append((turn.dia_id, start, end))
+            pos = body.index("\n", end) + 1 if "\n" in body[end:] else len(body)
+        result[doc] = entries
+    return result
+
+
+def summarize(rows):
+    def stats(items):
+        if not items:
+            return {}
+        scored = [r for r in items if r["category"] != 5 and r["gold_turns"]]
+        return dict(
+            n=len(items),
+            official_score=mean(r["score"] for r in items),
+            average_tokens=mean(r["tokens"] for r in items),
+            average_seconds=mean(r["seconds"] for r in items),
+            evidence_n=len(scored),
+            evidence_recall=mean(
+                len(set(r["gold_turns"]) & set(r["read_turns"])) / len(set(r["gold_turns"]))
+                for r in scored
+            )
+            if scored
+            else None,
+            all_evidence_read=mean(set(r["gold_turns"]) <= set(r["read_turns"]) for r in scored)
+            if scored
+            else None,
+        )
+
+    return {
+        "overall": stats(rows),
+        "categories": {str(c): stats([r for r in rows if r["category"] == c]) for c in range(1, 6)},
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("folder", type=Path)
+    p.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    p.add_argument("--sample", default="conv-26")
+    p.add_argument("--count", type=int)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--build-workers", type=int, default=8)
+    p.add_argument("--chunk", type=int, default=1400)
+    p.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
+    p.add_argument("--base-url", default="https://www.moyu.cn/v1")
+    p.add_argument("--window", type=int, default=50000)
+    p.add_argument("--cap", type=int, default=12_000_000)
+    p.add_argument("--resume", action="store_true")
+    args = p.parse_args()
+    if not os.environ.get("MCS_API_KEY"):
+        import getpass
+
+        os.environ["MCS_API_KEY"] = getpass.getpass("MCS API key: ")
+    raw = args.data.read_bytes()
+    dataset = json.loads(raw)
+    record = next(r for r in dataset if r["sample_id"] == args.sample)
+    docs = list(sessions(record))
+    selected = select_questions(record, args.count, args.seed)
+    args.folder.mkdir(parents=True, exist_ok=True)
+    config = dict(
+        data_sha=hashlib.sha256(raw).hexdigest(),
+        sample=args.sample,
+        ids=[i for i, _ in selected],
+        model=args.model,
+        base_url=args.base_url,
+        window=args.window,
+        chunk=args.chunk,
+        code=code_fingerprint(),
+        runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        caption="original blip_caption",
+        query="default native agent",
+    )
+    cp = args.folder / "config.json"
+    if cp.exists():
+        if not args.resume or read(cp) != config:
+            raise ValueError("Resume needs identical configuration/code/data")
+    else:
+        write(cp, config)
+    model = CappedModel(args)
+    meter = CachedMeter(Embedding(timeout=60))
+    if meter.encode(["health"]).shape != (1, 1024):
+        raise ValueError("Expected BGE-M3 embedding service")
+    agent = create_agent(
+        str(args.folder / "graph.db"),
+        llm=model,
+        embedding=meter,
+        budget=RequestBudget(window=args.window, strict=False, output=8192),
+        allow_learn=False,
+    )
+    graph = agent.memory
+    progress_file = args.folder / "progress.json"
+
+    def progress(state):
+        write(progress_file, state)
+        print(state, flush=True)
+
+    try:
+        if not (args.folder / "build.json").exists():
+            result = graph.ingest_documents(
+                [(name, text) for name, text, _ in docs],
+                checkpoint=args.folder / "build",
+                chunk_chars=args.chunk,
+                workers=args.build_workers,
+                resolve_workers=4,
+                progress=lambda state: progress({"phase": "build", **state}),
+            )
+            for name, text, _ in docs:
+                actual = "".join(
+                    r[0]
+                    for r in graph.store.rows(
+                        "SELECT body FROM documents WHERE doc=? ORDER BY cast(chunk AS INTEGER)",
+                        name,
+                    )
+                )
+                if actual != text:
+                    raise ValueError(f"Incomplete source {name}")
+            write(
+                args.folder / "build.json",
+                dict(
+                    result=result,
+                    usage=dict(model.counts),
+                    graph=graph.graph_summary(),
+                    vector_errors=meter.errors,
+                ),
+            )
+        turns = ranges_for_turns(docs)
+        rows = {}
+        for i, q in selected:
+            f = args.folder / f"q-{i}.json"
+            if f.exists():
+                r = read(f)
+                if r["question"] != q["question"]:
+                    raise ValueError("Cached question mismatch")
+                rows[i] = r
+
+        def query_one(i, q):
+            local = copy.copy(agent)
+            traces = []
+            local.on_trace = traces.append
+            start = time.monotonic()
+            reply = local.chat(q["question"])
+            if (
+                model.blocked
+                or not traces
+                or not traces[-1].llm_calls
+                or traces[-1].total_tokens is None
+            ):
+                raise RuntimeError("Missing complete model usage or budget exhausted")
+            trace = traces[-1]
+            if trace.termination == "error":
+                raise RuntimeError("Query error")
+            actual, full = read_turn_ids(graph, trace, turns)
+            row = dict(
+                id=i,
+                question=q["question"],
+                category=q["category"],
+                reply=reply,
+                score=official_score(reply, q),
+                gold_turns=q.get("evidence", []),
+                read_turns=actual,
+                full_turns=full,
+                tokens=trace.total_tokens,
+                seconds=time.monotonic() - start,
+                termination=trace.termination,
+                observations=trace.observations,
+                used_refs=trace.used_refs,
+                tools=[t.tool_name for t in trace.tool_calls],
+            )
+            write(args.folder / f"q-{i}.json", row)
+            return i, row
+
+        progress(dict(phase="query", completed=len(rows), total=len(selected)))
+        with ThreadPoolExecutor(args.workers) as pool:
+            futures = [pool.submit(query_one, i, q) for i, q in selected if i not in rows]
+            for f in as_completed(futures):
+                i, row = f.result()
+                rows[i] = row
+                progress(
+                    dict(
+                        phase="query",
+                        completed=len(rows),
+                        total=len(selected),
+                        charged=model.counts["charged"],
+                    )
+                )
+        report = dict(
+            **summarize(list(rows.values())),
+            usage=dict(model.counts),
+            build=read(args.folder / "build.json"),
+            vector_errors=meter.errors,
+        )
+        write(args.folder / "report.json", report)
+        progress(dict(phase="complete", completed=len(rows), total=len(selected), report=report))
+    finally:
+        graph.shutdown()
+
+
+if __name__ == "__main__":
+    main()
