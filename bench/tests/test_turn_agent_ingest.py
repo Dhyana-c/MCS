@@ -179,6 +179,89 @@ def test_turn_agent_prevents_merge_name_pollution_and_self_corrects():
                 ],
             },
         )
-        assert bad_ev is None and any("not a temporal expression" in e for e in ev_errs)
+        assert bad_ev is None and any("not a concise temporal expression" in e for e in ev_errs)
+    finally:
+        g.shutdown()
+
+
+def test_turn_agent_forces_commit_on_final_step_and_rejects_clause_time():
+    g = Graph(":memory:")
+    try:
+        turn0 = "[1:00 pm on 2 May, 2023] Speaker P1 (Alice): It so fun! See you.\n"
+        original, doc_key = provenance.manifest(g.store, turn0, "s1", REALITY, None, [turn0])
+        seen_tool_lists = []
+
+        class SearchThenCommit:
+            def chat(self, messages, tools):
+                seen_tool_lists.append([t["function"]["name"] for t in tools])
+                if len(seen_tool_lists) == 1:
+                    return _resp(
+                        [
+                            {
+                                "id": "s1",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": '{"query":"Alice"}'},
+                            }
+                        ]
+                    )
+                return _resp(
+                    [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "commit_turn",
+                                "arguments": json.dumps(
+                                    {
+                                        "entities": [],
+                                        "new_aliases": [],
+                                        "facts": [],
+                                        "events": [],
+                                        "skip_reason": "greeting",
+                                    }
+                                ),
+                            },
+                        }
+                    ]
+                )
+
+        rec = run_turn_agent(
+            g,
+            SearchThenCommit(),
+            "P1=Alice",
+            [],
+            turn0,
+            "s1",
+            doc_key,
+            "0",
+            (original, 0),
+            known_participants=[{"participant_label": "P1", "name": "Alice", "existing_id": "E1"}],
+            max_steps=2,
+        )
+        assert rec["termination"] == "committed"
+        assert seen_tool_lists[1] == ["commit_turn"]
+
+        bad_ev, errs = validate_and_commit_turn(
+            g,
+            doc_key,
+            "1",
+            turn0,
+            (original, 0),
+            {
+                "entities": [{"local_id": "a", "name": "Alice", "quote": "Alice"}],
+                "new_aliases": [],
+                "facts": [],
+                "events": [
+                    {
+                        "text": "Alice had fun.",
+                        "refs": ["a"],
+                        "quote": "It so fun!",
+                        "time": "It so fun!",
+                        "date": None,
+                    }
+                ],
+            },
+        )
+        assert bad_ev is None and any("concise temporal expression" in e for e in errs)
     finally:
         g.shutdown()

@@ -60,7 +60,8 @@ TURN_SYSTEM = (
     "(search, associate, events_for, read_source, timeline) BEFORE writing so you reuse "
     "existing entity IDs (E...) instead of creating duplicates. "
     "Step 2: Call commit_turn exactly once with grounded claims extracted ONLY from current_turn:\n"
-    "- entities: reuse an existing entity by setting existing_id (E...), OR create a new one "
+    "- entities: reuse an existing entity by setting existing_id (E...) — always reuse IDs listed "
+    "in known_participants when that participant appears — OR create a new one "
     "with local_id (e.g. 'a'), name, description, and verbatim quote from current_turn. "
     "Never put aliases inside entities.\n"
     "- new_aliases: only explicit, stable alternate names/nicknames/abbreviations/IDs referring "
@@ -68,8 +69,9 @@ TURN_SYSTEM = (
     "vocative/nickname spoken to the listener to the speaker; never use pronouns (he/she/they), "
     "determiner/generic phrases ('the event', 'that painting', 'these kids', 'my fam', 'people'), "
     "role/possessive descriptions ('X's friend', 'their brother'), or substrings of the canonical name.\n"
-    "- facts: timeless/state propositions with >=2 distinct refs (existing_id or local_id); "
-    "replace pronouns in text with clear names; quote must be verbatim in current_turn.\n"
+    "- facts: timeless/state propositions with AT LEAST 2 DISTINCT refs (e.g., [person_id, topic_or_object_id]); "
+    "never submit a 1-ref fact — declare a concrete activity/object/place/concept entity for the second endpoint. "
+    "Replace pronouns in text with clear names; quote must be verbatim in current_turn.\n"
     "- events: dated/timed occurrences with verbatim quote in current_turn. `time` MUST be an "
     "actual temporal expression inside `quote` (e.g., 'yesterday', 'last week', 'Last Friday', "
     "'last year', 'ten years ago', a month/year/date) — NEVER a subject, person, noun phrase, "
@@ -199,7 +201,12 @@ TURN_TOOLS = [
                             "type": "object",
                             "properties": {
                                 "text": {"type": "string"},
-                                "refs": {"type": "array", "items": {"type": "string"}},
+                                "refs": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "minItems": 2,
+                                    "description": "At least 2 distinct entity IDs (existing E... or local_id).",
+                                },
                                 "quote": {"type": "string"},
                             },
                             "required": ["text", "refs", "quote"],
@@ -464,9 +471,14 @@ def validate_and_commit_turn(
             errors.append(f"events[{i}]: time {t_raw!r} must appear verbatim inside event quote.")
             continue
         entity_names_in_turn = {norm(spec["name"]) for spec in ref_to_spec.values()}
-        if norm(t_raw) in GENERIC_ALIAS_BLOCKLIST or norm(t_raw) in entity_names_in_turn:
+        if (
+            len(t_raw) > 40
+            or any(ch in t_raw for ch in ("!", "?", "\n"))
+            or norm(t_raw) in GENERIC_ALIAS_BLOCKLIST
+            or norm(t_raw) in entity_names_in_turn
+        ):
             errors.append(
-                f"events[{i}]: time {t_raw!r} is not a temporal expression (matches pronoun or entity name)."
+                f"events[{i}]: time {t_raw!r} is not a concise temporal expression."
             )
             continue
         try:
@@ -599,13 +611,15 @@ def run_turn_agent(
     chunk_idx: str,
     location: tuple[str, int],
     *,
-    max_steps: int = 5,
+    known_participants: list[dict] | None = None,
+    max_steps: int = 7,
 ) -> dict:
     """Run one bounded query-before-write Agent loop for a single dialogue turn."""
     payload = {
         "session": doc_name,
         "turn_index": int(chunk_idx),
         "participants_roster": roster,
+        "known_participants": known_participants or [],
         "prev_turns_readonly": prev_turns,
         "current_turn": turn_text,
     }
@@ -613,6 +627,7 @@ def run_turn_agent(
         {"role": "system", "content": TURN_SYSTEM},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
+    commit_only_tools = [t for t in TURN_TOOLS if t["function"]["name"] == "commit_turn"]
     tool_counts: Counter[str] = Counter()
     validation_retries = 0
     error_samples: list[list[str]] = []
@@ -623,7 +638,15 @@ def run_turn_agent(
 
     for _ in range(max_steps):
         steps_used += 1
-        assistant = model.chat(messages, TURN_TOOLS)
+        is_final = steps_used == max_steps
+        if is_final:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "FINAL STEP: Stop searching and call commit_turn now with grounded claims (or empty arrays + skip_reason).",
+                }
+            )
+        assistant = model.chat(messages, commit_only_tools if is_final else TURN_TOOLS)
         usage = assistant.trace.token_usage if assistant.trace else None
         if usage:
             tokens += (usage.prompt_tokens or 0) + (usage.completion_tokens or 0)
@@ -709,7 +732,7 @@ def main():
     p.add_argument("folder", type=Path)
     p.add_argument("--data", type=Path, default=DEFAULT_DATA)
     p.add_argument("--sample", default="conv-26")
-    p.add_argument("--max-sessions", type=int, default=4)
+    p.add_argument("--max-sessions", type=int, default=None, help="Limit sessions (default: all).")
     p.add_argument("--max-turns", type=int)
     p.add_argument(
         "--window-turns",
@@ -811,6 +834,7 @@ def run(args):
     started = time.monotonic()
     try:
         manifests: dict[str, tuple[str, str]] = {}
+        participant_ids: dict[str, str] = {}
         for pos, (doc_name, chunk_idx, block, offset, start_t, end_t) in enumerate(jobs):
             if doc_name not in manifests:
                 parts = session_window_texts[doc_name]
@@ -823,6 +847,10 @@ def run(args):
                 ln.strip()
                 for ln in session_turn_lines[doc_name][max(0, start_t - args.prev_window) : start_t]
             ]
+            known = [
+                {"participant_label": identities[name], "name": name, "existing_id": eid}
+                for name, eid in participant_ids.items()
+            ]
             rec = run_turn_agent(
                 graph,
                 model,
@@ -833,8 +861,20 @@ def run(args):
                 doc_key,
                 chunk_idx,
                 (original, offset),
+                known_participants=known,
                 max_steps=args.max_steps,
             )
+            # Track first created canonical entity per conversation participant (generic metadata).
+            for speaker_name in identities:
+                if speaker_name in participant_ids:
+                    continue
+                row = graph.store.rows(
+                    "SELECT id FROM nodes WHERE universe=? AND kind='entity' AND lower(name)=? ORDER BY rowid LIMIT 1",
+                    REALITY,
+                    speaker_name.casefold(),
+                )
+                if row:
+                    participant_ids[speaker_name] = row[0][0]
             rec["turn_span"] = [start_t, end_t]
             if graph.index.encoder:
                 graph.index.refresh(16)
