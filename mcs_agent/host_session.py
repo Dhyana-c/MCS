@@ -149,9 +149,10 @@ class HostSessionManager:
                 ),
             }
             if name == "learn" and self._learn_driver is not None:
+                schema["function"]["parameters"]["required"] = []
                 schema["function"]["description"] = (
                     "宿主驱动四阶段增量写入：首次只传 text 获取当前分块抽取要求；"
-                    "随后携带返回的 task_id、step_id 和 response 依次完成 extract → "
+                    "续传时不要传 text，改传返回的 task_id、step_id 和 response 依次完成 extract → "
                     "可选 resolve_entities → 可选 resolve_facts → 自动提交。"
                     "禁止写入密钥/凭据或倾倒整段聊天记录；不确定时省略候选以保持区分。"
                 )
@@ -302,6 +303,15 @@ class HostSessionManager:
                 if result.get("status") in {"committed", "duplicate"}:
                     entry.state.cache.clear()
                 result.setdefault("task_id", entry.task_id)
+                if _json_bytes(result) > self.max_output_bytes:
+                    return {
+                        "status": "error",
+                        "task_id": entry.task_id,
+                        "error": (
+                            f"[error] learn response exceeds max_output_bytes "
+                            f"({self.max_output_bytes} bytes); increase --max-output-bytes"
+                        ),
+                    }
                 return result
 
         # Strictly validate against exposed MCP schema (blocks universe/work_id/limit on associate).

@@ -330,7 +330,9 @@ class HostNativeMCPServer:
             budget=RequestBudget(strict=False),
         )
         self.ingest_sessions = (
-            IngestSessionManager(self.graph) if self.allow_learn else None
+            IngestSessionManager(self.graph, max_output_bytes=max_output_bytes)
+            if self.allow_learn
+            else None
         )
         self.sessions = HostSessionManager(
             self.graph,

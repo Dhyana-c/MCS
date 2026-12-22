@@ -340,3 +340,127 @@ async def test_stdio_allow_learn_offline_write_and_read(tmp_path: Path):
                 (await session.call_tool("search", {"query": "张三"})).content[0].text
             )
             assert found["status"] == "ok" and "星海科技" in found["content"]
+
+
+def test_step_ingest_handles_more_than_eight_shared_facts_without_stale_loop(tmp_path: Path):
+    g = Graph(tmp_path / "many_facts.db", llm=None, budget=RequestBudget(strict=False))
+    try:
+        mgr = IngestSessionManager(g)
+        for i in range(9):
+            text = f"张三在星海科技完成第{i}项工作。"
+            data = {
+                "entities": [
+                    {"id": "a", "name": "张三", "quote": "张三"},
+                    {"id": "b", "name": "星海科技", "quote": "星海科技"},
+                ],
+                "facts": [{"text": f"张三在星海科技完成第{i}项工作", "refs": ["a", "b"], "quote": text}],
+                "events": [],
+            }
+            done = _drive(
+                mgr,
+                f"t{i}",
+                text,
+                data,
+                pick=lambda step: (
+                    {"matches": {"a": "k0", "b": "k0"}}
+                    if step["action"] == "resolve_entities"
+                    else {"matches": {}}
+                ),
+            )
+            assert done["status"] == "committed", f"failed on fact {i}: {done}"
+        assert len(g.store.rows("SELECT id FROM nodes WHERE kind='fact'")) == 9
+
+        # 10th fact must see at most 8 displayed candidates and commit without false stale loop.
+        text10 = "张三在星海科技完成第9项工作。"
+        data10 = {
+            "entities": [
+                {"id": "a", "name": "张三", "quote": "张三"},
+                {"id": "b", "name": "星海科技", "quote": "星海科技"},
+            ],
+            "facts": [{"text": "张三在星海科技完成第9项工作", "refs": ["a", "b"], "quote": text10}],
+            "events": [],
+        }
+        s0 = mgr.handle("t9", {"text": text10})
+        s1 = mgr.handle("t9", {"step_id": s0["step_id"], "response": data10})
+        assert s1["action"] == "resolve_entities"
+        s2 = mgr.handle("t9", {"step_id": s1["step_id"], "response": {"matches": {"a": "k0", "b": "k0"}}})
+        assert s2["status"] == "pending" and s2["action"] == "resolve_facts"
+        assert len(s2["material"][0]["candidates"]) == 8
+        done10 = mgr.handle("t9", {"step_id": s2["step_id"], "response": {"matches": {}}})
+        assert done10["status"] == "committed"
+        assert len(g.store.rows("SELECT id FROM nodes WHERE kind='fact'")) == 10
+    finally:
+        g.shutdown()
+
+
+def test_step_ingest_freezes_entity_snapshot_against_concurrent_modification(tmp_path: Path):
+    g = Graph(tmp_path / "entity_mut.db", llm=None, budget=RequestBudget(strict=False))
+    try:
+        mgr = IngestSessionManager(g)
+        seed_text = "张三在星海科技任职。"
+        seed_data = {
+            "entities": [
+                {"id": "a", "name": "张三", "quote": "张三"},
+                {"id": "b", "name": "星海科技", "quote": "星海科技"},
+            ],
+            "facts": [{"text": "张三在星海科技任职", "refs": ["a", "b"], "quote": seed_text}],
+            "events": [],
+        }
+        assert _drive(mgr, "seed", seed_text, seed_data)["status"] == "committed"
+        co_id = g.store.rows("SELECT id FROM nodes WHERE name='星海科技'")[0][0]
+
+        text2 = "张三主导星海科技架构。"
+        data2 = {
+            "entities": [
+                {"id": "a", "name": "张三", "quote": "张三"},
+                {"id": "b", "name": "星海科技", "quote": "星海科技"},
+            ],
+            "facts": [{"text": "张三主导星海科技架构", "refs": ["a", "b"], "quote": text2}],
+            "events": [],
+        }
+        s0 = mgr.handle("t1", {"text": text2})
+        s1 = mgr.handle("t1", {"step_id": s0["step_id"], "response": data2})
+        assert s1["action"] == "resolve_entities"
+
+        # Mutate candidate entity content while host is deciding resolve_entities.
+        with g.store.write() as db:
+            db.execute("UPDATE nodes SET content='已变更的另一家公司' WHERE id=?", (co_id,))
+
+        # Must detect stale_entities immediately rather than overwriting the entity snapshot!
+        stale = mgr.handle(
+            "t1", {"step_id": s1["step_id"], "response": {"matches": {"a": "k0", "b": "k0"}}}
+        )
+        assert stale["status"] == "stale" and stale["action"] == "resolve_entities"
+    finally:
+        g.shutdown()
+
+
+def test_step_ingest_respects_max_output_bytes_and_learn_schema(tmp_path: Path):
+    db = tmp_path / "nested" / "sub" / "cap.db"
+    g = Graph(db, llm=None, budget=RequestBudget(strict=False))
+    try:
+        # Tight 2,048-byte limit must reject oversized extract cleanly within cap.
+        small_mgr = IngestSessionManager(g, max_output_bytes=2048)
+        hs_small = HostSessionManager(
+            g, allow_learn=True, max_output_bytes=2048, learn_driver=small_mgr.handle
+        )
+        assert hs_small.tool_specs["learn"]["function"]["parameters"]["required"] == []
+        long_text = "张三在星海科技工作。" * 200
+        out = hs_small.call_tool("learn", {"text": long_text})
+        assert out["status"] in ("error", "rejected")
+        assert len(json.dumps(out, ensure_ascii=False).encode("utf-8")) <= 2048
+
+        # Continuation call without `text` is accepted at schema level (not rejected for missing text).
+        missing_both = hs_small.call_tool("learn", {})
+        assert missing_both["status"] in ("error", "rejected")
+
+        # 8,192-byte limit auto-chunks long text so extract response fits strictly <= 8192 bytes.
+        med_mgr = IngestSessionManager(g, max_output_bytes=8192)
+        hs_med = HostSessionManager(
+            g, allow_learn=True, max_output_bytes=8192, learn_driver=med_mgr.handle
+        )
+        out2 = hs_med.call_tool("learn", {"text": long_text})
+        assert out2["status"] == "pending" and out2["action"] == "extract"
+        assert len(json.dumps(out2, ensure_ascii=False).encode("utf-8")) <= 8192
+    finally:
+        g.shutdown()

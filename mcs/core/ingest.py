@@ -273,23 +273,27 @@ class Writer:
                 continue
         return selected
 
-    def entity_groups(self, data, universe, anchored=None):
+    def entity_groups(self, data, universe, anchored=None, *, return_observed=False):
         """Build entity disambiguation groups from aliases and dense vector candidates."""
         items = [i for i in data["entities"] if i["id"] not in (anchored or {})]
         groups = []
+        observed = {}
         dense = self.index.candidates(
             [i["name"] + " " + i["quote"] for i in items], universe, "entity", 5
         )
         for item, similar in zip(items, dense, strict=True):
             keys = {}
             for name in [item["name"], *item.get("aliases", [])]:
+                if not name.strip():
+                    continue
                 for r in self.store.rows(
-                    "SELECT entity FROM aliases WHERE universe=? AND name=? LIMIT 8",
+                    "SELECT entity FROM aliases WHERE universe=? AND name=?",
                     universe,
                     norm(name),
                 ):
                     keys[r[0]] = None
             keys.update({k: None for k, score in similar if score >= 0.65})
+            observed[item["id"]] = sorted(keys)
             if keys:
                 candidates = {}
                 for key in list(keys)[:8]:
@@ -304,11 +308,12 @@ class Writer:
                         quote[0][0][:200] if quote else "",
                     ]
                 groups.append({"id": item["id"], "item": item, "candidates": candidates})
-        return groups
+        return (groups, observed) if return_observed else groups
 
-    def fact_groups(self, data, universe, matched):
+    def fact_groups(self, data, universe, matched, *, return_observed=False):
         """Build fact deduplication groups for identical resolved participant sets."""
         groups = []
+        observed = {}
         # Require identical participant sets even for a model-approved paraphrase.
         for i, f in enumerate(data["facts"]):
             if not f["refs"] or any(k not in matched for k in f["refs"]):
@@ -331,19 +336,22 @@ class Writer:
                 WHERE f.entity IN ({slots})
                 GROUP BY n.id HAVING count(*)=? AND
                 (SELECT count(*) FROM fact_entities WHERE fact=n.id)=?
-                ORDER BY n.id LIMIT 64""",
+                ORDER BY n.id""",
                 *refs,
                 len(refs),
                 len(refs),
             )
             if same:
                 pool = {row[0]: row[1] for row in same}
+                observed[str(i)] = sorted(pool)
                 ranked = self.index.candidates([f["text"]], universe, "fact", 16)[0]
                 order = dict.fromkeys([key for key, _ in ranked if key in pool] + list(pool))
                 candidates = {key: pool[key] for key in list(order)[:8]}
+            else:
+                observed[str(i)] = []
             if candidates:
                 groups.append({"id": str(i), "item": f["text"], "candidates": candidates})
-        return groups
+        return (groups, observed) if return_observed else groups
 
     def resolve(self, data, universe, anchored=None):
         e_groups = self.entity_groups(data, universe, anchored)
@@ -352,8 +360,8 @@ class Writer:
         facts = self.choose(f_groups)
         return matched, facts
 
-    def candidate_snapshot(self, entity_groups, fact_groups):
-        """Capture row fingerprints for every candidate offered to a decision step."""
+    def entity_snapshot(self, entity_groups, observed_entities=None):
+        """Freeze row fingerprints and pre-truncation candidate sets for entities."""
         entity_fp = {}
         for g in entity_groups:
             for key in g["candidates"]:
@@ -365,6 +373,13 @@ class Writer:
                     r[0] for r in self.store.rows("SELECT name FROM aliases WHERE entity=?", key)
                 )
                 entity_fp[key] = [rows[0][0], rows[0][1], aliases]
+        snap = {"entities": entity_fp}
+        if observed_entities is not None:
+            snap["observed_entities"] = {k: sorted(v) for k, v in observed_entities.items()}
+        return snap
+
+    def fact_snapshot(self, fact_groups, observed_facts=None):
+        """Freeze row fingerprints and pre-truncation candidate sets for facts."""
         fact_fp = {}
         for g in fact_groups:
             for key in g["candidates"]:
@@ -376,7 +391,17 @@ class Writer:
                     r[0] for r in self.store.rows("SELECT entity FROM fact_entities WHERE fact=?", key)
                 )
                 fact_fp[key] = [rows[0][0], refs]
-        return {"entities": entity_fp, "facts": fact_fp}
+        snap = {"facts": fact_fp}
+        if observed_facts is not None:
+            snap["observed_facts"] = {k: sorted(v) for k, v in observed_facts.items()}
+        return snap
+
+    def candidate_snapshot(self, entity_groups, fact_groups, observed_entities=None, observed_facts=None):
+        """Capture row fingerprints for every candidate offered to a decision step."""
+        return {
+            **self.entity_snapshot(entity_groups, observed_entities),
+            **self.fact_snapshot(fact_groups, observed_facts),
+        }
 
     def check_pre_commit(
         self,
@@ -392,8 +417,9 @@ class Writer:
         snapshot,
         *,
         anchored=None,
+        check_facts=True,
     ):
-        """Verify source state, offered candidate fingerprints, and phantom new candidates."""
+        """Verify source state, frozen candidate fingerprints, and phantom new candidates."""
         existing = db.execute(
             """SELECT id,hash,EXISTS(SELECT 1 FROM unextracted WHERE source=documents.id)
             FROM documents WHERE universe=? AND doc=? AND chunk=?""",
@@ -405,7 +431,7 @@ class Writer:
             if not existing[2]:
                 return "duplicate", existing[0]
 
-        # 1. Fingerprint check for previously offered candidates.
+        # 1. Fingerprint check for frozen entity candidates.
         for key, expected in snapshot.get("entities", {}).items():
             row = db.execute("SELECT name,content FROM nodes WHERE id=?", (key,)).fetchone()
             if row is None:
@@ -418,6 +444,48 @@ class Writer:
             if [row[0], row[1], aliases] != expected:
                 return "stale_entities", None
 
+        # 2. Phantom new-candidate check for entities against pre-truncation observed set.
+        observed_e = snapshot.get("observed_entities")
+        offered_e = {g["id"]: set(g["candidates"]) for g in entity_groups}
+        anchored_ids = set(anchored or ())
+        for item in data["entities"]:
+            if item["id"] in anchored_ids:
+                continue
+            seen = (
+                set(observed_e.get(item["id"], ()))
+                if observed_e is not None
+                else offered_e.get(item["id"], set())
+            )
+            found = set()
+            for name in [item["name"], *item.get("aliases", [])]:
+                if not name.strip():
+                    continue
+                for r in db.execute(
+                    "SELECT entity FROM aliases WHERE universe=? AND name=?",
+                    (universe, norm(name)),
+                ):
+                    found.add(r[0])
+            if found - seen:
+                return "stale_entities", None
+
+        if self.index.encoder:
+            items = [i for i in data["entities"] if i["id"] not in anchored_ids]
+            dense = self.index.candidates(
+                [i["name"] + " " + i["quote"] for i in items], universe, "entity", 5
+            )
+            for item, similar in zip(items, dense, strict=True):
+                seen = (
+                    set(observed_e.get(item["id"], ()))
+                    if observed_e is not None
+                    else offered_e.get(item["id"], set())
+                )
+                if {k for k, score in similar if score >= 0.65} - seen:
+                    return "stale_entities", None
+
+        if not check_facts:
+            return None, existing[0] if existing else None
+
+        # 3. Fingerprint check for frozen fact candidates.
         for key, expected in snapshot.get("facts", {}).items():
             row = db.execute("SELECT content FROM nodes WHERE id=?", (key,)).fetchone()
             if row is None:
@@ -430,37 +498,9 @@ class Writer:
             if [row[0], refs] != expected:
                 return "stale_facts", None
 
-        # 2. Phantom new-candidate check (catches concurrent A/B both seeing empty candidates).
-        offered_e = {g["id"]: set(g["candidates"]) for g in entity_groups}
-        anchored_ids = set(anchored or ())
-        for item in data["entities"]:
-            if item["id"] in anchored_ids:
-                continue
-            seen = offered_e.get(item["id"], set())
-            found = set()
-            for name in [item["name"], *item.get("aliases", [])]:
-                if not name.strip():
-                    continue
-                for r in db.execute(
-                    "SELECT entity FROM aliases WHERE universe=? AND name=? LIMIT 8",
-                    (universe, norm(name)),
-                ):
-                    found.add(r[0])
-            if found - seen:
-                return "stale_entities", None
-
-        # Also check dense vector candidates if an encoder is configured (outside SQLite write? No, read-only lookup).
-        if self.index.encoder:
-            items = [i for i in data["entities"] if i["id"] not in anchored_ids]
-            dense = self.index.candidates(
-                [i["name"] + " " + i["quote"] for i in items], universe, "entity", 5
-            )
-            for item, similar in zip(items, dense, strict=True):
-                seen = offered_e.get(item["id"], set())
-                new_dense = {k for k, score in similar if score >= 0.65} - seen
-                if new_dense:
-                    return "stale_entities", None
-
+        # 4. Phantom new-candidate check for facts against FULL pre-truncation pool
+        #    (prevents infinite stale loops once two entities share > 8 facts).
+        observed_f = snapshot.get("observed_facts")
         offered_f = {g["id"]: set(g["candidates"]) for g in fact_groups}
         for i, f in enumerate(data["facts"]):
             if not f["refs"] or any(k not in matched for k in f["refs"]):
@@ -482,11 +522,16 @@ class Writer:
                     WHERE fe.entity IN ({slots})
                     GROUP BY n.id HAVING count(*)=? AND
                     (SELECT count(*) FROM fact_entities WHERE fact=n.id)=?
-                    ORDER BY n.id LIMIT 64""",
+                    ORDER BY n.id""",
                     (*refs, len(refs), len(refs)),
                 )
             }
-            if found_facts - offered_f.get(str(i), set()):
+            seen_f = (
+                set(observed_f.get(str(i), ()))
+                if observed_f is not None
+                else offered_f.get(str(i), set())
+            )
+            if found_facts - seen_f:
                 return "stale_facts", None
 
         return None, existing[0] if existing else None

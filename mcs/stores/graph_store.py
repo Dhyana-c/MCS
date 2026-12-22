@@ -157,6 +157,8 @@ class Store:
                 self.db.close()
                 raise
             return
+        if path and str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=10)
         self.db.row_factory = sqlite3.Row
         try:

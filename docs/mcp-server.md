@@ -25,9 +25,10 @@ pip install -e ".[mcp]"   # 或 pip install "mcs-core[mcp]"
 # 预览将要写入的文件与配置（不落盘）
 mcs install-host --host claude --dry-run
 
-# 为 Claude Code 或 Codex 安装（默认只读，数据库位于项目外 ~/.mcs/projects/<hash>/memory.db）
+# 为 Claude Code 或 Codex 安装（默认只读，数据库位于项目外 ~/.mcs/projects/<hash>/memory.db；首次安装会自动初始化空原生库）
 mcs install-host --host claude
 mcs install-host --host codex --allow-learn --allow-revise
+# 注：Codex 配置写入项目级 .codex/config.toml（多项目互不冲突），请在 Codex 中将项目标为可信目录。
 
 # 卸载（仅移除由 MCS 写入且内容匹配的条目，保留其他 MCP 服务）
 mcs install-host --host claude --uninstall

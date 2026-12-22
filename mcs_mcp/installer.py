@@ -145,6 +145,7 @@ def _plan_claude(
 
 
 def _plan_codex(
+    project_dir: Path,
     home_dir: Path,
     entry: dict[str, Any],
     *,
@@ -152,7 +153,8 @@ def _plan_codex(
 ) -> tuple[list[str], list[tuple[str, Path, str | None]]]:
     actions: list[str] = []
     writes: list[tuple[str, Path, str | None]] = []
-    config_file = home_dir / ".codex" / "config.toml"
+    # Use project-scoped .codex/config.toml so multiple projects do not conflict globally.
+    config_file = project_dir / ".codex" / "config.toml"
     skill_file = home_dir / ".codex" / "skills" / SKILL_NAME / "SKILL.md"
 
     text = config_file.read_text(encoding="utf-8") if config_file.is_file() else ""
@@ -228,16 +230,32 @@ def install_host(
     actions: list[str] = []
     writes: list[tuple[str, Path, str | None]] = []
     targets = ("claude", "codex") if host == "both" else (host,)
+    init_db = not uninstall and not db.exists()
+    if init_db:
+        actions.append(
+            f"would initialize empty native database {db}"
+            if dry_run
+            else f"initialize empty native database {db}"
+        )
     if "claude" in targets:
         a, w = _plan_claude(project, home, entry, uninstall=uninstall)
         actions.extend(a)
         writes.extend(w)
     if "codex" in targets:
-        a, w = _plan_codex(home, entry, uninstall=uninstall)
+        a, w = _plan_codex(project, home, entry, uninstall=uninstall)
         actions.extend(a)
         writes.extend(w)
+        if not uninstall:
+            warnings.append(
+                f"Mark {project} as a trusted project in Codex so .codex/config.toml is loaded."
+            )
 
     if not dry_run:
+        if init_db:
+            from mcs.core.graph import Graph
+            from mcs.core.request_budget import RequestBudget
+
+            Graph(db, llm=None, readonly=False, budget=RequestBudget(strict=False)).shutdown()
         for op, path, content in writes:
             if op == "write" and content is not None:
                 path.parent.mkdir(parents=True, exist_ok=True)

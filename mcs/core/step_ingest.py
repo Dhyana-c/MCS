@@ -130,6 +130,8 @@ class _ChunkSession:
     fact_allow: dict[str, dict[str, str]] = field(default_factory=dict)
     matched_facts: dict[str, str] = field(default_factory=dict)
     snapshot: dict[str, Any] = field(default_factory=dict)
+    entity_snapshot: dict[str, Any] = field(default_factory=dict)
+    fact_snapshot: dict[str, Any] = field(default_factory=dict)
     committed: list[dict[str, Any]] = field(default_factory=list)
     completed_steps: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_used: float = 0.0
@@ -164,6 +166,7 @@ class IngestSessionManager:
         max_text_bytes: int = 200_000,
         max_extract_attempts: int = 2,
         max_stale_retries: int = 3,
+        max_output_bytes: int | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.graph = graph
@@ -173,6 +176,7 @@ class IngestSessionManager:
         self.max_text_bytes = max(256, int(max_text_bytes))
         self.max_extract_attempts = max(1, int(max_extract_attempts))
         self.max_stale_retries = max(1, int(max_stale_retries))
+        self.max_output_bytes = int(max_output_bytes) if max_output_bytes is not None else None
         self._clock = clock
         self._lock = threading.Lock()
         self._sessions: dict[str, _ChunkSession] = {}
@@ -258,6 +262,28 @@ class IngestSessionManager:
             }
         return self._start(task_id, text, now)
 
+    def _effective_chunk_chars(self) -> int:
+        if self.max_output_bytes is None:
+            return self.chunk_chars
+        base = {
+            "status": "pending",
+            "task_id": "x" * 24,
+            "step_id": "x" * 16,
+            "action": "extract",
+            "chunk_index": 999,
+            "total_chunks": 999,
+            "instructions": EXTRACT,
+            "material": EXTRACT_RETRY,
+            "schema": EXTRACT_SCHEMA,
+            "retry_reason": "x" * 120,
+        }
+        overhead = len(json.dumps(base, ensure_ascii=False).encode("utf-8")) + 256
+        room = self.max_output_bytes - overhead
+        if room < 64:
+            return 0
+        # Account for worst-case 3-byte UTF-8 CJK chars + JSON escaping headroom.
+        return max(16, min(self.chunk_chars, room // 4))
+
     def _start(self, task_id: str, text: str, now: float) -> dict[str, Any]:
         # Compute stable chunk layout without writing to SQLite before chunk 0 commits.
         universe = REALITY
@@ -271,7 +297,17 @@ class IngestSessionManager:
                     parts.append(text[pos : pos + length])
                     pos += length
             else:
-                parts = list(ranges(text, self.chunk_chars))
+                eff = self._effective_chunk_chars()
+                if eff <= 0:
+                    return {
+                        "status": "rejected",
+                        "task_id": task_id,
+                        "error": (
+                            f"[error] extract step exceeds max_output_bytes ({self.max_output_bytes}); "
+                            "increase --max-output-bytes (recommended >= 8192 for learn)"
+                        ),
+                    }
+                parts = list(ranges(text, eff))
             record = provenance.prepare_manifest(text, None, universe, None, parts)
 
         session = _ChunkSession(
@@ -334,6 +370,8 @@ class IngestSessionManager:
         session.fact_allow = {}
         session.matched_facts = {}
         session.snapshot = {}
+        session.entity_snapshot = {}
+        session.fact_snapshot = {}
         return self._extract_prompt(session, retry_error=None)
 
     def _extract_prompt(self, session: _ChunkSession, retry_error: str | None) -> dict[str, Any]:
@@ -406,10 +444,14 @@ class IngestSessionManager:
                 }
             session.data = response
             with self.graph.lock:
-                session.entity_groups = self.graph.writer.entity_groups(
-                    session.data, session.universe
+                session.entity_groups, obs_e = self.graph.writer.entity_groups(
+                    session.data, session.universe, return_observed=True
                 )
-                session.snapshot = self.graph.writer.candidate_snapshot(session.entity_groups, [])
+                session.entity_snapshot = self.graph.writer.entity_snapshot(
+                    session.entity_groups, obs_e
+                )
+                session.fact_snapshot = {}
+                session.snapshot = dict(session.entity_snapshot)
             if session.entity_groups:
                 out = self._issue_resolve_entities(session)
                 return self._finish_step(session, step_id, out)
@@ -427,6 +469,24 @@ class IngestSessionManager:
                     "action": "resolve_entities",
                     "error": f"[error] invalid entity resolution: {exc}",
                 }
+            # Immediately detect entity changes made while waiting for resolve_entities
+            # instead of overwriting the frozen baseline snapshot.
+            with self.graph.lock:
+                problem, _ = self.graph.writer.check_pre_commit(
+                    self.graph.store.db,
+                    session.universe,
+                    session.doc,
+                    str(session.chunk_index),
+                    session.current_sha,
+                    session.data,
+                    matched,
+                    session.entity_groups,
+                    [],
+                    session.entity_snapshot,
+                    check_facts=False,
+                )
+            if problem == "stale_entities":
+                return self._retry_stale(session, step_id, "stale_entities")
             session.matched_entities = matched
             return self._enter_fact_stage(session, step_id)
 
@@ -448,17 +508,52 @@ class IngestSessionManager:
 
     def _enter_fact_stage(self, session: _ChunkSession, step_id: str) -> dict[str, Any]:
         with self.graph.lock:
-            session.fact_groups = self.graph.writer.fact_groups(
-                session.data, session.universe, session.matched_entities
+            session.fact_groups, obs_f = self.graph.writer.fact_groups(
+                session.data, session.universe, session.matched_entities, return_observed=True
             )
-            session.snapshot = self.graph.writer.candidate_snapshot(
-                session.entity_groups, session.fact_groups
-            )
+            # Freeze facts separately; NEVER overwrite the frozen entity_snapshot from resolve_entities.
+            session.fact_snapshot = self.graph.writer.fact_snapshot(session.fact_groups, obs_f)
+            session.snapshot = {**session.entity_snapshot, **session.fact_snapshot}
         if session.fact_groups:
             out = self._issue_resolve_facts(session)
             return self._finish_step(session, step_id, out)
         session.matched_facts = {}
         return self._try_commit(session, step_id)
+
+    def _retry_stale(self, session: _ChunkSession, step_id: str, stale_kind: str) -> dict[str, Any]:
+        session.stale_retries += 1
+        if session.stale_retries > self.max_stale_retries:
+            self._cleanup_session(session.session_id)
+            return {
+                "status": "rejected",
+                "task_id": session.task_id,
+                "error": "[error] exceeded stale retry limit during concurrent writes",
+            }
+        with self.graph.lock:
+            if stale_kind == "stale_entities":
+                session.entity_groups, obs_e = self.graph.writer.entity_groups(
+                    session.data, session.universe, return_observed=True
+                )
+                session.matched_entities = {}
+                session.fact_groups = []
+                session.matched_facts = {}
+                session.entity_snapshot = self.graph.writer.entity_snapshot(
+                    session.entity_groups, obs_e
+                )
+                session.fact_snapshot = {}
+                session.snapshot = dict(session.entity_snapshot)
+                out = self._issue_resolve_entities(session, stale=True)
+            else:
+                session.fact_groups, obs_f = self.graph.writer.fact_groups(
+                    session.data, session.universe, session.matched_entities, return_observed=True
+                )
+                session.matched_facts = {}
+                session.fact_snapshot = self.graph.writer.fact_snapshot(
+                    session.fact_groups, obs_f
+                )
+                session.snapshot = {**session.entity_snapshot, **session.fact_snapshot}
+                out = self._issue_resolve_facts(session, stale=True)
+        return self._finish_step(session, step_id, out)
 
     def _try_commit(self, session: _ChunkSession, step_id: str) -> dict[str, Any]:
         body = session.current_body
@@ -512,36 +607,7 @@ class IngestSessionManager:
 
         stale_kind = commit_res.get("_stale")
         if stale_kind:
-            session.stale_retries += 1
-            if session.stale_retries > self.max_stale_retries:
-                self._cleanup_session(session.session_id)
-                return {
-                    "status": "rejected",
-                    "task_id": session.task_id,
-                    "error": "[error] exceeded stale retry limit during concurrent writes",
-                }
-            with self.graph.lock:
-                if stale_kind == "stale_entities":
-                    session.entity_groups = self.graph.writer.entity_groups(
-                        session.data, session.universe
-                    )
-                    session.matched_entities = {}
-                    session.fact_groups = []
-                    session.matched_facts = {}
-                    session.snapshot = self.graph.writer.candidate_snapshot(
-                        session.entity_groups, []
-                    )
-                    out = self._issue_resolve_entities(session, stale=True)
-                else:
-                    session.fact_groups = self.graph.writer.fact_groups(
-                        session.data, session.universe, session.matched_entities
-                    )
-                    session.matched_facts = {}
-                    session.snapshot = self.graph.writer.candidate_snapshot(
-                        session.entity_groups, session.fact_groups
-                    )
-                    out = self._issue_resolve_facts(session, stale=True)
-            return self._finish_step(session, step_id, out)
+            return self._retry_stale(session, step_id, stale_kind)
 
         session.committed.append(commit_res)
         session.chunk_index += 1
