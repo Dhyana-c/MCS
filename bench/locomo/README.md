@@ -143,3 +143,13 @@ python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-pl
 此命令从已完成的原回答开展格式整理对照，不重复查询。报告的单题累计 token 包含原查询加格式整理，当前运行使用量只统计格式整理调用。`--source-run` 则验证原有建库的语料、对话、模型、分块及产品代码指纹，复制图库后重跑查询。输出目录通过操作系统锁防止两个进程同时续跑。
 
 之前曾试验将短答案要求放入整轮 Agent 系统提示，发现检索行为发生变化，故该实验入口已退役。结果仍保存在各自的运行目录中，并在试点报告中单列。
+
+### 说话者身份预处理对照
+
+`--speaker-identity` 仅使用原始 conversation 中的 `speaker_a`、`speaker_b`、每轮 `speaker` 及对话编号。每个分块附相同的对话参与者清单（P1/P2 仅在当前对话有效），每轮发言标注稳定说话者编号。发言内提到的同名第三人保持原文，不自动绑定。时间、发言原文及已有图片描述保持不变；按完整发言划分块，通过现有 manifest 接口传给原生批量建图。不会读 QA 及证据标签来处理语料，Graph 和 Agent 的模型提示词与写入管线保持原版。
+
+```powershell
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-speaker --sample conv-26 --count 20 --workers 8 --build-workers 8 --cap 12000000 --speaker-identity
+```
+
+conv-26 原格式 67 块，保留身份信息及整轮边界后为 81 块（同为 1400 字符上限）。本次对照会同时受到身份元数据和分块边界变化的影响。比较同名实体的实际来源、数量、答案分数、证据回读和 Token 消耗，再决定是否值得继续优化。保持对照测试的原始图与结果完整，禁止跨两种预处理配置复用图库。

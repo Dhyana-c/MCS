@@ -90,3 +90,56 @@ def test_format_only_receives_question_and_answer():
         42,
     )
     assert json.loads(calls[0][1]["content"]) == {"question": "When?", "answer": "In 2022 [R1]."}
+
+
+def test_speaker_identity_preserves_utterances_and_scope():
+    raw = {
+        "sample_id": "conversation-1",
+        "conversation": {
+            "speaker_a": "Alice",
+            "speaker_b": "Bob",
+            "session_1_date_time": "1:00 pm on 2 May, 2023",
+            "session_1": [
+                {"speaker": "Alice", "text": "I met another Bob.", "dia_id": "D1:1"},
+                {"speaker": "Bob", "text": "I like cycling.", "dia_id": "D1:2"},
+            ],
+            "session_2_date_time": "1:00 pm on 3 May, 2023",
+            "session_2": [
+                {
+                    "speaker": "Bob",
+                    "text": "I painted a picture.",
+                    "dia_id": "D2:1",
+                    "blip_caption": "a boat",
+                },
+            ],
+        },
+    }
+    layouts = {}
+    docs = list(sessions(raw, speaker_identity=True, chunk_chars=155, layouts=layouts))
+    assert len(layouts["session_1"]) == 2
+    assert all(
+        part.startswith("Conversation conversation-1, participants P1=Alice, P2=Bob.\n")
+        and len(part) <= 155
+        for parts in layouts.values()
+        for part in parts
+    )
+    assert all(
+        "Conversation conversation-1, participants P1=Alice, P2=Bob." in body for _, body, _ in docs
+    )
+    assert "Speaker P1 (Alice): I met another Bob." in docs[0][1]
+    assert "Speaker P2 (Bob): I painted a picture. [shared image: a boat]" in docs[1][1]
+    positions = ranges_for_turns(docs)
+    for doc, body, turns in docs:
+        for (_, start, end), turn in zip(positions[doc], turns, strict=True):
+            assert body[start:end] == turn.text
+    from mcs.core import provenance
+    from mcs.stores.graph_store import REALITY
+
+    g = Graph(":memory:")
+    try:
+        for doc, body, _ in docs:
+            provenance.manifest(g.store, body, doc, REALITY, None, layouts[doc])
+            parts, _, _ = g._document_parts(body, doc, REALITY, 155, None)
+            assert parts == layouts[doc]
+    finally:
+        g.shutdown()

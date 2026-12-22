@@ -28,14 +28,46 @@ from bench.stress.admission import backup
 from mcs import Embedding, RequestBudget
 from mcs.core import provenance
 from mcs.core.checkpoint import read, write
+from mcs.stores.graph_store import REALITY
 from mcs_agent import create_agent
 
 DEFAULT_DATA = DATA_DIR / "locomo_repo" / "data" / "locomo10.json"
 
 
-def sessions(record):
+def speaker_parts(timestamp, turns, identities, roster, chunk_chars):
+    """Keep complete utterances and the authoritative participant roster in every chunk."""
+    header = roster + "\n"
+    parts = []
+    current = header
+    for turn in turns:
+        identity = identities[turn.speaker]
+        line = f"[{timestamp}] Speaker {identity} ({turn.speaker}): {turn.text}"
+        if turn.caption:
+            line += f" [shared image: {turn.caption}]"
+        line += "\n"
+        if len(header) + len(line) > chunk_chars:
+            raise ValueError("A complete dialogue turn exceeds the configured chunk size")
+        if current != header and len(current) + len(line) > chunk_chars:
+            parts.append(current)
+            current = header
+        current += line
+    if current != header:
+        parts.append(current)
+    return parts
+
+
+def sessions(record, *, speaker_identity=False, chunk_chars=1400, layouts=None):
     """Preserve speaker, exact utterances, supplied captions and session time."""
     conversation = record["conversation"]
+    if speaker_identity:
+        identities = {
+            conversation["speaker_a"]: "P1",
+            conversation["speaker_b"]: "P2",
+        }
+        if len(identities) != 2:
+            raise ValueError("Expected two distinguishable conversation participants")
+        roster = ", ".join(f"{identity}={name}" for name, identity in identities.items())
+        roster = f"Conversation {record['sample_id']}, participants {roster}."
     for key in sorted(
         (k for k in conversation if re.fullmatch(r"session_\d+", k)),
         key=lambda k: int(k.split("_")[1]),
@@ -47,7 +79,13 @@ def sessions(record):
             for t in conversation[key]
         ]
         session = LoCoMoSession(number, timestamp, parse_timestamp(timestamp).isoformat(), turns)
-        yield key, format_session_text(session), turns
+        if speaker_identity:
+            parts = speaker_parts(timestamp, turns, identities, roster, chunk_chars)
+            if layouts is not None:
+                layouts[key] = parts
+            yield key, "".join(parts), turns
+        else:
+            yield key, format_session_text(session), turns
 
 
 def select_questions(record, count, seed):
@@ -179,6 +217,11 @@ def main():
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--cap", type=int, default=12_000_000)
     p.add_argument("--resume", action="store_true")
+    p.add_argument(
+        "--speaker-identity",
+        action="store_true",
+        help="Preserve stable conversation-local participant IDs from the raw speaker fields",
+    )
     p.add_argument("--answer-format", choices=("default", "postprocess"), default="postprocess")
     p.add_argument(
         "--source-run", type=Path, help="Copy an already complete graph for the same conversation"
@@ -206,7 +249,12 @@ def evaluate(args):
     raw = args.data.read_bytes()
     dataset = json.loads(raw)
     record = next(r for r in dataset if r["sample_id"] == args.sample)
-    docs = list(sessions(record))
+    layouts = {}
+    docs = list(
+        sessions(
+            record, speaker_identity=args.speaker_identity, chunk_chars=args.chunk, layouts=layouts
+        )
+    )
     selected = select_questions(record, args.count, args.seed)
     args.folder.mkdir(parents=True, exist_ok=True)
     config = dict(
@@ -220,6 +268,7 @@ def evaluate(args):
         code=code_fingerprint(),
         runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         caption="original blip_caption",
+        speaker_identity=args.speaker_identity,
         query="default native agent",
         answer_format=args.answer_format,
         answer_prompt=FORMAT_ONLY_PROMPT if args.answer_format == "postprocess" else None,
@@ -240,6 +289,8 @@ def evaluate(args):
         if source == args.folder.resolve():
             raise ValueError("Source run must be different from the output directory")
         source_config = read(source / "config.json")
+        if source_config.get("speaker_identity", False) != config["speaker_identity"]:
+            raise ValueError("Incompatible source run: speaker identity preprocessing")
         for key in ("data_sha", "sample", "model", "base_url", "chunk", "caption", "code"):
             if source_config[key] != config[key]:
                 raise ValueError(f"Incompatible source run: {key}")
@@ -280,6 +331,11 @@ def evaluate(args):
 
     try:
         if not (args.folder / "build.json").exists():
+            # Register the preprocessor's deterministic layout using the existing
+            # provenance API. The native bulk writer reuses these immutable parts.
+            for name, body, _ in docs:
+                if name in layouts:
+                    provenance.manifest(graph.store, body, name, REALITY, None, layouts[name])
             result = graph.ingest_documents(
                 [(name, text) for name, text, _ in docs],
                 checkpoint=args.folder / "build",
