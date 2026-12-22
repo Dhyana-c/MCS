@@ -14,7 +14,8 @@
 | [`focus.py`](../mcs_agent/focus.py) | 查询期证据档案、`focus_id` / `pending` / `conclude` / `restore` 与受控装窗 |
 | [`attention.py`](../mcs_agent/attention.py) | 摘录、词项覆盖与引用编号解析 |
 | [`context.py`](../mcs_agent/context.py) | `SessionContext` 存根折叠与会话级预算兜底（`context_budget` 开启时启用） |
-| [`graph_tools.py`](../mcs_agent/graph_tools.py) | 将工具集适配到原生 `Graph` 方法，动态生成工具提示词 |
+| [`graph_tools.py`](../mcs_agent/graph_tools.py) | 原生 `Graph` 唯一共享工具表（`build_native_tools`）、严格 schema 白名单校验与提示词 |
+| [`host_session.py`](../mcs_agent/host_session.py) | 无模型、按 `task_id` 隔离的任务执行层（供 `mcs-mcp --host-native` 复用，实验性质） |
 | [`tools.py`](../mcs_agent/tools.py) | `BUILTIN_TOOLS` 注册表与 `ToolsetConfig` |
 | [`builder.py`](../mcs_agent/builder.py) | `LLMConfig` / `AgentConfig` / `AgentBuilder` / `create_agent` |
 | [`llms/`](../mcs_agent/llms/) | `OpenAIAgentLLM`、`AnthropicAgentLLM`、`CallableAgentLLM` |
@@ -25,19 +26,19 @@
 
 ## 2. 实际暴露的原生工具
 
-虽然 `tools.py` 保留了历史 `BUILTIN_TOOLS` 注册表项，但 `AgentBuilder.build()` 和 `configure_graph_tools()` 会按原生 `Graph` 能力裁剪和增强最终工具集：
+虽然 `tools.py` 保留了历史 `BUILTIN_TOOLS` 注册表项，但 `AgentBuilder.build()` 和 `configure_graph_tools()` 会通过 `build_native_tools()` 暴露统一的原生 `Graph` 工具集（严格按 schema 白名单校验，隐藏并拒绝未实现多空间的 `universe`/`work_id`）：
 
 | 工具 | 默认启用 | 说明 |
 |---|---|---|
-| `search` | 是 | `keyword` / `vector` / `hybrid`；支持 `kind`（`all`/`entity`/`fact`/`event`/`chunk`）、`universe`、分页 |
-| `associate` | 是 | 一次展开单个节点及其全部可见出边；`complete=true` 查原始参与关系 |
-| `reason` | 是 | 按可见出边搜索有向路径（`max_hops`） |
+| `search` | 是 | `keyword` / `vector` / `hybrid`；支持 `kind`（`all`/`entity`/`fact`/`event`/`chunk`）、分页 |
+| `associate` | 是 | 一次展开单个节点及其全部可见出边（仅 `seed_id`/`complete`，无 `limit`/`offset`）；`complete=true` 查原始参与关系 |
+| `reason` | 是 | 按可见出边搜索有向路径（`find_path`） |
 | `events_for` | 是 | 按实体随机抽样完整事件原文（单次不重复） |
 | `timeline` | 是 | 按时间半开区间和实体筛选事件 |
 | `recall` | 是 | 按记录顺序返回最近写入文档 |
 | `read_source` | 是 | 回溯证据；支持 `scope`（`quote`/`context`/`paragraph`/`chunk`/`document`/`lineage`）、`before`/`after`/`start` |
 | `learn` | 取决于 `allow_learn` | 原生 `create_agent` 默认 `False`；旧 `llm_*` 参数及 `AgentConfig` 默认 `True` |
-| `revise` | 取决于 `auto_revise` | 默认 `False`；仅在 `auto_revise=True` 时暴露并允许基于本轮 `read_source` 证据提出修正建议 |
+| `revise` | 取决于 `auto_revise` | 默认 `False`（**实验性质**）；仅在 `auto_revise=True` 时暴露并允许基于本轮 `read_source` 证据提出修正建议 |
 
 > 旧工具 `split`、`merge`、`get_cross_universe_edges`、`link_cross_universe` 已被 `configure_graph_tools()` 移除；`generalize` 当前未加入 `AgentBuilder` 默认启用列表（如需使用可直接在 Python 调用 `graph.generalize(node_ids, focus=...)`）。
 
@@ -72,6 +73,8 @@ finally:
 也可通过 `AgentConfig.from_file("agent.yaml")` 构造，见[配置说明](configuration.md#2-agentconfig-yamlagentyaml)。
 
 ## 5. FastAPI 服务与前端
+
+> **说明**：Web UI 无认证，仅限本机 `127.0.0.1` 演示与调试，不面向公网或多用户部署。
 
 安装可选依赖 `pip install -e ".[agent]"`（及 `.[yaml]`）：
 

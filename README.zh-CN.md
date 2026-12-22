@@ -142,7 +142,7 @@ finally:
 
 安装 `pip install "mcs-core[mcp]"`，支持两种显式 stdio 模式：
 
-- **宿主驱动无密钥模式（Claude Code / Codex）**：无需额外 MCS API Key，默认物理只读，默认库位于项目外 `~/.mcs/projects/<hash>/memory.db`（`--allow-learn` 开启四阶段增量建图，`--allow-revise` 仅落 `pending` 提案并由 `mcs revisions` 人工审批）：
+- **宿主驱动无密钥模式（实验性质 · Claude Code / Codex）**：无需额外 MCS API Key，默认物理只读，默认库位于项目外 `~/.mcs/projects/<hash>/memory.db`（`--allow-learn` 开启四阶段增量建图，`--allow-revise` 仅落 `pending` 提案并由 `mcs revisions` 人工审批）。单测与真实子进程 stdio 离线测试已通过，**尚未**在 Claude Code / Codex 真机交互会话完成端到端验收。
 
 ```bash
 mcs install-host --host claude --dry-run
@@ -166,6 +166,21 @@ mcs install-host --host claude
 ```
 
 详见 [MCP Server](docs/mcp-server.md)。
+
+## 功能成熟度与实验状态
+
+| 能力 | 状态 | 验证说明 |
+|---|---|---|
+| 原生 `Graph` 存储、原文坐标、离线演示 | 核心 | 自动化测试与离线冒烟已覆盖 |
+| 有界焦点检索循环与 `read_source` / `restore` | 核心 | MultiHop-RAG `V3` 2,556 题检索已完成；默认配置对照、回答准确率与独立语料待补 |
+| 宿主驱动无密钥 MCP（`--host-native`、`learn`、`revise`、`mcs install-host`、`mcs revisions`） | **实验性质** | 单测与子进程 stdio 离线往返已通过；Claude Code / Codex 真机交互验收待补 |
+| 方向性压缩（`auto_split` / `maintain`）与 `repartition` | **实验性质** | 离线结构、可达性、SHA-256 与容量探针已通过；压缩/分组后在线多跳问答待复测 |
+| 原文复核自动修正（`auto_revise` / `Revisions.review`） | **实验性质** | 默认关闭；小样本故障注入与撤销已测，大规模误判率未验证 |
+| 可选一跳向量（`--vectors`）与 `generalize` | 可选 / **实验性质** | `generalize` 默认不暴露给 Agent/MCP |
+| Web UI（`mcs serve`） | 本地体验 | 无认证，仅限本机 `127.0.0.1` |
+| 多 `universe` / 跨 `universe` | 未实现 | 项目隔离靠独立 `--db` 文件，共享工具已隐藏并拒绝相关参数 |
+
+详见 [已知问题](docs/known-issues.md)。
 
 ## 相关产品与文档
 

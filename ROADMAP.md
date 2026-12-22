@@ -14,3 +14,4 @@
 3. **Latency & token efficiency**: Fast/slow routing to cut simple-query latency and average tokens per query well below ~70K.
 4. **Conversational memory improvements**: Root-cause and fix historical LoCoMo gaps (multi-hop, temporal anchoring, state updates).
 5. **Document lifecycle**: Versioned support in `bulk.py`, plus explicit document deprecation / retraction workflows.
+6. **Live validation of experimental features**: Complete interactive Claude Code / Codex acceptance for `--host-native` MCP and `mcs revisions`, re-run online multi-hop QA after directional compression / `repartition`, and evaluate `auto_revise` false-positive rates on natural questions.

@@ -34,6 +34,8 @@ python -m mcs undo <修正ID> --db memory.db
 
 `read_source` 省略 scope 时保留原格式。指定 scope 后，quote 返回精确引文，context 可调整 before 和 after，paragraph 取换行边界，chunk 查看整块，document 按全文范围读取，lineage 查看变更。offset 按证据条目计，start 按所选阅读范围内的字符计，长文跟随 next_start 继续。
 
+> **实验性质**：`auto_revise` 与 `Revisions.review()` 默认关闭，目前仅完成小样本故障注入与撤销测试，尚未在自然问答或大规模语料上验证误判率；无 API Key 宿主模式配套的人工审批命令 `mcs revisions list/show/approve/reject/undo` 同样处于实验阶段（见 [MCP Server](mcp-server.md)）。
+
 ## 自动修正的边界
 
 - 模型引用本轮 read_source 返回的 R 编号提交建议。每个目标都必须有对应来源。复核读取库中相关原文及关联知识，拒绝凭空推断和用时间先后解决原文分歧。

@@ -134,7 +134,7 @@ finally:
 
 Install `pip install "mcs-core[mcp]"`. Two explicit stdio modes are available:
 
-- **Host-native keyless mode (Claude Code / Codex)** — no extra MCS API key required; the host model drives shared native tools directly (`--allow-learn` enables four-stage incremental ingest, `--allow-revise` writes `pending` proposals reviewed via `mcs revisions approve/reject`):
+- **Host-native keyless mode (Experimental — Claude Code / Codex)** — no extra MCS API key required; the host model drives shared native tools directly (`--allow-learn` enables four-stage incremental ingest, `--allow-revise` writes `pending` proposals reviewed via `mcs revisions approve/reject`). Automated unit and stdio tests pass; live interactive Claude Code / Codex acceptance testing is still pending.
 
 ```bash
 mcs install-host --host claude --dry-run
@@ -158,6 +158,21 @@ mcs install-host --host claude   # default read-only, DB outside Git under ~/.mc
 ```
 
 See [docs/mcp-server.md](docs/mcp-server.md) for flags, `mcs revisions` approval commands, and known limits.
+
+## Feature Maturity
+
+| Capability | Status | Verification Notes |
+|---|---|---|
+| Native `Graph` storage, evidence coordinates, offline demo | Core | Covered by automated tests and offline smoke runs |
+| Bounded focus query loop & `read_source` / `restore` | Core | Full MultiHop-RAG `V3` retrieval evaluated (2,556 questions); default-profile control, answer accuracy & independent corpora still pending |
+| Host-native keyless MCP (`--host-native`, `learn`, `revise`, `mcs install-host`, `mcs revisions`) | **Experimental** | Unit + offline subprocess stdio tests pass; live interactive Claude Code / Codex sessions not yet verified |
+| Directional compression (`auto_split` / `maintain`) & `repartition` | **Experimental** | Structural reachability, SHA-256 & offline capacity verified; online multi-hop QA after compression/repartition not yet re-run |
+| Source-backed `auto_revise` / LLM `review()` | **Experimental** | Off by default; fault-injection and undo tested on small fixtures, not evaluated at scale |
+| Optional one-hop vectors (`--vectors`) & `generalize` | Optional / **Experimental** | `generalize` excluded from default Agent/MCP tools |
+| Web UI (`mcs serve`) | Local preview | Unauthenticated, localhost-only (`127.0.0.1`) |
+| Multi-`universe` / cross-`universe` | Not implemented | Project isolation uses separate `--db` files; hidden/rejected in shared tools |
+
+See [docs/known-issues.md](docs/known-issues.md) for full details and open limitations.
 
 ## MultiHop-RAG evaluation
 

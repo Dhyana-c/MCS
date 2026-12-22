@@ -17,6 +17,8 @@ pip install -e ".[mcp]"   # 或 pip install "mcs-core[mcp]"
 
 ## 2. 宿主驱动无密钥模式（`--host-native`）
 
+> **实验性质（Experimental）**：本模式及配套的 `learn` 四阶段协议、`revise` 提案、`mcs revisions` 审批命令、`mcs install-host` 安装器与 `mcs-memory` Skill 已通过单测和真实子进程 stdio 离线往返测试，但**尚未**在 Claude Code 或 Codex 真机交互会话中完成端到端验收（Codex CLI 在开发验证机未安装）。生产重要资料使用前请先在副本库上试用。
+
 ### 一键安装 Skill 与 MCP 配置
 
 ```bash

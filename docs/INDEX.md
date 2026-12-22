@@ -17,7 +17,7 @@
 
 - **入门与速查**　[上手指南](getting-started.md) · [API 参考](api-reference.md) · [配置说明](configuration.md)
 - **服务集成**　[记忆 Agent 与 Web](memory-agent.md) · [MCP Server](mcp-server.md)
-- **兼容与排查**　[迁移与兼容边界](migration.md) · [已知问题](known-issues.md) · [常见问题](faq.md)
+- **兼容与排查**　[迁移与兼容边界](migration.md) · [已知问题与实验状态](known-issues.md) · [常见问题](faq.md)
 
 ## 操作直达
 
@@ -29,6 +29,7 @@
 
 - [能力提升方案](design/accuracy.md)：实验前假设与后续方向（实际结果以[评测与能力边界](evaluation.md)为准）。
 - [单 Graph 工程架构稿](design/engineering.md)：统一内核的设计边界与验收清单。
+- [宿主模型无密钥接入计划](design/host-native-memory.md)：已合入 `main`（**实验性质**，真机 Claude Code / Codex 会话验收待补）。
 
 ## 仓库导航
 

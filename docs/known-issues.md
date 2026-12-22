@@ -2,7 +2,18 @@
 
 [文档索引](INDEX.md) · [迁移与兼容边界](migration.md) · [评测与能力边界](evaluation.md)
 
-> 本页仅记录当前代码中**仍未修复的开放问题**与评测边界；此前发现的 `mcs-agent`/`mcs-mcp` 严格预算阻塞、`MCSBuilder` 缺省 `read_llm` 误报、`migrate --provider openai`、`AgentBuilder` 覆盖 `token_budget`、`migrate.py` 超长分块/续跑/WAL 问题、CLI 旧库早拒绝遗漏和 `__version__` 漂移均已修复并补齐单测。
+> 本页仅记录当前代码中**仍未修复的开放问题**、**实验性质功能**与评测边界；此前发现的 `mcs-agent`/`mcs-mcp` 严格预算阻塞、`MCSBuilder` 缺省 `read_llm` 误报、`migrate --provider openai`、`AgentBuilder` 覆盖 `token_budget`、`migrate.py` 超长分块/续跑/WAL 问题、CLI 旧库早拒绝遗漏和 `__version__` 漂移均已修复并补齐单测。
+
+## 功能成熟度与实验状态
+
+以下功能当前处于**实验性质**，尚未完成充分的真机或大规模验证：
+
+- **宿主驱动无密钥 MCP 模式（`mcs-mcp --host-native`、`--allow-learn`、`--allow-revise`、`mcs install-host`、`mcs-memory` Skill、`mcs revisions` CLI）**：已完成单测与子进程 stdio 离线测试，**尚未**完成 Claude Code / Codex 真机交互验收（Codex 未在验证机安装）。
+- **方向性压缩与事务级一跳分组（`auto_split` / `maintain` / `compact` / `repartition`）**：离线结构、路径可达性、SHA-256 与容量探针已通过（`887` / `673` 条方向，`163/4/10/4/2`、`0` 未读全），但**尚未**在压缩/分组后的图库上重跑在线多跳问答复核召回与答案影响。
+- **原文复核自动修正（`auto_revise` / `Revisions.review`）**：默认关闭；仅完成了小样本故障注入与撤销测试，自然问答误判率与大规模稳定性待验。
+- **可选一跳向量（`--vectors`）与 `generalize`**：`generalize` 默认未接入 Agent/MCP 工具表。
+- **Web UI（`mcs serve`）**：无认证，仅限本机演示与调试。
+- **多 `universe` / 跨 `universe`**：**未实现**（非实验功能）；项目隔离一律靠独立 `--db` 文件。
 
 ## 服务与配置
 

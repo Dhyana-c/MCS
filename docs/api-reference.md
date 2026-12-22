@@ -21,12 +21,15 @@ Graph(
     auto_split=False,
     auto_revise=False,
     trace_path=None,
+    readonly=False,
 )
 ```
 
 - `path`：SQLite 文件路径或 `":memory:"`。若已有旧插件库，`storage_layout` 会拒绝以原生格式打开。
+- `readonly`：默认 `False`。设为 `True` 时以 SQLite URI `mode=ro` + `PRAGMA query_only=ON` 物理只读打开已存在的原生库，跳过建表、`VECTOR_TRIGGERS` 与 `capacity.install`，拒绝不存在的文件和旧库且不修改原文件。
 - `budget`：默认 `RequestBudget()`（`strict=True`，无 `counter` 时第一次 LLM 调用会报错）。
 - `trace_path`：必须与 `path` 不同；默认关闭。
+- **实验接口提示**：`mcs.core.step_ingest.IngestSessionManager`（四阶段可暂停增量建图）与 `Revisions.list_revisions / show / decide`（无模型人工审批）已通过自动化测试，随宿主驱动 MCP 模式处于实验阶段，详见 [MCP Server](mcp-server.md) 与 [已知问题](known-issues.md)。
 
 ### 写入与建图
 
