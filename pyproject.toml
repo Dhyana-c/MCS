@@ -61,9 +61,10 @@ py-modules = ["mcs_cli"]
 include = ["mcs*", "mcs_mcp*", "mcs_agent*"]
 exclude = ["tests*", "examples*", "bench*"]
 
-# Frontend static assets ship inside the mcs_agent wheel (required by StaticFiles mount).
+# Frontend static assets and canonical host Skill ship inside the wheel.
 [tool.setuptools.package-data]
 mcs_agent = ["static/**"]
+mcs_mcp = ["skills/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

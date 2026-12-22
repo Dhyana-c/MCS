@@ -66,6 +66,7 @@ class Graph:
         auto_split=False,
         auto_revise=False,
         trace_path=None,
+        readonly=False,
     ):
         if view_bytes < 256:
             raise ValueError("view_bytes must be >= 256")
@@ -75,14 +76,16 @@ class Graph:
         self.trace_path = trace_path
         self.auto_revise = auto_revise
         self.view_bytes = view_bytes
-        self.store = Store(path)
+        self.readonly = bool(readonly)
+        self.store = Store(path, readonly=self.readonly)
         self.revisions = Revisions(self)
         self.index = Index(self.store, embedding)
         self.index.hop_bytes = min(self.index.hop_bytes, view_bytes)
         self.budget = budget or RequestBudget()
         self.writer = Writer(self.store, self.index, llm, self.budget)
         self.lock = RLock()
-        capacity.install(self.store, self._partition_changed)
+        if not self.readonly:
+            capacity.install(self.store, self._partition_changed)
 
     def _partition_changed(self, db):
         """Validate changes before commit, including writes made by maintenance."""
@@ -99,6 +102,8 @@ class Graph:
 
     def repartition(self, centers):
         """Backfill selected old neighborhoods without calling a model or altering facts."""
+        if self.readonly:
+            raise PermissionError("Database is opened in read-only mode")
         keys = set(centers)
         with self.lock, self.store.write() as db:
             for key in keys:
@@ -579,7 +584,7 @@ class Graph:
                 members = [center, *rows]
                 lines = tuple(display(row) + self._identity(row["id"]) for row in members)
                 pages = {}
-                if goal and not complete:
+                if goal and not complete and self.store.has_table("neighborhood_pages"):
                     pages = dict(
                         self.store.rows(
                             "SELECT dst,page FROM neighborhood_pages WHERE src=?", seed_id

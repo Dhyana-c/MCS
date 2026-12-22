@@ -240,7 +240,7 @@ def test_complete_new_node_displaces_history_and_can_be_restored():
         if i == 1:
             return action("search", query="旧焦点")
         if i == 2:
-            return action("associate", seed_id=center, limit=1, focus_id="公司")
+            return action("associate", seed_id=center, focus_id="公司")
         if i == 3:
             return action("restore", ref="R2")
         return {"content": "完成 [R2]"}
@@ -254,6 +254,8 @@ def test_complete_new_node_displaces_history_and_can_be_restored():
         center = agent.memory.ingest(doc, data=data)["entities"]["C"]
         expected = agent.memory.associate(center)
         assert len(expected) > 3000 and len(expected.splitlines()) == 122
+        with agent.memory.query_scope("公司人员", "公司"):
+            assert agent.memory.associate(center, limit=1) == expected
         agent.memory.search = lambda **kw: "旧焦点资料" * 800
         assert agent.chat("公司人员") == "完成 [R2]"
         for payload in calls[2:]:

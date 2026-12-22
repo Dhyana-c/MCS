@@ -52,43 +52,19 @@ EVIDENCE_POLICY = _POLICY.format(
 
 
 def focus_tools(schemas: list[dict]) -> list[dict]:
-    tools = copy.deepcopy(schemas)
-    tools.append(
-        {
-            "type": "function",
-            "function": {
-                "name": "restore",
-                "description": "取回本次查询的工具结果。省略 ref 可列目录。offset 为字符偏移。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "ref": {"type": "string"},
-                        "offset": {"type": "integer", "minimum": 0},
-                    },
-                },
-            },
-        }
+    from mcs_agent.graph_tools import (
+        FOCUS_CONTROL_PROPS,
+        RESTORE_TOOL_SCHEMA,
+        SEARCH_FOCUS_PROPS,
     )
+
+    tools = copy.deepcopy(schemas)
+    tools.append(copy.deepcopy(RESTORE_TOOL_SCHEMA))
     for tool in tools:
         props = tool["function"]["parameters"].setdefault("properties", {})
         if tool["function"]["name"] == "search":
-            props["conclude"] = {
-                "type": "object",
-                "properties": {
-                    "topic": {"type": "string"},
-                    "answer": {"type": "string"},
-                    "exception": {"type": "string"},
-                    "evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
-                },
-                "required": ["topic", "answer", "evidence"],
-            }
-            props["pending"] = {"type": "array", "items": {"type": "string"}, "maxItems": 12}
-        props.update(
-            focus_id={"type": "string"},
-            note={"type": "string"},
-            keep={"type": "array", "items": {"type": "string"}},
-            done={"type": "boolean"},
-        )
+            props.update(copy.deepcopy(SEARCH_FOCUS_PROPS))
+        props.update(copy.deepcopy(FOCUS_CONTROL_PROPS))
     return tools
 
 
@@ -371,9 +347,19 @@ class QueryState:
                     args["keep"] = refs
             self.update(args)
             if name == "revise" and name in agent.dispatch:
+                from mcs_agent.graph_tools import _TRUSTED_REVISE_KEY, validate_tool_args
+
+                revise_schema = next(
+                    (s for s in agent.schemas if s["function"]["name"] == "revise"),
+                    None,
+                )
+                if revise_schema is not None:
+                    val_err = validate_tool_args("revise", revise_schema, args)
+                    if val_err:
+                        raise ValueError(val_err.removeprefix("[error] "))
                 if len(self.revisions) >= 2:
                     raise ValueError("本轮修正建议已满")
-                refs = args.pop("evidence", [])
+                refs = args.get("evidence", [])
                 if not isinstance(refs, list) or not 1 <= len(refs) <= 16:
                     raise ValueError("需要 read_source 的 R 编号")
                 sources = []
@@ -387,8 +373,7 @@ class QueryState:
                     if not match:
                         raise ValueError("请先读取对应原文并引用有效 R 编号")
                     sources.append(match[1])
-                args["sources"] = sources
-                args["run_id"] = audit.run_id()
+                args[_TRUSTED_REVISE_KEY] = {"sources": sources, "run_id": audit.run_id()}
             if name == "read_source":
                 cache_key = json.dumps(args, ensure_ascii=False, sort_keys=True)
             if cache_key in self.cache:

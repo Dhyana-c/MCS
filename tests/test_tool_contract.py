@@ -1,0 +1,139 @@
+"""Contract tests for the shared native Graph tool registry and strict validator."""
+
+from __future__ import annotations
+
+from mcs.core.graph import Graph
+from mcs.core.request_budget import RequestBudget
+from mcs_agent.graph_tools import (
+    DEFAULT_NATIVE_READ_TOOLS,
+    PROMPT,
+    build_native_tools,
+    enforce_tool_permission,
+    validate_tool_args,
+)
+from mcs_agent.loop import MemoryAgent
+from mcs_agent.tools import ToolsetConfig
+
+
+def test_native_tool_sets_and_defaults():
+    ro_specs, ro_schemas, _ = build_native_tools()
+    assert set(ro_specs) == set(DEFAULT_NATIVE_READ_TOOLS)
+    assert "generalize" not in ro_specs
+    assert "learn" not in ro_specs and "revise" not in ro_specs
+    assert all(s.readonly for s in ro_specs.values())
+    assert {s["function"]["name"] for s in ro_schemas} == set(DEFAULT_NATIVE_READ_TOOLS)
+
+    rw_specs, _, _ = build_native_tools(allow_learn=True, allow_revise=True)
+    assert set(rw_specs) == set(DEFAULT_NATIVE_READ_TOOLS) | {"learn", "revise"}
+    assert rw_specs["learn"].readonly is False
+    assert rw_specs["revise"].readonly is False
+
+    full_specs, _, _ = build_native_tools(
+        allow_learn=True,
+        allow_revise=True,
+        include_restore=True,
+        include_focus_controls=True,
+        allow_restore_group=True,
+    )
+    assert "restore" in full_specs
+    assert "group" in full_specs["restore"].schema["function"]["parameters"]["properties"]
+    assert "focus_id" in full_specs["search"].schema["function"]["parameters"]["properties"]
+    assert "conclude" in full_specs["search"].schema["function"]["parameters"]["properties"]
+    assert "pending" in full_specs["search"].schema["function"]["parameters"]["properties"]
+
+
+def test_associate_keeps_full_one_hop_without_paging_and_hides_universe():
+    specs, _, _ = build_native_tools(allow_learn=True, allow_revise=True)
+    assoc_props = specs["associate"].schema["function"]["parameters"]["properties"]
+    assert set(assoc_props) == {"seed_id", "complete"}
+    for name, spec in specs.items():
+        props = spec.schema["function"]["parameters"]["properties"]
+        assert "universe" not in props, name
+        assert "work_id" not in props, name
+    assert specs["timeline"].schema["function"]["parameters"]["required"] == []
+    assert "未实现" not in specs["search"].schema["function"]["description"]
+
+
+def test_strict_validator_blocks_hidden_signature_args_and_bad_types():
+    specs, _, _ = build_native_tools(allow_learn=True, allow_revise=True)
+    assert "unknown argument" in validate_tool_args(
+        "search", specs["search"].schema, {"query": "x", "universe": "other"}
+    )
+    assert "unknown argument" in validate_tool_args(
+        "learn", specs["learn"].schema, {"text": "x", "work_id": "other"}
+    )
+    assert "unknown argument" in validate_tool_args(
+        "associate", specs["associate"].schema, {"seed_id": "E1", "limit": 5}
+    )
+    assert "unknown argument" in validate_tool_args(
+        "associate", specs["associate"].schema, {"seed_id": "E1", "offset": 5}
+    )
+    assert "unknown argument" in validate_tool_args(
+        "reason", specs["reason"].schema, {"source_id": "E1", "target_id": "E2", "max_hops": 9}
+    )
+    assert "must be an integer" in validate_tool_args(
+        "events_for", specs["events_for"].schema, {"entity_id": "E1", "limit": True}
+    )
+    assert "missing required" in validate_tool_args(
+        "revise", specs["revise"].schema, {"target": "F1"}
+    )
+    assert "unknown argument" in validate_tool_args(
+        "revise",
+        specs["revise"].schema,
+        {
+            "target": "F1",
+            "operation": "correct",
+            "replacement": {"text": "a"},
+            "sources": ["S1"],
+            "reason": "r",
+        },
+    )
+
+
+def test_execution_layer_enforces_write_permissions_and_server_overrides():
+    specs, _, _ = build_native_tools(allow_learn=True, allow_revise=True)
+    assert "disabled" in enforce_tool_permission(
+        specs["learn"], allow_learn=False, allow_revise=False
+    )
+    assert "disabled" in enforce_tool_permission(
+        specs["revise"], allow_learn=True, allow_revise=False
+    )
+    assert enforce_tool_permission(specs["search"], allow_learn=False, allow_revise=False) is None
+
+    graph = Graph(":memory:")
+    try:
+        agent = MemoryAgent(
+            graph,
+            lambda m, t: {"content": "done", "tool_calls": []},
+            request_budget=RequestBudget(strict=False),
+            tools=ToolsetConfig(params={"reason": {"max_hops": 2}}),
+        )
+        assert "revise" not in agent.dispatch
+        assert "learn" in agent.dispatch
+        assert "generalize" not in agent.dispatch
+        assert "你像一个严谨的资料研究员" in PROMPT
+        # Server override max_hops still applies after rejecting LLM-supplied max_hops.
+        assert "unknown argument" in agent.dispatch["reason"][0](
+            graph, {"source_id": "E1", "target_id": "E2", "max_hops": 10}
+        )
+    finally:
+        graph.shutdown()
+
+
+def test_revise_rejects_untrusted_direct_call_without_read_source():
+    graph = Graph(":memory:")
+    try:
+        _, _, dispatch = build_native_tools(allow_revise=True)
+        out = dispatch["revise"][0](
+            graph,
+            {
+                "target": "F1",
+                "operation": "correct",
+                "replacement": {"text": "new"},
+                "evidence": ["R1"],
+                "reason": "fix",
+            },
+        )
+        assert out.startswith("[error]")
+    finally:
+        graph.shutdown()

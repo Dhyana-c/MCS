@@ -70,6 +70,132 @@ def _run_doctor(argv: list[str]) -> int:
     return 0 if report["ok"] else 1
 
 
+def _run_revisions(argv: list[str]) -> int:
+    import os
+
+    from mcs.core.graph import Graph
+    from mcs.core.request_budget import RequestBudget
+
+    parser = argparse.ArgumentParser(
+        prog="mcs revisions",
+        description="Inspect, approve, reject, or undo pending graph revision proposals without an API key.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    def _add_db(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--db", help="Native SQLite graph database path (overrides MCS_DB).")
+
+    p_list = sub.add_parser("list", help="List revision proposals.")
+    _add_db(p_list)
+    p_list.add_argument("--status", choices=("pending", "applied", "rejected", "undone"))
+    p_list.add_argument("--limit", type=int, default=50)
+    p_list.add_argument("--json", action="store_true")
+
+    p_show = sub.add_parser("show", help="Show details and source context for a revision.")
+    p_show.add_argument("id")
+    _add_db(p_show)
+    p_show.add_argument("--json", action="store_true")
+
+    p_approve = sub.add_parser("approve", help="Approve and apply a pending revision proposal.")
+    p_approve.add_argument("id")
+    p_approve.add_argument("--reason", required=True, help="Human verification reason.")
+    _add_db(p_approve)
+
+    p_reject = sub.add_parser("reject", help="Reject a pending revision proposal.")
+    p_reject.add_argument("id")
+    p_reject.add_argument("--reason", required=True, help="Rejection reason.")
+    _add_db(p_reject)
+
+    p_undo = sub.add_parser("undo", help="Undo an applied revision proposal.")
+    p_undo.add_argument("id")
+    _add_db(p_undo)
+
+    args = parser.parse_args(argv)
+    db_path = args.db or os.environ.get("MCS_DB")
+    if not db_path:
+        sys.stderr.write("error: no database path. Pass --db PATH or set MCS_DB.\n")
+        return 2
+    readonly = args.action in ("list", "show")
+    try:
+        graph = Graph(db_path, llm=None, readonly=readonly, budget=RequestBudget(strict=False))
+    except Exception as exc:
+        sys.stderr.write(f"error: failed to open database {db_path!r}: {exc}\n")
+        return 1
+    try:
+        if args.action == "list":
+            items = graph.revisions.list_revisions(status=args.status, limit=args.limit)
+            if args.json:
+                print(json.dumps(items, ensure_ascii=False, indent=2))
+            elif not items:
+                print("(none)")
+            else:
+                for item in items:
+                    print(
+                        f"{item['id']}  {item['status']:<8}  {item['operation']:<7}  "
+                        f"{item['target']}  {item['proposal'].get('reason', '')}"
+                    )
+        elif args.action == "show":
+            info = graph.revisions.show(args.id)
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        elif args.action == "approve":
+            status = graph.revisions.decide(args.id, approved=True, reason=args.reason)
+            print(f"{args.id}: {status}")
+        elif args.action == "reject":
+            status = graph.revisions.decide(args.id, approved=False, reason=args.reason)
+            print(f"{args.id}: {status}")
+        elif args.action == "undo":
+            graph.revisions.undo(args.id)
+            print(f"{args.id}: undone")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
+    finally:
+        graph.shutdown()
+
+
+def _run_install_host(argv: list[str]) -> int:
+    from mcs_mcp.installer import install_host
+
+    parser = argparse.ArgumentParser(
+        prog="mcs install-host",
+        description="Install, preview, or uninstall MCS host-native MCP config and Skill.",
+    )
+    parser.add_argument("--host", choices=("claude", "codex", "both"), default="both")
+    parser.add_argument("--project", help="Project root directory (default: current directory).")
+    parser.add_argument(
+        "--db",
+        help="Override database path (default: ~/.mcs/projects/<hash>/memory.db outside Git).",
+    )
+    parser.add_argument("--allow-learn", action="store_true", help="Enable host-driven learn tool.")
+    parser.add_argument(
+        "--allow-revise", action="store_true", help="Enable pending revise proposal tool."
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Preview changes without writing.")
+    parser.add_argument("--uninstall", action="store_true", help="Remove matching MCS config/Skill.")
+    args = parser.parse_args(argv)
+    try:
+        report = install_host(
+            host=args.host,
+            project_dir=args.project,
+            db_path=args.db,
+            allow_learn=args.allow_learn,
+            allow_revise=args.allow_revise,
+            dry_run=args.dry_run,
+            uninstall=args.uninstall,
+        )
+    except Exception as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
+    prefix = "[dry-run] " if report["dry_run"] else ""
+    print(f"{prefix}host={report['host']} db={report['db']}")
+    for act in report["actions"]:
+        print(f"  - {act}")
+    for warn in report["warnings"]:
+        print(f"warning: {warn}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
@@ -79,6 +205,8 @@ def main(argv: list[str] | None = None) -> int:
             "  mcs demo [--lang en|zh]       Run the offline sample story (no API key)\n"
             "  mcs serve [--demo]            Start the Web UI at http://127.0.0.1:8000\n"
             "  mcs doctor [--live]           Verify environment, config, and database\n"
+            "  mcs revisions <action>        Inspect, approve, reject, or undo proposals\n"
+            "  mcs install-host              Configure Claude Code / Codex MCP and Skill\n"
             "  mcs ingest <path>             Ingest a file or directory into a Graph DB\n"
             '  mcs query "<question>"        Ask a question using the ReAct memory agent\n'
             "  mcs migrate --source --target Rebuild a legacy plugin DB read-only\n"
@@ -90,6 +218,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if cmd == "doctor":
         return _run_doctor(rest)
+    if cmd == "revisions":
+        return _run_revisions(rest)
+    if cmd == "install-host":
+        return _run_install_host(rest)
     if cmd in ("query", "evaluate"):
         from mcs_agent.__main__ import main as agent_main
 
