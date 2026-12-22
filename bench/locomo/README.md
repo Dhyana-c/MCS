@@ -165,3 +165,13 @@ python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-st
 ```
 
 这是使用原始会话结构的评测专用身份约束实验，仍不能保证适合任意语料；在考虑产品默认策略之前需要独立同名第三人场景测试。结果与原格式、身份预处理两组单列。
+
+### 别名语义与抽取语言独立对照
+
+`extraction_probe.py` 使用同一份身份预处理后的语料分块，复用产品抽取、校验和计量管线，仅在评测模型请求中追加抽取提示。分别运行别名约束、语言约束及两者叠加，和已有抽取缓存比较。该步骤无需向量服务，也不执行消歧、图写入或查询。
+
+```powershell
+python -m bench.locomo.extraction_probe bench/locomo/outputs/native-extraction-alias-language --baseline bench/locomo/outputs/native-official-pilot-speaker --known-alias Melanie=Mel,Mell --workers 12 --cap-per-profile 2000000
+```
+
+`--known-alias` 仅供离线检查参与者别名归属，模型请求不包含其内容。每组独立计量并保存缓存；同一目录可加 `--resume` 继续。详见[实验报告](reports/extraction-alias-language-20261222.md)。

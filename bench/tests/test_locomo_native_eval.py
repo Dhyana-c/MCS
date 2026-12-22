@@ -224,3 +224,67 @@ def test_extraction_cache_reuse_verifies_exact_source(tmp_path):
     assert (dest / name).read_bytes() == (cache / name).read_bytes()
     with pytest.raises(ValueError, match="Incompatible extraction cache"):
         reuse_extraction_cache(source, dest, {"session_1": [body]}, {**config, "sample": "conv-2"})
+
+
+def test_extraction_profile_changes_only_extraction_payload(tmp_path, monkeypatch):
+    from bench.locomo.extraction_probe import (
+        ALIAS_RULE,
+        LANGUAGE_RULE,
+        ExtractionProfileModel,
+    )
+    from mcs.core.ingest import EXTRACT, RESOLVE
+
+    monkeypatch.setenv("MCS_API_KEY", "offline-test")
+    args = SimpleNamespace(
+        model="test",
+        base_url="http://localhost",
+        folder=tmp_path,
+        cap=500000,
+        window=50000,
+    )
+    model = ExtractionProfileModel(args, ALIAS_RULE + LANGUAGE_RULE)
+    messages = [
+        {"role": "system", "content": EXTRACT},
+        {"role": "user", "content": "Alice: Hey Bob!"},
+    ]
+    payload = model.prepare_payload(messages, [])
+    assert payload["messages"][0]["content"] == EXTRACT + ALIAS_RULE + LANGUAGE_RULE
+    assert payload["messages"][1] == messages[1]
+    assert messages[0]["content"] == EXTRACT
+    resolve = [{"role": "system", "content": RESOLVE}, {"role": "user", "content": "[]"}]
+    assert model.prepare_payload(resolve, [])["messages"] == resolve
+
+
+def test_extraction_diagnostics_catches_cross_alias_and_language_drift(tmp_path):
+    from bench.locomo.extraction_probe import alias_map, cache_name, diagnostics
+    from mcs.core.checkpoint import write
+
+    text = "Alice: Hey Bee! Bob: I like art."
+    labels = alias_map({"speaker_a": "Alice", "speaker_b": "Bob"}, ["Bob=Bee"])
+    data = dict(
+        entities=[
+            {
+                "id": "a",
+                "name": "Alice",
+                "quote": "Alice",
+                "description": "说话者",
+                "aliases": ["Bee"],
+            },
+            {
+                "id": "b",
+                "name": "Bob",
+                "quote": "Bob",
+                "description": "a speaker",
+                "aliases": ["Bee"],
+            },
+        ],
+        facts=[],
+        events=[],
+    )
+    write(tmp_path / cache_name(text), data)
+    counts, problems = diagnostics([text], tmp_path, labels)
+    assert counts["participant_alias_conflicts"] == 1
+    assert counts["participant_alias_known"] == 1
+    assert counts["aliases_absent"] == 0
+    assert counts["entities_description_cjk"] == 1
+    assert problems[0]["entity"] == "Alice"
