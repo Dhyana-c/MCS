@@ -1,15 +1,17 @@
-# CLI, Configuration & Onboarding Specification (v0.2.1)
+# CLI, Configuration & Onboarding Specification
 
 ## Purpose
-Provide one consistent configuration model, diagnostic command, shared EN/ZH offline quickstart, and clean packaging extras for first-time users.
+Provide one consistent configuration model, diagnostic command, host-native installer, revision approval CLI, shared EN/ZH offline quickstart, and clean packaging extras.
 
 ## Requirements
 
 ### Requirement: Unified `mcs` CLI
 - `mcs` (via `mcs_cli:main`) SHALL route:
   - `demo [--lang en|zh]`: deterministic offline quickstart (zero LLM calls).
-  - `serve [--host] [--port] [--db] [--demo] [--lang en|zh] [--allow-estimate]`: FastAPI Web UI.
+  - `serve [--host] [--port] [--db] [--demo] [--lang en|zh] [--allow-estimate]`: local-only FastAPI Web UI.
   - `doctor [--db] [--live] [--json]`: environment, dependency, config, DB layout, embedding reachability (optional), and budget-mode checks. Live LLM ping MUST run only when `--live` is explicitly passed.
+  - `revisions list|show|approve|reject|undo [--db] ...` (**experimental**): model-free human approval for pending revision proposals (`list`/`show` physically read-only).
+  - `install-host --host claude|codex|both [--project] [--db] [--allow-learn] [--allow-revise] [--dry-run] [--uninstall]` (**experimental**): safe, idempotent MCP config + bundled Skill installer.
   - `query` / `evaluate`: routed to `mcs_agent.__main__.main`.
   - `ingest`, `plan`, `maintain`, `reindex`, `supplement`, `history`, `undo`, `review`, `source`, `replay`, `migrate`: routed to `mcs.__main__.main`.
 
@@ -32,4 +34,4 @@ Provide one consistent configuration model, diagnostic command, shared EN/ZH off
   - `yaml`: `pyyaml>=6`.
   - `dev`: `pytest>=7.0`, `pytest-asyncio>=0.21`, `ruff>=0.1`, `httpx>=0.27`.
 - `[tool.pytest.ini_options]` SHALL include `pythonpath = ["."]` so bare `pytest` resolves repo-root packages (`tests`, `bench`).
-- Built wheels SHALL ship `mcs`, `mcs_agent` (including `static/**`), `mcs_mcp`, and `mcs_cli.py`, excluding `tests/`, `examples/`, and `bench/`.
+- Built wheels SHALL ship `mcs`, `mcs_agent` (including `static/**`), `mcs_mcp` (including `skills/**`), and `mcs_cli.py`, excluding `tests/`, `examples/`, and `bench/`.

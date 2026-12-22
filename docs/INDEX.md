@@ -25,13 +25,7 @@
 - **排查回答**　[检索追踪](retrieval.md#如何核查检索过程) · [执行回放](provenance.md#核查一次查询) · [证据缺口](evaluation.md#按证据缺口排查)
 - **复现实验**　[评测目录](../bench/README.md) · [MultiHop-RAG 命令](../bench/multihop_rag/README.md) · [原文回读与重排报告](../bench/multihop_rag/reports/focus609.md) · [历次报告](../bench/multihop_rag/reports/index.md)
 
-## 设计与计划
-
-- [能力提升方案](design/accuracy.md)：实验前假设与后续方向（实际结果以[评测与能力边界](evaluation.md)为准）。
-- [单 Graph 工程架构稿](design/engineering.md)：统一内核的设计边界与验收清单。
-- [宿主模型无密钥接入计划](design/host-native-memory.md)：已合入 `main`（**实验性质**，真机 Claude Code / Codex 会话验收待补）。
-
 ## 仓库导航
 
-- **仓库**　[README](../README.md) · [开发指引](../CLAUDE.md) · [贡献指南](../CONTRIBUTING.md) · [变更历史](../CHANGELOG.md) · [许可证](../LICENSE)
-- **规范**　[OpenSpec 架构索引](../openspec/specs/architecture.md) · [能力规范索引](../openspec/specs/INDEX.md)（已同步至 `0.2.1`；旧插件规范归档在 `openspec/archive/legacy-specs/`）
+- **仓库**　[README](../README.md) · [路线图](../ROADMAP.md) · [开发指引](../CLAUDE.md) · [贡献指南](../CONTRIBUTING.md) · [变更历史](../CHANGELOG.md) · [许可证](../LICENSE)
+- **规范**　[OpenSpec 架构索引](../openspec/specs/architecture.md) · [能力规范索引](../openspec/specs/INDEX.md)（已同步至当前 `main`；旧插件规范归档在 `openspec/archive/legacy-specs/`）

@@ -1,4 +1,4 @@
-# Package Boundaries Specification (v0.2.1)
+# Package Boundaries Specification
 
 ## Purpose
 Keep runtime dependencies strictly unidirectional so `mcs-core` can be embedded cleanly without pulling in agent, Web, or MCP layers.
@@ -17,7 +17,7 @@ Keep runtime dependencies strictly unidirectional so `mcs-core` can be embedded 
 
 ### Requirement: Top-Level CLI Routing
 - The unified `mcs` console entry point (`mcs = "mcs_cli:main"`) SHALL live at top-level `mcs_cli.py` (`py-modules = ["mcs_cli"]` in `pyproject.toml`), outside `mcs/`.
-- `mcs_cli.py` routes `serve` to `mcs_agent.app.run`, `query`/`evaluate` to `mcs_agent.__main__.main`, `doctor` to `mcs.core.doctor`, and remaining commands to `mcs.__main__.main`.
+- `mcs_cli.py` routes `serve` to `mcs_agent.app.run`, `query`/`evaluate` to `mcs_agent.__main__.main`, `doctor` to `mcs.core.doctor`, `revisions` to `mcs.core.graph.Graph` (`Revisions`), `install-host` to `mcs_mcp.installer`, and remaining commands to `mcs.__main__.main`.
 
 ### Requirement: Automated Boundary Enforcement
 - `tests/test_public_facade.py::test_package_dependency_boundaries_are_clean` SHALL fail CI if any forbidden cross-package or private-symbol import is introduced.

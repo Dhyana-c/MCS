@@ -1,12 +1,12 @@
-# Web UI & HTTP API Specification (v0.2.1)
+# Web UI & HTTP API Specification
 
 ## Purpose
-Define the FastAPI backend contract, backward-compatible `/chat` route, offline demo agent, and built-in four-panel Web dashboard.
+Define the local-only FastAPI backend contract, backward-compatible `/chat` route, offline demo agent, and built-in four-panel Web dashboard.
 
 ## Requirements
 
 ### Requirement: HTTP Routes & Compatibility Contract
-- `mcs_agent/app.py` (`create_app`) SHALL serve:
+- `mcs_agent/app.py` (`create_app`) SHALL serve (unauthenticated, **localhost-only `127.0.0.1`**, not intended for public or multi-user deployment):
   - `GET /health`
   - `GET /meta` (runtime mode, sample questions)
   - `POST /chat` returning exact `{"reply": "..."}` (`ChatResponse`) for downstream compatibility (trace details are exposed separately, never injected into `/chat`).
