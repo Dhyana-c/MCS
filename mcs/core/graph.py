@@ -867,6 +867,7 @@ class Graph:
                     ):
                         proposals.setdefault((path[1], alt[1]), Cut(src, alt[1], combined))
         deg_cache = {}
+        shared_cache = {}
 
         def degree(node_id):
             if node_id not in deg_cache:
@@ -875,11 +876,26 @@ class Graph:
                 )[0][0]
             return deg_cache[node_id]
 
-        # Prioritize smaller-degree intermediate clusters over peer super-hubs so
-        # mutual hubs cannot starve genuine sub-topics behind a single giant group.
+        def shared_facts(node_id):
+            if node_id not in shared_cache:
+                shared_cache[node_id] = self.store.rows(
+                    """SELECT COUNT(*) FROM fact_entities x
+                       JOIN fact_entities y ON x.fact=y.fact
+                       WHERE x.entity=? AND y.entity=?""",
+                    src,
+                    node_id,
+                )[0][0]
+            return shared_cache[node_id]
+
+        # Exclude symmetric mutual peer hubs (high degree AND many co-facts) so
+        # unrelated bridge facts cannot ping-pong edges between peers, while true
+        # containers (e.g. company -> department via 1-3 structural facts) stay intact.
         peer_limit = len(direct) * 0.5
         for (first, _), cut in proposals.items():
-            is_peer = any(degree(mid) >= peer_limit for mid in cut.path[2:-1])
+            mids = cut.path[2:-1]
+            if any(degree(mid) >= peer_limit and shared_facts(mid) >= 4 for mid in mids):
+                continue
+            is_peer = any(degree(mid) >= peer_limit for mid in mids)
             groups[(first, is_peer)].append(cut)
         selected = []
         protected = set()

@@ -251,7 +251,7 @@ def test_search_cleans_stopwords_punctuation_and_includes_chunks(graph):
 
 
 def test_propose_prioritizes_small_clusters_over_peer_hub():
-    # Two mutual hubs A (deg=50) and B (deg=30 >= 25) share 30 facts,
+    # Two mutual hubs A (deg=50) and B (deg=30 >= 25, shared=30 >= 4) share 30 facts,
     # while A also has a smaller sub-topic T (deg=20 < 25) with 20 facts.
     entities = [
         {"id": "A", "name": "Alice", "quote": "Alice"},
@@ -276,8 +276,8 @@ def test_propose_prioritizes_small_clusters_over_peer_hub():
         if "approved" in payload["messages"][0]["content"]:
             items = json.loads(payload["messages"][1]["content"])
             seen_batches.append(items)
-            # Reject batch 1 (all robotics paths) to verify maintain advances
-            # instead of aborting, then approve the first 2 proposals of batch 2.
+            # Reject batch 1 (first 16 robotics paths) to verify maintain advances
+            # to the remaining robotics paths instead of aborting, then approve 2.
             if len(seen_batches) == 1:
                 return {"content": '{"approved":[]}'}
             return {"content": '{"approved":[0,1]}'}
@@ -291,18 +291,20 @@ def test_propose_prioritizes_small_clusters_over_peer_hub():
     )
     r = g.ingest(doc)
     alice = r["entities"]["A"]
-    props = g.propose(alice, limit=16)
-    assert len(props) == 16
-    # Smaller cluster T must fill the entire first batch before peer hub B.
-    mids = [g.store.node(p.path[2])["name"] for p in props]
-    assert mids == ["robotics"] * 16
+    props = g.propose(alice, limit=64)
+    assert len(props) == 19
+    # Mutual peer hub B must be excluded completely while small cluster T stays.
+    mids = {g.store.node(p.path[2])["name"] for p in props}
+    assert mids == {"robotics"}
 
     res = g.maintain(centers={alice}, apply=True, rounds=2)
     assert len(seen_batches) == 2
     batch1_mids = {item[1][2].split()[2] for item in seen_batches[0]}
     batch2_mids = {item[1][2].split()[2] for item in seen_batches[1]}
     assert batch1_mids == {"robotics"}
-    assert "Bob" in batch2_mids
+    assert batch2_mids == {"robotics"}
+    assert len(seen_batches[0]) == 16
+    assert len(seen_batches[1]) == 3
     assert res[alice]["cuts"] == 2
     assert res[alice]["applied"] is True
     g.shutdown()
