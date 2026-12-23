@@ -22,8 +22,8 @@ from mcs.core.checkpoint import read, write
 from mcs.core.ingest import EXTRACT, Writer, validate
 
 ALIAS_DEFINITION_RULE = (
-    "aliases 表示原文中与该实体指向同一个实际对象的其他名称，例如全称、简称、昵称。"
-    "实体提到或称呼的其他对象的名称不属于该实体的别名；没有明确别名时填 []。\n"
+    "- aliases: other names in the text that refer to the exact same real-world object (full name, abbreviation, nickname). "
+    "Names an entity uses to address or refer to someone else are NOT aliases of that entity; use [] when no explicit alias is stated.\n"
 )
 # Preserve the pre-definition prompt for comparisons against existing extraction caches.
 BASELINE_EXTRACT = EXTRACT.replace(ALIAS_DEFINITION_RULE, "", 1)
@@ -56,7 +56,7 @@ ENTITY_OWNERSHIP_RULE = (
     "输出前逐项核对每个别名与所属实体是否确指同一对象，删除指向其他对象或无法确认的别名。\n"
 )
 ENTITY_OWNERSHIP_PROMPT = BASELINE_EXTRACT.replace(
-    "输出单个 JSON 对象。\n", "输出单个 JSON 对象。\n" + ENTITY_OWNERSHIP_RULE, 1
+    "Output a single JSON object", ENTITY_OWNERSHIP_RULE + "Output a single JSON object", 1
 )
 ALIAS_EVIDENCE_RULE = (
     "\n对每个实体，先输出 alias_evidence 数组，再输出 aliases。"
@@ -68,7 +68,7 @@ ALIAS_EVIDENCE_RULE = (
     "没有足够的依据时，两个数组均留空。不要因为别名存疑而遗漏该实体或其事实、事件。"
 )
 ALIAS_EVIDENCE_PROMPT = ENTITY_OWNERSHIP_PROMPT.replace(
-    "同一实体复用局部 ID。", "同一实体复用局部 ID。" + ALIAS_EVIDENCE_RULE + "\n", 1
+    "Reuse the same local ID", "Reuse the same local ID" + ALIAS_EVIDENCE_RULE + "\n", 1
 )
 ALIAS_LINK_RULE = (
     "先识别原文中独立的实体，为每个实际对象分配局部 ID。"
@@ -80,24 +80,24 @@ ALIAS_LINK_RULE = (
     "entities 中不要填写 aliases，所有别名统一输出在 alias_assignments 数组。\n"
 )
 ALIAS_LINK_PROMPT = (
-    BASELINE_EXTRACT.replace("输出单个 JSON 对象。\n", "输出单个 JSON 对象。\n" + ALIAS_LINK_RULE, 1)
+    BASELINE_EXTRACT.replace("Output a single JSON object", ALIAS_LINK_RULE + "Output a single JSON object", 1)
     .replace(',"aliases":[]', "")
     .replace(
         '"facts":',
-        '"alias_assignments":[{"entity_id":"a","alias":"小张","quote":"张三（又称小张）"}],\n'
+        '"alias_assignments":[{"entity_id":"a","alias":"Al","quote":"Alice (also known as Al)"}],\n'
         '"facts":',
         1,
     )
 )
 ALIAS_DEFINITION_PROMPT = BASELINE_EXTRACT.replace(
-    "示例仅示字段", ALIAS_DEFINITION_RULE + "示例仅示字段", 1
+    "Rules:\n", "Rules:\n" + ALIAS_DEFINITION_RULE, 1
 )
 DIALOGUE_FORMAT_RULE = (
     "当前语料是对话记录。每条记录的格式为 [时间] Speaker 编号 (姓名): 发言内容。"
     "冒号左侧标记实际说话者，右侧是这个人说的话。每个 Speaker 行是一轮独立发言。\n"
 )
 DIALOGUE_FORMAT_PROMPT = ALIAS_DEFINITION_PROMPT.replace(
-    "输出单个 JSON 对象。\n", "输出单个 JSON 对象。\n" + DIALOGUE_FORMAT_RULE, 1
+    "Output a single JSON object", DIALOGUE_FORMAT_RULE + "Output a single JSON object", 1
 )
 PROFILES = {
     "alias": BASELINE_EXTRACT + ALIAS_RULE,

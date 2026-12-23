@@ -52,7 +52,7 @@ def test_build_memory_pins_scene_text_and_metadata():
     try:
         mem.set_scene("第一章·场景01", "场景原文完整内容。", "2039-07-01 08:00:00")
         out = mem.learn("LLM 自己转述的内容（不应入图）")
-        assert "已写入" in out
+        assert "Ingested:" in out
         assert len(mcs.ingest_calls) == 1
         data, metadata = mcs.ingest_calls[0]
         assert isinstance(data, IngestInput)
@@ -191,7 +191,7 @@ def test_associate_missing_seed_has_empty_capture():
     graph = Graph(":memory:")
     mem = CapturingMemory(lambda: graph)
     try:
-        assert mem.associate("ghost", 60) == "(无)"
+        assert mem.associate("ghost", 60) == "(none)"
         assert mem.records[-1]["nodes"] == []
     finally:
         mem.shutdown()

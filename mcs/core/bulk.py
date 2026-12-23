@@ -77,7 +77,9 @@ def extract(writer, text, path):
                     )
                 write(path, best)
                 return best
-            prompt = f"重新抽取。上次未通过校验 ({type(exc).__name__})。只输出合法 JSON；quote 从原文连续复制，time 必须出现在自己的 quote 中。所有 refs 必须已声明。原文如下：\n{text}"
+            from .ingest import EXTRACT_RETRY
+
+            prompt = f"{EXTRACT_RETRY}Error type: {type(exc).__name__}.\nEnsure all refs are declared.\n{text}"
 
 
 def batches(jobs, width):

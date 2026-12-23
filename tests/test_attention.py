@@ -91,7 +91,7 @@ def test_declared_gaps_allow_one_more_lookup():
         ],
         setup,
     )
-    assert "仍有 pending" in calls[2]["messages"][-1]["content"]
+    assert "Pending items remain" in calls[2]["messages"][-1]["content"]
     assert sum(e.kind == "pending_check" for e in trace.context_events) == 1
 
 
@@ -122,7 +122,7 @@ def test_staged_forgetting_retains_original_offset():
     state.attention.observe("read_source", {}, "R1", rec, state.events)
     state.focus = "B"
     assert "例外已撤销" in state.project(1024)
-    assert json.loads(state.project(512))["跨焦点摘录"]["A"] == ["R1", ""]
+    assert json.loads(state.project(512))["cross_focus_excerpts"]["A"] == ["R1", ""]
     assert "例外" not in state.project(256)
     assert state.restore({"ref": "R1", "offset": 1250}).split("\n", 1)[1] == raw[1250:]
 
@@ -150,7 +150,7 @@ def test_chunk_stage_and_restore_view_preserve_offset_and_text():
         "restore",
     }
     assert len(calls[2]["tools"]) > 3
-    assert "连续重复140次" in calls[3]["messages"][-1]["content"]
+    assert "repeated 140x consecutively" in calls[3]["messages"][-1]["content"]
     assert trace.evidence["R3"].endswith(raw)
     assert trace.evidence["R4"].endswith(raw[-6:])
 
@@ -210,7 +210,7 @@ def test_optional_review_cannot_overrun_task_budget():
     agent.memory.read_source = lambda node_id: f"[id:{node_id}] 记录"
     try:
         reply = agent.chat("比较")
-        assert "未完成复核" in reply and "初步 [R1]" in reply
+        assert "before review completed" in reply and "初步 [R1]" in reply
     finally:
         agent.memory.shutdown()
 
@@ -261,7 +261,7 @@ def test_complete_new_node_displaces_history_and_can_be_restored():
         for payload in calls[2:]:
             message = payload["messages"][-1]["content"]
             assert "旧焦点资料" not in message
-            node = json.loads(message.split("（JSON 数据）\n")[1])["node"]
+            node = json.loads(message.split("(JSON data)\n")[1])["node"]
             assert node["text"] == expected and "next offset" not in expected
         assert sum(e.kind == "node_admitted" for e in traces[0].context_events) == 2
         assert any(e.kind == "reserve" for e in traces[0].context_events)
@@ -284,7 +284,7 @@ def test_indivisible_node_larger_than_hard_window_never_sent():
     )
     agent.memory.associate = lambda **kw: "整组" * 6000
     try:
-        assert "分裂节点" in agent.chat("读取")
+        assert "split the node" in agent.chat("读取")
         assert len(calls) == 1
     finally:
         agent.memory.shutdown()

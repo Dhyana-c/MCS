@@ -279,8 +279,8 @@ def test_retired_arbitration_is_unavailable_even_with_legacy_config():
     assert "arbitrate" not in agent.system_prompt
     assert "learn" not in agent.system_prompt
     for name in BUILTIN_TOOLS:
-        assert (f"- {name}：" in agent.system_prompt) == (name in agent.dispatch)
-        assert f"- {name}：" in DEFAULT_SYSTEM_PROMPT
+        assert (f"- {name}:" in agent.system_prompt) == (name in agent.dispatch)
+        assert f"- {name}:" in DEFAULT_SYSTEM_PROMPT
 
 
 def test_graph_tool_arg_validation_and_chunk_nav_and_lang_framing():
@@ -353,8 +353,8 @@ def test_graph_tool_arg_validation_and_chunk_nav_and_lang_framing():
 
         # Verify English question uses English system language header and runtime framing.
         agent.chat("Where is Alice working?")
-        assert captured and "本轮工作材料" not in captured[0]
+        assert captured and "Working material" not in captured[0]
         assert sys_captured and "# Response Language" in sys_captured[0]
-        assert "# 当前记忆图主题" not in sys_captured[0]
+        assert "Current Memory Graph Topics" in sys_captured[0]
     finally:
         graph.shutdown()

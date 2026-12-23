@@ -72,11 +72,11 @@ class Attention:
                 end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
                 parts.append(text[marker.start() : end])
                 self.samples.add(key)
-        return "".join(parts) if len(parts) > 1 else "(本次抽样没有新事件)"
+        return "".join(parts) if len(parts) > 1 else "(no new events in this sample)"
 
     def observe(self, name, args, ref, record, events):
         result = record.text
-        if result.startswith("[error]") or result.strip().split("\n")[-1] in {"(无)", ""}:
+        if result.startswith("[error]") or result.strip().split("\n")[-1] in {"(none)", ""}:
             return False
         ids = IDS.findall(result)
         if name in {"search", "associate", "events_for", "timeline", "recall"} and ids:

@@ -44,20 +44,20 @@ _REF_RE = re.compile(r"\[R\d+\]|#\d+|\[id:[^\]\s]+\]")
 _MARKER_LINE_RE = re.compile(r"^\s*(?:(?:PIN|UNPIN|USED):.*|FINISH)\s*$\n?", re.MULTILINE)
 
 REFUSAL_MESSAGE = (
-    "[预算耗尽] 新工具结果未注入（本次调用未执行）。"
-    "请用 UNPIN: #k 换出不再需要的 pin 项，或用 FINISH 收尾作答。"
+    "[budget exhausted] New tool result was not injected (this call was not executed). "
+    "Use UNPIN: #k to drop unneeded pinned items, or end with FINISH and answer."
 )
 
 CONTEXT_MANAGEMENT_PROMPT = (
-    "# 会话上下文管理（预算开启）\n"
-    "- 较早的工具结果会折叠为一行存根「[已折叠 #k] 工具(参数) → [id:...]」；"
-    "细节可按 [id:...] 经 associate 等取回，或直接 PIN: #k 恢复该存根全文（遗忘可逆）。\n"
-    "- 确认某结果支撑最终答案时，在回复末尾单独一行 `PIN: #k`（可多个，空格分隔）"
-    "钉住防折叠；不再需要时 `UNPIN: #k` 换出。探索性结果不要 pin。\n"
-    "- 判断无需再探索、可以作答时，在最终回复末尾单独一行 `FINISH`，"
-    "下一行 `USED: #k` 引用支撑答案的存根编号或节点 id。\n"
-    "- 「与存根 #k 同参」表示该调用此前发过：仅当积累的上下文已变化、值得重看时才重发。\n"
-    "- 收到 [预算耗尽] 时：UNPIN 换出不需要的项，或直接 FINISH 收尾。"
+    "# Session Context Management (Budget Active)\n"
+    "- Older tool results fold into a one-line stub `[folded #k] tool(args) -> [id:...]`; "
+    "details can be re-fetched via associate using [id:...], or restored verbatim with `PIN: #k`.\n"
+    "- When a result supports your final answer, add a standalone line `PIN: #k` (space-separated for multiple) "
+    "to prevent folding; use `UNPIN: #k` when no longer needed. Do not pin exploratory results.\n"
+    "- When ready to answer without further calls, end with a standalone line `FINISH`, "
+    "followed by `USED: #k` citing the supporting stub numbers or node IDs.\n"
+    "- `(same args as stub #k)` marks a repeated call: retry only if accumulated context has changed.\n"
+    "- On `[budget exhausted]`: UNPIN unneeded items or FINISH directly."
 )
 
 
@@ -131,7 +131,7 @@ class SessionContext:
             (r for r in reversed(self.records) if r.args_key == key and not r.evicted),
             None,
         )
-        annotated = f"（与存根 #{dup.stub_no} 同参）\n{result}" if dup else result
+        annotated = f"(same args as stub #{dup.stub_no})\n{result}" if dup else result
         pins_now = frozenset(r.stub_no for r in self.records if r.pinned and not r.evicted)
         if dup is not None:
             # 盲目重复 = 同参重发且 pin 集自上次该调用以来无变化（有意重看不算震荡）
@@ -140,7 +140,7 @@ class SessionContext:
                 ContextEvent(
                     kind="dup_call",
                     stub_no=dup.stub_no,
-                    detail=f"{name}({brief}) pin集{'未变' if blind else '已变'}",
+                    detail=f"{name}({brief}) pins {'unchanged' if blind else 'changed'}",
                 )
             )
 
@@ -298,7 +298,7 @@ class SessionContext:
                 view.append(msg)
                 continue
             if rec.evicted:
-                view.append({**msg, "content": f"[已逐出 #{rec.stub_no}]"})
+                view.append({**msg, "content": f"[evicted #{rec.stub_no}]"})
                 continue
             foldable = (
                 not rec.pinned
@@ -328,28 +328,23 @@ class SessionContext:
             view.append({**msg, "content": stub})
         base = sum(self.count(_message_text(m)) for m in view)
         if finalize:
-            # 收尾轮：轮次已尽仍未作答，硬指令立即交付（forced 从无答案失败降级为降级交付）。
-            # 据实作答优先：只要检索到与问题相关的事实就据此作答（哪怕不完整），仅当完全
-            # 无相关结果才弃答——避免 deepseek 收尾轮过度保守弃答（locomo v8 cat4 single-hop
-            # 31% 误弃答）。adv 题若确无相关事实仍走 Insufficient 出口。
             budget_section = (
-                "\n\n# 会话预算\n轮次已尽。这是收尾轮：基于已检索到的结果给出最终答案——"
-                "只要存在与问题相关的事实，就据此作答（哪怕不完整，先给结论），不要轻易说"
-                "「信息不足」；以 `USED:` 列出支撑引用。\n"
-                "**必须用纯文字直接作答**：禁止输出 <tool_calls>、<invoke> 等 XML 标记或"
-                "「Let me search / let me check」等探索语（工具已不可用，此类输出不会被执行）。"
-                "即使信息不全，也据已检索到的最相关事实给出文字答案。"
-                "仅当确实未检索到任何与问题相关的事实时，才回答：Insufficient information."
+                "\n\n# Session Budget\nTurns exhausted. This is the finalization turn: deliver the final answer from retrieved results—"
+                "if any relevant facts were retrieved, answer from them (conclusion first, even if incomplete) rather than defaulting to "
+                "insufficient information; list supporting refs with `USED:`.\n"
+                "**Reply in plain text only**: do NOT emit <tool_calls>, <invoke>, or exploratory phrasing such as "
+                "'Let me search / let me check' (tools are unavailable and will not execute). "
+                "Reply `Insufficient information.` only if no relevant facts were retrieved at all."
             )
         elif turns_left <= 1:
             budget_section = (
-                f"\n\n# 会话预算\n已用约 {base}/{self.budget} token，这是最后一轮："
-                f"请直接输出最终答案 + `USED:` 支撑引用（FINISH 收尾），不要再调用工具。"
+                f"\n\n# Session Budget\nApprox. {base}/{self.budget} tokens used. This is the final turn: "
+                "output the final answer + `USED:` supporting refs directly (close with FINISH); do not call tools."
             )
         else:
             budget_section = (
-                f"\n\n# 会话预算\n已用约 {base}/{self.budget} token，剩余轮次 {turns_left}。"
-                f"预算或轮次将尽时，基于已 pin 的结果用 FINISH 收尾作答。"
+                f"\n\n# Session Budget\nApprox. {base}/{self.budget} tokens used; {turns_left} turns remaining. "
+                "As budget or turns run low, answer from pinned results and close with FINISH."
             )
         view[0] = {**view[0], "content": (view[0].get("content") or "") + budget_section}
         # 预算段插入后按最终视图重算（估算 == 发送口径：发送什么就估什么，不做分段近似）
@@ -359,12 +354,12 @@ class SessionContext:
     def _stub_line(self, rec: _ToolRecord, seen_ids: set[str]) -> str:
         new_ids = [i for i in rec.node_ids if i not in seen_ids]
         if rec.node_ids:
-            shown = ", ".join(f"[id:{i}]" for i in new_ids) or "(均已见)"
+            shown = ", ".join(f"[id:{i}]" for i in new_ids) or "(all seen)"
             dup = len(rec.node_ids) - len(new_ids)
-            body = f"{len(rec.node_ids)} 节点: {shown}" + (f" (+{dup} 已见)" if dup else "")
+            body = f"{len(rec.node_ids)} nodes: {shown}" + (f" (+{dup} seen)" if dup else "")
         else:
-            body = rec.result_head or "(无节点)"
-        return f"[已折叠 #{rec.stub_no}] {rec.tool_name}({rec.args_brief}) → {body}"
+            body = rec.result_head or "(no nodes)"
+        return f"[folded #{rec.stub_no}] {rec.tool_name}({rec.args_brief}) -> {body}"
 
     def _pinned_tokens(self, history: list[dict]) -> int:
         return sum(

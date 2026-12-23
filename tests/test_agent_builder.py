@@ -118,7 +118,7 @@ def test_factory_filters_default_instructions(tmp_db):
     )
     try:
         assert set(agent.dispatch) == {"timeline"}
-        assert "- timeline：" in agent.system_prompt
+        assert "- timeline:" in agent.system_prompt
         assert "recall" not in agent.system_prompt
         assert "learn" not in agent.system_prompt
     finally:

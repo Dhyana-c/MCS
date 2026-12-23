@@ -23,21 +23,21 @@ EXTRACT_SCHEMA: dict[str, Any] = {
     "properties": {
         "entities": {
             "type": "array",
-            "description": "原文中出现的实体与有意义的公共组织/概念；同一实体复用局部 id",
+            "description": "Entities and meaningful shared organizations/concepts appearing in the source; reuse local id for the same entity.",
             "items": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "块内局部 ID（如 a、b）"},
-                    "name": {"type": "string", "description": "实体名称（保留原文语言）"},
+                    "id": {"type": "string", "description": "Local ID within this chunk (e.g., a, b)."},
+                    "name": {"type": "string", "description": "Entity name in the original source language."},
                     "description": {
                         "type": "string",
-                        "description": "简短身份限定（如同名区分、所属组织）",
+                        "description": "Brief identity qualifier (e.g., namesake disambiguation, organization affiliation).",
                     },
-                    "quote": {"type": "string", "description": "逐字连续复制自 material 的片段"},
+                    "quote": {"type": "string", "description": "Verbatim contiguous substring copied from material."},
                     "aliases": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "原文出现过的别名/简称",
+                        "description": "Explicit alternate names/abbreviations for this exact entity in the source (never names used for other entities).",
                     },
                 },
                 "required": ["id", "name", "quote"],
@@ -45,19 +45,19 @@ EXTRACT_SCHEMA: dict[str, Any] = {
         },
         "facts": {
             "type": "array",
-            "description": "无明确发生时间的独立命题；保留否定、范围与例外，至少引用两个不同实体",
+            "description": "Independent propositions without an explicit occurrence time; preserve negations, scope, and exceptions, referencing at least two distinct entities.",
             "items": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "用明确人名替代代词后的事实陈述"},
+                    "text": {"type": "string", "description": "Fact statement with pronouns replaced by explicit entity names."},
                     "refs": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "已声明的实体局部 ID 列表",
+                        "description": "Declared local entity IDs referenced by this fact.",
                     },
                     "quote": {
                         "type": "string",
-                        "description": "逐字连续复制自 material 的完整句片段（禁止拼接）",
+                        "description": "Verbatim contiguous sentence span from material (never splice).",
                     },
                 },
                 "required": ["text", "refs", "quote"],
@@ -65,33 +65,33 @@ EXTRACT_SCHEMA: dict[str, Any] = {
         },
         "events": {
             "type": "array",
-            "description": "带明确发生时间的命题；每次发生独立一条，不得由过去事件猜测当前状态",
+            "description": "Propositions with an explicit occurrence time; one entry per occurrence; never infer current state from past events.",
             "items": {
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "事件简要陈述"},
+                    "text": {"type": "string", "description": "Concise event statement."},
                     "refs": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "已声明的实体局部 ID 列表",
+                        "description": "Declared local entity IDs participating in this event.",
                     },
                     "quote": {
                         "type": "string",
-                        "description": "完整事件原文（逐字连续复制，禁止改写或概括）",
+                        "description": "Full verbatim event span (contiguous copy; no paraphrasing or summarizing).",
                     },
                     "time": {
                         "type": "string",
-                        "description": "逐字连续出现在本条 quote 内的时间表达",
+                        "description": "Time expression appearing verbatim and contiguously inside this event's quote.",
                     },
                     "date": {
                         "type": ["string", "null"],
-                        "description": "YYYY、YYYY-MM、YYYY-MM-DD；无可靠参照时填 null",
+                        "description": "YYYY, YYYY-MM, or YYYY-MM-DD when reliably anchored in source; otherwise null (never guess from publication date).",
                     },
                     "through": {
                         "type": ["string", "null"],
-                        "description": "时间范围结束日期（含末日），否则省略或 null",
+                        "description": "Inclusive end date for a range (same precision rule), or omit/null.",
                     },
-                    "anchor": {"type": ["string", "null"], "description": "可选时间锚点说明"},
+                    "anchor": {"type": ["string", "null"], "description": "Optional temporal anchor note."},
                 },
                 "required": ["text", "refs", "quote", "time"],
             },
@@ -105,7 +105,7 @@ RESOLVE_SCHEMA: dict[str, Any] = {
     "properties": {
         "matches": {
             "type": "object",
-            "description": "键为当前组 id，值为本组提供的候选令牌（如 k0）；不同或存疑一律省略，禁止填原始 E.../F... ID",
+            "description": "Map each group item id to a candidate token from that group (e.g., k0). Omit any different or uncertain item; never pass raw E.../F... IDs.",
             "additionalProperties": {"type": "string"},
         }
     },

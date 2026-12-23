@@ -99,7 +99,7 @@ def test_fold_after_n_turns_keeps_recent_full():
     tools = _tool_msgs(turn2)
     assert len(tools) == 2
     # turn0 的结果（距今 2 轮）折叠：一行存根、保留全部触达 id
-    assert tools[0]["content"].startswith("[已折叠 #1] search")
+    assert tools[0]["content"].startswith("[folded #1] search")
     assert "[id:A1]" in tools[0]["content"] and "[id:A2]" in tools[0]["content"]
     # turn1 的结果（距今 1 轮 < N=2）保持全文
     assert tools[1]["content"].startswith("[memory] 种子")
@@ -124,7 +124,7 @@ def test_fold_idempotent_across_turns():
     stub_t2 = _tool_msgs(sent[2])[0]["content"]
     stub_t3 = _tool_msgs(sent[3])[0]["content"]
     assert stub_t2 == stub_t3  # 重算幂等
-    assert stub_t2.startswith("[已折叠 #1]")
+    assert stub_t2.startswith("[folded #1]")
 
 
 def test_window_level_id_dedup_first_seen_kept():
@@ -146,7 +146,7 @@ def test_window_level_id_dedup_first_seen_kept():
     assert "[id:A1]" in stub1  # 首见在最早存根
     assert "[id:x9]" in stub2  # 本存根的新 id 保留
     assert "[id:A1]" not in stub2  # 已见 id 不重复列
-    assert "(+1 已见)" in stub2
+    assert "(+1 seen)" in stub2
 
 
 def test_same_args_annotated_not_intercepted():
@@ -164,11 +164,11 @@ def test_same_args_annotated_not_intercepted():
     agent.chat("问")
     assert memory.search_calls == ["A", "A"]  # 工具真的执行了两次
     second = _tool_msgs(sent[2])[1]["content"]
-    assert second.startswith("（与存根 #1 同参）\n")
+    assert second.startswith("(same args as stub #1)\n")
     assert "[memory] 种子" in second  # 全文注入，未被缓存/截断
     dups = [e for e in traces[0].context_events if e.kind == "dup_call"]
     assert len(dups) == 1 and dups[0].stub_no == 1
-    assert "pin集未变" in dups[0].detail  # 无 pin 变化的同参重发 = 盲目重复（观测口径）
+    assert "pins unchanged" in dups[0].detail
 
 
 def test_default_off_zero_change():
@@ -187,9 +187,9 @@ def test_default_off_zero_change():
     reply = agent.chat("问")
     assert reply == "答\nFINISH\nUSED: #1"  # 标记不剥离（未开启零变化）
     last = sent[-1]
-    assert all("[已折叠" not in (m.get("content") or "") for m in last)
-    assert all("（与存根" not in (m.get("content") or "") for m in last)
-    assert "# 会话预算" not in last[0]["content"]
+    assert all("[folded" not in (m.get("content") or "") for m in last)
+    assert all("(same args as stub" not in (m.get("content") or "") for m in last)
+    assert "# Session Budget" not in last[0]["content"]
     assert CONTEXT_MANAGEMENT_PROMPT not in last[0]["content"]
     assert traces[0].context_events == []
     assert traces[0].termination == "implicit"
@@ -207,11 +207,11 @@ def test_budget_section_and_management_prompt_injected():
     _agent(memory, llm).chat("问")
     for view in sent:
         sys = view[0]["content"]
-        assert "# 会话上下文管理" in sys
-        assert "# 会话预算" in sys and "剩余轮次" in sys
+        assert "# Session Context Management" in sys
+        assert "# Session Budget" in sys and "turns remaining" in sys
     # 剩余轮次逐轮递减
-    assert "剩余轮次 6" in sent[0][0]["content"]
-    assert "剩余轮次 5" in sent[1][0]["content"]
+    assert "6 turns remaining" in sent[0][0]["content"]
+    assert "5 turns remaining" in sent[1][0]["content"]
 
 
 def test_fold_event_traced():
@@ -250,11 +250,11 @@ def test_pin_prevents_fold_and_restores_folded():
     agent = _agent(memory, llm, fold_after_turns=1)
     agent.chat("问")
     # turn2 发送时 #1 已折叠（PIN 在 turn2 回复里才声明）
-    assert _tool_msgs(sent[2])[0]["content"].startswith("[已折叠 #1]")
+    assert _tool_msgs(sent[2])[0]["content"].startswith("[folded #1]")
     # turn3：#1 被 pin → 恢复全文；#2 未 pin → 折叠
     tools = _tool_msgs(sent[3])
     assert tools[0]["content"].startswith("[memory] 种子")
-    assert tools[1]["content"].startswith("[已折叠 #2]")
+    assert tools[1]["content"].startswith("[folded #2]")
 
 
 def test_unpin_allows_fold_again():
@@ -274,7 +274,8 @@ def test_unpin_allows_fold_again():
     # turn2 发送：#1 pinned → 全文
     assert _tool_msgs(sent[2])[0]["content"].startswith("[memory] 种子")
     # turn3 发送：#1 已 UNPIN → 重新可折叠
-    assert _tool_msgs(sent[3])[0]["content"].startswith("[已折叠 #1]")
+    assert _tool_msgs(sent[3])[0]["content"].startswith("[folded #1]")
+    # turn3 is after UNPIN
 
 
 def test_pin_cap_rejects_and_traces():
@@ -294,7 +295,8 @@ def test_pin_cap_rejects_and_traces():
     assert any(e.kind == "pin_rejected" and e.stub_no == 1 for e in traces[0].context_events)
     assert not any(e.kind == "pin" for e in traces[0].context_events)
     # 拒绝后 #1 照常折叠
-    assert _tool_msgs(sent[3])[0]["content"].startswith("[已折叠 #1]")
+    assert _tool_msgs(sent[3])[0]["content"].startswith("[folded #1]")
+    # turn3 is after UNPIN
 
 
 def test_fallback_chain_emergency_fold_then_evict():
@@ -318,14 +320,14 @@ def test_fallback_chain_emergency_fold_then_evict():
     # 预算 = 底座 + 500：每条结果 ~900 字符、存根 ~340。turn1 紧急折叠 #1 后放得下；
     # turn2 两条存根 ~680 + assistants 仍超 → 逐出 #1 → 放得下（不死锁）
     base = len(
-        f"S\n\n{LANGUAGE_FOLLOW_PROMPT}\n\n# 当前记忆图主题\n(尚未生成)"
+        f"S\n\n{LANGUAGE_FOLLOW_PROMPT}\n\n# Current Memory Graph Topics\n(not generated yet)"
         f"\n\n{CONTEXT_MANAGEMENT_PROMPT}"
     ) + len("问")
-    agent = _agent(memory, llm, budget=base + 500, on_trace=traces.append)
+    agent = _agent(memory, llm, budget=base + 560, on_trace=traces.append)
     assert agent.chat("问") == "ok"  # 正常收尾——MUST NOT 死锁
     tools = _tool_msgs(sent[2])
-    assert tools[0]["content"] == "[已逐出 #1]"
-    assert tools[1]["content"].startswith("[已折叠 #2]")
+    assert tools[0]["content"] == "[evicted #1]"
+    assert tools[1]["content"].startswith("[folded #2]")
     kinds = [e.kind for e in traces[0].context_events]
     assert "fold" in kinds and "evict" in kinds
 
@@ -344,7 +346,7 @@ def test_exhausted_rejects_injection_then_finish():
     reply = agent.chat("问")
     assert reply == "记忆无从查证。"
     assert memory.search_calls == []  # 拒绝注入 = 不执行工具
-    assert "[预算耗尽]" in _tool_msgs(sent[1])[0]["content"]
+    assert "[budget exhausted]" in _tool_msgs(sent[1])[0]["content"]
     kinds = [e.kind for e in traces[0].context_events]
     assert "overflow" in kinds and "reject" in kinds
     assert traces[0].termination == "finish"
@@ -417,8 +419,8 @@ def test_last_turn_directive_injected():
     )
     MemoryAgent(memory, llm, system_prompt="S", max_turns=2,
                 context_budget=100_000, token_counter=len).chat("问")
-    assert "剩余轮次" in sent[0][0]["content"]  # 首轮：常规预算段
-    assert "最后一轮" in sent[1][0]["content"]  # 末轮：收尾指令
+    assert "turns remaining" in sent[0][0]["content"]  # first turn: normal budget section
+    assert "final turn" in sent[1][0]["content"]  # last turn: wrap-up directive
 
 
 def test_finalize_turn_delivers_after_max_turns():
@@ -444,7 +446,7 @@ def test_finalize_turn_delivers_after_max_turns():
                         on_trace=traces.append)
     assert agent.chat("问") == "降级交付的答案。"
     assert len(sent) == 3  # max_turns=2 + 收尾轮 1 次（有界）
-    assert "收尾轮" in sent[2][0]["content"]
+    assert "finalization turn" in sent[2][0]["content"]
     assert traces[0].termination == "finalized"
     assert traces[0].used_refs == ["[id:A1]"]
 
@@ -458,7 +460,7 @@ def test_finalize_turn_still_toolcall_falls_back_forced():
         return _assistant(tool_calls=[_tc("x", "search", '{"query": "q"}')])
 
     agent = _agent(memory, llm, on_trace=traces.append)
-    assert "最大轮次" in agent.chat("问")
+    assert "maximum turns" in agent.chat("问")
     assert traces[0].termination == "forced"
 
 
@@ -473,6 +475,6 @@ def test_forced_no_finalize_when_budget_off():
         return _assistant(tool_calls=[_tc("x", "search", '{"query": "q"}')])
 
     agent = MemoryAgent(memory, llm, max_turns=3, on_trace=traces.append)
-    assert "最大轮次" in agent.chat("问")
+    assert "maximum turns" in agent.chat("问")
     assert calls["n"] == 3  # 无 +1 收尾轮
     assert traces[0].termination == "forced"

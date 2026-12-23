@@ -105,7 +105,7 @@ def test_read_source_captures_native_node_even_without_sources():
     mem, node_id = _memory(with_node=True)
     try:
         out = mem.read_source(node_id)
-        assert out == "(无)"
+        assert out == "(none)"
         assert [x.id for x in mem.records[-1]["nodes"]] == [node_id]
     finally:
         mem.shutdown()
@@ -115,7 +115,7 @@ def test_read_source_missing_node_captures_empty():
     mem, _ = _memory()
     try:
         out = mem.read_source("ghost")
-        assert out == "(无)"
+        assert out == "(none)"
         assert mem.records[-1]["nodes"] == []
     finally:
         mem.shutdown()

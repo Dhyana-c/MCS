@@ -152,7 +152,7 @@ def test_max_turns_fallback():
 
     agent = MemoryAgent(memory, llm, max_turns=3)
     result = agent.chat("无限工具")
-    assert "最大轮次" in result
+    assert "maximum turns" in result
     assert len(memory.search_calls) == 3  # 跑满 3 轮
 
 
@@ -254,17 +254,17 @@ def _capture_system(memory, summary_budget: int = 1000) -> str:
 
 def test_summary_injected_into_system():
     sys = _capture_system(_SummaryMemory("这张图关于机器学习"))
-    assert "# 当前记忆图主题" in sys
+    assert "# Current Memory Graph Topics" in sys
     assert "这张图关于机器学习" in sys
 
 
 def test_empty_summary_uses_placeholder():
-    assert "(尚未生成)" in _capture_system(_SummaryMemory(""))
+    assert "(not generated yet)" in _capture_system(_SummaryMemory(""))
 
 
 def test_memory_without_graph_summary_degrades():
     """裸 FakeMemory（无 graph_summary）→ _fetch_summary 返回空、不抛、占位降级。"""
-    assert "(尚未生成)" in _capture_system(FakeMemory())
+    assert "(not generated yet)" in _capture_system(FakeMemory())
 
 
 def test_summary_truncated_to_budget():
@@ -277,21 +277,21 @@ def test_summary_truncated_to_budget():
 def test_system_prompt_has_routing_sections():
     """路由 prompt 含「何时直接答 / 何时探索 / 不假装记得上文」段（spec MODIFIED）。"""
     sys = _capture_system(_SummaryMemory(""))
-    assert "何时直接回答" in sys
-    assert "何时探索记忆图" in sys
-    assert "假装记得本轮之前" in sys  # 过渡态诚实约束（不要假装记得上文）
+    assert "When to Answer Directly" in sys
+    assert "When to Explore the Memory Graph" in sys
+    assert "unrecorded turns" in sys
 
 
 def test_language_follow_appended_to_any_system_prompt():
     """语言跟随规则追加在任意 system_prompt 之后（含自定义——bench 覆盖 prompt 也吃到）。"""
     sys = _capture_system(_SummaryMemory(""))
-    assert "# 回答语言" in sys  # 默认 prompt
+    assert "# Response Language" in sys  # 默认 prompt
     agent = MemoryAgent(_SummaryMemory(""), lambda m, t: {"content": "ok"},
                         system_prompt="自定义角色")
     custom = agent._build_system("")
     assert custom.startswith("自定义角色")
-    assert "# 回答语言" in custom  # 自定义 prompt 同样追加
-    assert custom.index("自定义角色") < custom.index("# 回答语言") < custom.index("# 当前记忆图主题")
+    assert "# Response Language" in custom  # 自定义 prompt 同样追加
+    assert custom.index("自定义角色") < custom.index("# Response Language") < custom.index("# Current Memory Graph Topics")
 
 
 # === migration-audit-fixes · B1：chat 遇 shutdown 优雅收尾 ===
@@ -327,7 +327,7 @@ def test_chat_shutdown_terminates_gracefully():
         on_trace=traces.append, max_turns=5,
     )
     reply = agent.chat("q")
-    assert "关闭" in reply or "无法继续" in reply  # 降级文本
+    assert "shutting down" in reply or "cannot continue" in reply
     assert "[error]" not in reply  # 非兜底 [error]
     ct = traces[0]
     assert ct.termination == "shutting_down"

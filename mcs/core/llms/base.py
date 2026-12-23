@@ -75,6 +75,6 @@ def bounded_chat(
     """Run ``llm.chat`` while enforcing budget admission for non-built-in adapters."""
     if not getattr(llm, "manages_budget", False):
         if budget.strict:
-            raise BudgetError("严格模式需要受控的模型适配器")
+            raise BudgetError("Strict mode requires a budget-managed model adapter")
         guard({"messages": messages, "tools": tools})
     return llm.chat(messages, tools)

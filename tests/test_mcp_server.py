@@ -156,7 +156,7 @@ def test_run_ingest_real_graph_returns_legacy_status():
     try:
         server = MCPServer.from_agent(_FakeAgent(memory=graph))
         result = server.run_ingest("张三")
-        assert result == "已写入：抽取概念 1、新增/合并节点 +1、persisted=yes"
+        assert result == "Ingested: concepts 1, added/merged nodes +1, persisted=yes"
     finally:
         graph.shutdown()
 

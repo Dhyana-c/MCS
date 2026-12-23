@@ -147,7 +147,7 @@ def test_generalize_is_read_only_and_summary_is_deterministic(tmp_path):
         before = graph.store.db.total_changes
         assert graph.generalize([result["entities"]["a"], "missing"], "组织") == "共同主题"
         assert graph.store.db.total_changes == before
-        assert "实体 1" in graph.graph_summary()
+        assert "Entities 1" in graph.graph_summary()
     finally:
         graph.shutdown()
     with pytest.raises(MemoryShuttingDown):
@@ -246,7 +246,7 @@ def test_native_agent_budget_and_storage(tmp_path):
     try:
         agent = MemoryAgent(graph, llm)
         assert agent.request_budget is graph.budget
-        assert "预算保护" in agent.chat("query")
+        assert "Budget guard" in agent.chat("query")
         wrapped = MemoryAgent(MCS(graph), llm)
         assert wrapped.memory is graph and wrapped.request_budget is graph.budget
         with pytest.raises(ValueError, match="storage"):

@@ -82,7 +82,7 @@ def test_pressure_matches_rendered_identities_and_local_scope():
         )
         keys = set(result["entities"].values()) | set(result["facts"])
         expected = {k: len(graph.associate(k).encode()) for k in keys}
-        assert "同名待区分" in graph.associate(result["entities"]["C"])
+        assert "ambiguous name:" in graph.associate(result["entities"]["C"])
         expected = {k: v for k, v in expected.items() if v > 204}
         for rows in [graph.pressure(), graph.pressure(keys)]:
             assert {r["src"]: r["cost"] for r in rows if r["src"] in keys} == expected

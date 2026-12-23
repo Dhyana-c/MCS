@@ -512,7 +512,7 @@ def test_tool_call_trace_unknown_tool():
     ct = traces[0]
     assert len(ct.tool_calls) == 1
     assert ct.tool_calls[0].error is not None
-    assert "未知工具" in ct.tool_calls[0].error
+    assert "Unknown tool" in ct.tool_calls[0].error
 
 
 def test_chat_trace_user_message_and_reply_truncation():

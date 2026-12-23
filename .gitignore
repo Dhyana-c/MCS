@@ -48,6 +48,8 @@ bench/*/outputs/
 
 # Bench data files (not committed)
 bench/*/data/*.json
+bench/*/data/*.parquet
+bench/beam/data/
 
 # LoCoMo 数据：clone 仓库（locomo_repo / locomo_v2）+ 预处理缓存（不入 git）
 bench/locomo/data/locomo_repo/

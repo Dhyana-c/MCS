@@ -66,7 +66,7 @@ def test_random_event_sampling_keeps_original_and_survives_compaction(graph):
     assert all(r["content"] in doc for r in rows)
     assert len(graph.store.sample_events(person)) == 5
     assert "并未离职" in graph.events_for(person, 100)
-    assert graph.events_for(result["entities"]["1"]) == "(无)"
+    assert graph.events_for(result["entities"]["1"]) == "(none)"
     with pytest.raises(ValueError):
         graph.events_for(result["facts"][0])
     with pytest.raises(sqlite3.IntegrityError), graph.store.write() as db:
@@ -150,7 +150,7 @@ def test_output_limit_and_final_payload():
         data = {"n": 1000}
         guard(data)
         assert data["max_tokens"] == 90
-        with pytest.raises(TooLarge, match="累计"):
+        with pytest.raises(TooLarge, match="cumulative"):
             guard({"n": 1})
     with request_scope(RequestBudget()), pytest.raises(BudgetError):
         guard({})
@@ -196,7 +196,7 @@ def test_strict_refusal_before_transport():
     agent = create_agent(
         ":memory:", llm=provider(calls.append), budget=RequestBudget()
     )
-    assert "预算保护" in agent.chat("test")
+    assert "Budget guard" in agent.chat("test")
     assert not calls
     agent.memory.shutdown()
 
@@ -244,7 +244,7 @@ def test_search_cleans_stopwords_punctuation_and_includes_chunks(graph):
     res = graph.search("What does Nate want to do at the beach in Tampa?", mode="keyword", limit=12)
     assert "Tampa" in res
     # Default kind='all' includes raw chunk candidates as well as entities/facts.
-    assert "原文预览" in res
+    assert "source preview" in res
     # Passing a name instead of an entity ID to events_for tool returns a friendly hint.
     msg = _call_events_for(graph, {"entity_id": "Nate"})
     assert "Error: entity_id 'Nate' not found" in msg and "E..." in msg

@@ -42,21 +42,21 @@ class RequestBudget:
     def cost(self, payload: dict) -> int:
         if self.counter is None:
             if self.strict:
-                raise BudgetError("严格模式缺少可信的完整请求计数器")
+                raise BudgetError("Strict mode requires a trusted full-request token counter")
             # Approximation for local trials. No provider-independent token guarantee.
             count = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         else:
             try:
                 count = self.counter(payload)
             except Exception as exc:
-                raise BudgetError("请求计数失败") from exc
+                raise BudgetError("Request token counting failed") from exc
             if type(count) is not int or count <= 0:
-                raise BudgetError("无效请求计数")
+                raise BudgetError("Invalid request token count")
         window = self.window
         if "options" in payload:
             window = min(window, payload["options"].get("num_ctx", window))
         if count + self.output + self.margin > window:
-            raise TooLarge("请求超出模型窗口")
+            raise TooLarge("Request exceeds model context window")
         return count + self.output
 
 
@@ -70,10 +70,10 @@ class Ledger:
         cost = self.config.cost(payload)
         working = _working.get()
         if working and cost + self.config.margin > min(self.config.working, working):
-            raise TooLarge("请求超出日常工作预算")
+            raise TooLarge("Request exceeds working context budget")
         with self.lock:
             if self.spent + cost > self.config.total:
-                raise TooLarge("查询累计预算已用尽")
+                raise TooLarge("Query cumulative budget exhausted")
             if charge:
                 self.spent += cost
         return cost

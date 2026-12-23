@@ -111,7 +111,7 @@ def test_execution_layer_enforces_write_permissions_and_server_overrides():
         assert "revise" not in agent.dispatch
         assert "learn" in agent.dispatch
         assert "generalize" not in agent.dispatch
-        assert "你像一个严谨的资料研究员" in PROMPT
+        assert "Investigate rigorously" in PROMPT
         # Server override max_hops still applies after rejecting LLM-supplied max_hops.
         assert "unknown argument" in agent.dispatch["reason"][0](
             graph, {"source_id": "E1", "target_id": "E2", "max_hops": 10}
@@ -154,9 +154,9 @@ def test_host_native_tools_and_parameters_have_semantic_descriptions():
             assert fn.get("description", "").strip(), f"missing description on tool {name}"
             for prop_name, prop in fn["parameters"].get("properties", {}).items():
                 assert prop.get("description", "").strip(), f"missing description on {name}.{prop_name}"
-        assert "连通" in mgr.tool_specs["reason"]["function"]["description"]
+        assert "directed path" in mgr.tool_specs["reason"]["function"]["description"]
         assert "R..." in mgr.tool_specs["revise"]["function"]["parameters"]["properties"]["evidence"]["description"]
         assert "pending" in mgr.tool_specs["revise"]["function"]["description"]
-        assert "四阶段" in mgr.tool_specs["learn"]["function"]["description"]
+        assert "four-stage" in mgr.tool_specs["learn"]["function"]["description"]
     finally:
         graph.shutdown()

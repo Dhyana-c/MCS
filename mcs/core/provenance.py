@@ -307,4 +307,4 @@ def render(store, node_id, scope, limit, offset, before, after, start):
         lines.append(header + text)
     if len(docs) > limit:
         lines.append(f"[next offset={offset + limit}]")
-    return "\n".join(lines) or "(无)"
+    return "\n".join(lines) or "(none)"

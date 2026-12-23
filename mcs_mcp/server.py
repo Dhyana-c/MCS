@@ -279,29 +279,29 @@ def build_fastmcp(server: MCPServer) -> Any:
 
     @mcp_server.tool()
     async def query(query: str) -> str:
-        """在 MCS 记忆图中查询：agent ReAct 多步探索（search→associate→reason 等）后的自然语言答复。
+        """Query the MCS memory graph using the agent ReAct exploration loop (search -> associate -> reason, etc.).
 
-        答复可能含 [id:...] 节点引用；多轮 LLM 调用、耗时较长。偶发返回 agent 降级文本
-        （如「达到最大轮次」）属正常、非错误——增大 max_turns 或换支持 tool-calling 的模型可缓解。
+        Replies may cite [id:...] node handles and take multiple LLM turns. Occasional fallback replies
+        (e.g., max turns reached) are non-fatal—increase max_turns or use a stronger tool-calling model if needed.
         """
         try:
             return await asyncio.to_thread(server.run_query, query)
         except Exception as exc:  # 单次异常隔离，server 不崩
             logger.warning("query tool failed", exc_info=True)
-            return f"[error] query 失败：{type(exc).__name__}: {exc}"
+            return f"[error] query failed: {type(exc).__name__}: {exc}"
 
     @mcp_server.tool()
     async def ingest(text: str, work_id: str | None = None) -> str:
-        """向 MCS 记忆图摄入一段文本（agent.memory.learn 写图原语），返回写入状态摘要。
+        """Ingest text into the MCS memory graph (via agent.memory.learn) and return a concise write status summary.
 
-        自动抽取概念并入图（经 MCS 写管线、含 LLM 抽取阶段）；比 query 快（不经 agent
-        ReAct loop）。``work_id`` 非空时按该作品 universe 摄入（触发作品叙事事件抽取）。
+        Extracts concepts into the graph using the MCS ingest pipeline (includes LLM extraction).
+        When ``work_id`` is non-empty, ingests under that work universe (triggering narrative event extraction).
         """
         try:
             return await asyncio.to_thread(server.run_ingest, text, work_id)
         except Exception as exc:  # 单次异常隔离，server 不崩
             logger.warning("ingest tool failed", exc_info=True)
-            return f"[error] ingest 失败：{type(exc).__name__}: {exc}"
+            return f"[error] ingest failed: {type(exc).__name__}: {exc}"
 
     return mcp_server
 

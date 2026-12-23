@@ -120,21 +120,21 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "learn",
                 "description": (
-                    "把一段信息写入记忆图谱（复用 MCS 写管线，自动抽概念入图）。"
-                    "仅当用户明确要求记住时调用。"
+                    "Write text into the memory graph via the MCS ingest pipeline (extracts concepts automatically). "
+                    "Call only when the user explicitly asks to remember it."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "text": {
                             "type": "string",
-                            "description": "要记住的文本",
+                            "description": "Text to remember",
                         },
                         "work_id": {
                             "type": "string",
                             "description": (
-                                "作品标注（可选）：非空时文本归该作品 universe 摄入、"
-                                "触发作品叙事事件抽取；为空走现实世界。仅摄入作品文本时传。"
+                                "Optional work universe tag: when non-empty, ingests under that work universe "
+                                "and triggers narrative event extraction; omit for __reality__."
                             ),
                         },
                     },
@@ -143,7 +143,7 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             },
         },
         handler=_learn,
-        readonly=False,  # learn 是唯一写图工具——禁出于只读召回（/recall）
+        readonly=False,  # learn is the sole write tool—excluded from read-only recall
     ),
     "search": ToolSpec(
         name="search",
@@ -152,26 +152,25 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "search",
                 "description": (
-                    "搜索记忆图谱的种子节点作为导航入口，返回节点列表（含 id）。"
-                    "mode=keyword 按用户输入做关键词/字面匹配（主力，已实现）；"
-                    "mode=direct 返回顶层 hub 节点（无明确关键词时用，已实现）；"
-                    "mode=vector 向量检索（未实现，勿用）。"
+                    "Search the memory graph for entry seed nodes (returns nodes with IDs). "
+                    "mode=keyword does literal/keyword matching; mode=direct returns top hubs; "
+                    "use mode=vector only when backed by a vector-capable Graph."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "查询内容（自然语言）",
+                            "description": "Natural-language query",
                         },
                         "mode": {
                             "type": "string",
                             "enum": ["keyword", "direct", "vector"],
-                            "description": "搜索模式，默认 keyword",
+                            "description": "Search mode (default keyword)",
                         },
                         "universe": {
                             "type": "string",
-                            "description": "查询限定哪个 universe（世界），默认 __reality__（现实）",
+                            "description": "Target universe (default __reality__)",
                         },
                     },
                     "required": ["query"],
@@ -187,19 +186,19 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "associate",
                 "description": (
-                    "查看种子节点的一跳邻居（关联/互斥端点，含 id），零成本、即时返回；"
-                    "多跳探索靠对邻居 id 继续 associate（每步可控）。"
+                    "List one-hop neighbors (with IDs) of a seed node immediately. "
+                    "Continue calling associate on neighbor IDs for multi-hop exploration."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "seed_id": {
                             "type": "string",
-                            "description": "种子节点 id（由 search 返回的 [id:...]）",
+                            "description": "Seed node ID from search ([id:...])",
                         },
                         "limit": {
                             "type": "integer",
-                            "description": "邻居显示上限，默认 60",
+                            "description": "Max neighbors to return (default 60)",
                         },
                     },
                     "required": ["seed_id"],
@@ -215,19 +214,19 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "reason",
                 "description": (
-                    "在两个已知节点间找连通路径（双向最短路径，允许失败）。"
-                    "source_id/target_id 由前序工具返回的 [id:...] 提供。找不到则告知无路径。"
+                    "Find a connecting path between two known nodes (may return empty). "
+                    "Pass IDs returned by prior tools."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "source_id": {
                             "type": "string",
-                            "description": "起点节点 id",
+                            "description": "Start node ID",
                         },
                         "target_id": {
                             "type": "string",
-                            "description": "终点节点 id",
+                            "description": "Target node ID",
                         },
                     },
                     "required": ["source_id", "target_id"],
@@ -243,20 +242,18 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "recall",
                 "description": (
-                    "回忆最近发生的事件（按时间倒排，纯近期口径）。"
-                    "用于回答「我最近记了什么 / 最近有什么」这类时间相关问题；"
-                    "返回结果受 limit 条数与上下文预算双约束。"
+                    "Recall recently recorded items (reverse order, bounded by limit and context budget)."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "limit": {
                             "type": "integer",
-                            "description": "返回事件数上限，默认 5",
+                            "description": "Max items to return (default 5)",
                         },
                         "universe": {
                             "type": "string",
-                            "description": "回忆限定哪个 universe（世界），默认 __reality__（现实）",
+                            "description": "Target universe (default __reality__)",
                         },
                     },
                     "required": [],
@@ -272,23 +269,19 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "timeline",
                 "description": (
-                    "组装某 universe（世界）的叙事时间线：取该世界事件层的事件、"
-                    "按时间**升序**返回（查询期组装的虚拟视图，不改图）。"
-                    "用于「这部作品的时间线 / 事件先后顺序」类问题。"
-                    "作品世界传作品名（如 三国演义）；查现实事件时间线传 __reality__。"
-                    "作品纪年按数字年排序（\"建安五年\"等混合纪年暂排末尾）；"
-                    "与 recall（现实近期倒排）互补，不要混用。"
+                    "Assemble a universe's event timeline in ascending chronological order (read-only). "
+                    "Pass a work name for fictional universes or __reality__ for real-world events."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "universe": {
                             "type": "string",
-                            "description": "时间线所属世界：作品名或 __reality__",
+                            "description": "Universe name or __reality__",
                         },
                         "limit": {
                             "type": "integer",
-                            "description": "返回事件数上限（0=不限，仍受上下文预算约束）",
+                            "description": "Max events to return (0 = unlimited, still bounded by budget)",
                         },
                     },
                     "required": ["universe"],
@@ -304,9 +297,7 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "generalize",
                 "description": (
-                    "概括若干节点的公共上位概念 / 共性（只读语义判断，不改图）。"
-                    "用于理解一组相关概念的关系。node_ids 由前序工具（search/associate）"
-                    "返回的 [id:...] 提供。"
+                    "Summarize the shared theme or higher-level concept across a set of nodes (read-only)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -314,11 +305,11 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
                         "node_ids": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "要概括的节点 id 列表",
+                            "description": "Node IDs to summarize",
                         },
                         "focus": {
                             "type": "string",
-                            "description": "可选聚焦语境，引导概括方向",
+                            "description": "Optional context guiding generalization",
                         },
                     },
                     "required": ["node_ids"],
@@ -334,18 +325,14 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "split",
                 "description": (
-                    "拆分一个粒度耦合的概念节点为多个独立节点（写图）。"
-                    "用于节点 content 把【一个类别和某特化】耦合（如'按摩'实讲泰式特点），"
-                    "或【多个独立实体】被误并为一个（如'小明和小红'）。"
-                    "node_id 由前序工具（search/associate）返回的 [id:...] 提供。"
-                    "**不该调**：content 自洽别拆、描述不准是重写不是拆、拿不准别拆（错拆制造噪音）。"
-                    "返回的产物 id 是守门前快照——拆后守门可能重组产物，后续引用前请重新 search 定位。"
+                    "Split a coupled node (mixed category/specialization or merged distinct entities) into separate nodes (write). "
+                    "Do not split coherent or merely poorly worded nodes; re-search before reusing returned IDs."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "node_id": {"type": "string", "description": "要拆的节点 id"},
-                        "focus": {"type": "string", "description": "可选，拆分语境/意图"},
+                        "node_id": {"type": "string", "description": "Node ID to split"},
+                        "focus": {"type": "string", "description": "Optional split intent/context"},
                     },
                     "required": ["node_id"],
                 },
@@ -361,12 +348,8 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "merge",
                 "description": (
-                    "合并若干本就同一个的节点为一个（写图）——异名/同义/重复建。"
-                    "node_ids 由前序工具返回的 [id:...] 提供（≥2）。"
-                    "**不该调**：同名异义别合（'苹果'水果vs公司）、互斥禁合、"
-                    "mere 相关用关联而非合并、拿不准别合（错合丢身份）。"
-                    "core 写入已自动合并同义；本工具用于 agent 发觉残留重复、主动收口。"
-                    "返回的 keep id 是守门前快照——合并增扇出可能触发裂变重组，后续引用前请重新 search 定位。"
+                    "Merge duplicate/synonymous nodes representing the exact same entity (write, >=2 IDs). "
+                    "Never merge homonyms or mutually exclusive nodes; re-search before reusing returned IDs."
                 ),
                 "parameters": {
                     "type": "object",
@@ -374,9 +357,9 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
                         "node_ids": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "要合并的节点 id 列表（≥2）",
+                            "description": "Node IDs to merge (>=2)",
                         },
-                        "focus": {"type": "string", "description": "可选，合并语境"},
+                        "focus": {"type": "string", "description": "Optional merge context"},
                     },
                     "required": ["node_ids"],
                 },
@@ -392,21 +375,18 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "get_cross_universe_edges",
                 "description": (
-                    "定向查某节点的跨 universe 桥（只读，绕载重）：列出对端 universe 不同的"
-                    "关联/互斥边。单 universe 查询（search/associate）默认不跨 universe；"
-                    "需显式跨查（如确认演义曹操 ↔ 正史曹操 是同一实体的不同世界叙述）时用此工具。"
-                    "node_id 由前序工具返回的 [id:...] 提供。"
+                    "List cross-universe bridges for a node (read-only). Single-universe queries do not cross universes by default."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "node_id": {
                             "type": "string",
-                            "description": "要查跨 universe 桥的节点 id",
+                            "description": "Node ID to inspect",
                         },
                         "limit": {
                             "type": "integer",
-                            "description": "返回边数上限，默认 50",
+                            "description": "Max edges to return (default 50)",
                         },
                     },
                     "required": ["node_id"],
@@ -422,17 +402,14 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "link_cross_universe",
                 "description": (
-                    "建跨 universe 概念桥（写图，唯一创建路径）：给两个不同 universe 的节点"
-                    "建普通关联边。仅当判定两节点是同一实体的不同世界叙述（如演义曹操 ↔ 正史曹操）"
-                    "时调用。护栏：两端 universe 必须不同（同 univ 用既有对齐、勿调本工具）、"
-                    "同对去重、不触发合并。建后仅 get_cross_universe_edges 可取回（不进活跃视图）。"
-                    "source_id/target_id 由前序工具返回的 [id:...] 提供。"
+                    "Create a cross-universe bridge between two nodes from DIFFERENT universes representing the same entity (write). "
+                    "Never use for same-universe pairs."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "source_id": {"type": "string", "description": "一端节点 id"},
-                        "target_id": {"type": "string", "description": "另一端节点 id"},
+                        "source_id": {"type": "string", "description": "First node ID"},
+                        "target_id": {"type": "string", "description": "Second node ID"},
                     },
                     "required": ["source_id", "target_id"],
                 },
@@ -448,18 +425,14 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
             "function": {
                 "name": "read_source",
                 "description": (
-                    "回溯一个事实/概念节点的来源 chunk 原文（只读，不改图）。"
-                    "归纳事实（content 精简）可能丢原文精确措辞——核对精确细节（原话、"
-                    "具体数字、确切措辞）时，用本工具取回该节点抽取自的原文 chunk。"
-                    "node_id 由前序工具（search/associate）返回的 [id:...] 提供。"
-                    "仅当归纳 content 不够精确时才调；普通作答不必。"
+                    "Retrieve the original source chunk behind a fact/concept node (read-only) to verify exact quotes, numbers, or wording."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "node_id": {
                             "type": "string",
-                            "description": "要回溯原文的事实/概念节点 id",
+                            "description": "Fact/concept node ID to inspect",
                         },
                     },
                     "required": ["node_id"],

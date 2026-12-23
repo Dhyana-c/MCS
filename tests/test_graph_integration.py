@@ -36,7 +36,7 @@ def test_reopen_supplement_and_cost(tmp_path):
 
     def respond(p):
         prompt = p["messages"][0]["content"]
-        assert "只补抽" in prompt
+        assert "Extract only missing" in prompt
         extra = json.loads(json.dumps(data))
         extra["events"] = []
         for item in extra["entities"]:
@@ -70,7 +70,7 @@ def test_alias_match_requires_semantic_approval(graph):
     graph.budget = graph.writer.budget = RequestBudget(counter=counter)
     other = graph.ingest("另一位员工0", data=new)
     assert other["entities"]["x"] != ids["entities"]["0"]
-    assert "同名待区分" in graph.search("员工0", mode="keyword")
+    assert "ambiguous name:" in graph.search("员工0", mode="keyword")
     assert ids["entities"]["0"] in graph.timeline()
     assert other["entities"]["x"] not in graph.timeline()
 
@@ -181,9 +181,9 @@ def test_real_loop_rejects_overflow_and_unknown_citations():
         on_trace=traces.append,
     )
     agent.memory.ingest(company()[0], data=company()[1])
-    assert "无效引用" in agent.chat("搜索甲")
+    assert "invalid ref" in agent.chat("搜索甲")
     assert "公司甲" in traces[0].evidence["R1"]
-    assert "预算保护" in agent.chat("大" * 50000)
+    assert "Budget guard" in agent.chat("大" * 50000)
     assert len(requests) == 2
     agent.memory.shutdown()
 
@@ -320,7 +320,7 @@ def test_chunk_multi_term_ranks_and_preserves_full_source(graph):
         "source"
     ]
     preview = graph.search("档案甲 核验编号", kind="chunk", mode="keyword", limit=1)
-    assert source in preview and "123" not in preview.split("预览")[-1]
+    assert source in preview and "123" not in preview.split("preview")[-1]
     assert "核验编号123" in graph.read_source(source)
 
 
@@ -331,7 +331,7 @@ def test_repeated_document_projection_preserves_archive_and_events():
     state = QueryState()
     state.records["R1"] = Record("main", 'read_source {"node_id": "S1"}', raw)
     preview = state.records["R1"].preview()
-    assert "连续重复100次" in preview and "例外已撤销" in preview
+    assert "repeated 100x consecutively" in preview and "例外已撤销" in preview
     assert state.restore({"ref": "R1"}).endswith(raw)
     assert Record("main", "events_for {}", raw).preview() == raw
     assert Record("main", 'read_source {"node_id": "T1"}', raw).preview() == raw

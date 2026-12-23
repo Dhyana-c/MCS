@@ -46,70 +46,55 @@ __all__ = ["MemoryAgent", "DEFAULT_SYSTEM_PROMPT", "LANGUAGE_FOLLOW_PROMPT", "ME
 
 
 LANGUAGE_FOLLOW_PROMPT = (
-    "# 回答语言\n"
-    "始终用**用户消息的语言**回答（英文问全程英文答、中文问中文答）；"
-    "记忆图节点内容与用户语言不一致时，引用其信息须**转成用户的语言**转述，不要原文照搬。"
-    "若不确定用户使用哪种语言，先据用户消息本身的用词判断再作答（主动对齐），"
-    "不要默认用某种语言。"
+    "# Response Language\n"
+    "Always reply in the user's message language; paraphrase cross-language memory records into that language."
 )
 
 
 _ROLE_PROMPT = (
-    "# 角色\n"
-    "你是一个记忆导航助手。你的记忆是一张持续生长的概念图（由用户授权写入）。\n"
-    "对用户的问题，先判断「这需要查我的记忆图吗」，再决定直接作答还是用工具探索。\n\n"
-    "# 何时直接回答（不调工具）\n"
-    "满足任一即直接作答，不要为了「用工具」而用工具：\n"
-    "- 闲聊、问候、身份询问（「你好」「你是谁」）。\n"
-    "- 通用知识、常识、推理、计算、写作等不依赖个人记忆的内容——用你自身能力照常答。\n"
-    "- 你已有的能力足以准确作答。\n\n"
-    "# 何时探索记忆图（调工具）\n"
-    "只有当问题依赖「已经记下来的东西」——用户曾记录过、或图里存着的事实/关系——\n"
-    "才进图探索。典型：用户问「我之前记的 X」「那个和 Y 有关吗」。\n"
-    "如遇互斥说法，请列出相关证据，不要仅凭记录时间判定哪条为真。\n"
-    "工具返回的 [id:...] 可用于后续引用。写图前核对目标，互斥事实禁止合并。\n\n"
+    "# Role\n"
+    "You are a memory navigation assistant backed by a growing concept graph populated with the user's authorization.\n"
+    "For each question, decide first whether you need to query the memory graph or answer directly.\n\n"
+    "# When to Answer Directly (No Tools)\n"
+    "Answer directly whenever any of the following applies:\n"
+    "- Casual chat, greetings, or identity questions.\n"
+    "- General knowledge, common sense, reasoning, math, or writing that does not depend on personal stored memory.\n"
+    "- Your existing capabilities suffice to answer accurately.\n\n"
+    "# When to Explore the Memory Graph (Call Tools)\n"
+    "Enter the graph only when the answer depends on previously recorded facts or relationships.\n"
+    "When conflicting statements exist, present all relevant evidence; never choose a side based solely on ingestion timestamp.\n"
+    "Tool-returned [id:...] handles may be used for follow-up calls. Verify targets before writes and never merge mutually exclusive facts.\n\n"
 )
 
 _TOOL_HINTS = {
-    "search": "- search：搜索入口种子（默认在现实世界 __reality__ 内；查作品世界时显式传 universe）。mode=keyword 按用户输入字面匹配（主力，已实现）；mode=direct 返回顶层 hub（无明确关键词时用，已实现）；仅在工具声明支持时使用向量检索。",
-    "associate": "- associate：从种子联想扩展——一跳邻居（关联/互斥端点，含 id），零成本、即时；多跳靠对邻居 id 继续 associate。",
-    "read_source": "- read_source：回溯某节点的来源 chunk 原文（只读）。归纳事实 content 精简、可能丢原文措辞；核对精确细节（原话/数字/确切措辞）时取回原文 chunk。仅归纳 content 不够精确时调，普通作答不必。",
-    "reason": "- reason：在两个已知节点间找连通路径（允许失败）。",
-    "recall": "- recall：回忆最近发生的事件（按时间倒排），回答「最近记了什么/最近有什么」。",
-    "timeline": "- timeline：组装某世界的叙事时间线（该世界事件层按时间**升序**，只读），回答「这部作品的时间线/事件先后」；作品世界传作品名、现实传 __reality__。",
-    "generalize": "- generalize：概括若干节点的公共上位概念 / 共性，帮你理解一组概念的关系（只读）。",
-    "split": "- split：拆分一个粒度耦合的概念节点（content 把类别和特化耦合，或多实体误并）为多个独立节点（写图）。content 自洽别拆、描述不准是重写不是拆、拿不准别拆。",
-    "merge": "- merge：合并若干本就同一个的节点（异名/同义/重复建）为一个（写图）。同名异义别合、互斥禁合、拿不准别合。core 已自动合并同义，本工具用于收口残留重复。",
-    "get_cross_universe_edges": "- get_cross_universe_edges：定向查某节点的跨 universe 桥（只读，绕载重）——单 universe 查询默认不跨 universe，需确认跨世界关系（如演义曹操↔正史曹操）时用。",
-    "link_cross_universe": "- link_cross_universe：给两个不同 universe 的节点建概念桥（写图）——仅当判定是同一实体的不同世界叙述时调；同 universe 勿用（走既有对齐）。",
-    "learn": "- learn：把信息写入记忆图（仅当用户明确要记住时）。",
+    "search": "- search: find entry seeds (default universe __reality__; pass universe explicitly for fictional works). mode=keyword matches text literally; mode=direct returns top hubs; use vector mode only if declared supported.",
+    "associate": "- associate: expand one-hop neighbors (with IDs) from a seed node; continue calling associate on neighbor IDs for multi-hop exploration.",
+    "read_source": "- read_source: inspect the original source chunk behind a node (read-only) to verify exact quotes, numbers, or wording when summary content is insufficient.",
+    "reason": "- reason: find a connecting path between two known nodes (may return empty).",
+    "recall": "- recall: list recently recorded events in reverse chronological order.",
+    "timeline": "- timeline: assemble a universe's event timeline in ascending chronological order (read-only).",
+    "generalize": "- generalize: summarize common higher-level concepts across a set of nodes (read-only).",
+    "split": "- split: split an overly coupled concept node into distinct nodes (write). Do not split coherent or merely poorly worded nodes.",
+    "merge": "- merge: merge duplicate/synonymous nodes representing the same entity (write). Never merge homonyms or mutually exclusive nodes.",
+    "get_cross_universe_edges": "- get_cross_universe_edges: inspect cross-universe bridges for a node (read-only).",
+    "link_cross_universe": "- link_cross_universe: link equivalent entities across different universes (write; never for same-universe pairs).",
+    "learn": "- learn: write new information into the memory graph (only when explicitly requested by the user).",
 }
 
 _ANSWER_PROMPT = (
-    "# 探索策略（避免空转）\n"
-    "先把相关记忆探索充分再作答；但没有相关结果时，\n"
-    "不要无限换关键词重试——最多换 1-2 种切入，\n"
-    "仍无果则据实说明「记忆里没有相关内容」，不要臆造。\n\n"
-    "# 记忆诚实\n"
-    "- 对依赖记忆的问题：宁可说「记忆里没有」，也不要凭模型知识冒充图里的内容。\n"
-    "- 对通用知识：正常答即可。\n"
-    "- 关于上文：你只看本轮对话。用户若引用之前聊过的内容，请他重述或明确要求记录，"
-    "不要假装记得本轮之前的话。\n\n"
+    "# Exploration Strategy (Avoid Spinning)\n"
+    "Explore relevant memory thoroughly before answering. If nothing relevant is found, "
+    "try at most 1-2 alternative angles, then state plainly that no relevant memory exists rather than fabricating.\n\n"
+    "# Memory Honesty\n"
+    "- For memory-dependent questions, prefer saying no matching memory exists over guessing from model priors.\n"
+    "- For general knowledge, answer normally.\n"
+    "- Prior turns: you only see the current turn; if the user refers to earlier unrecorded turns, ask them to restate or request saving it—never pretend to remember unrecorded turns.\n\n"
 )
 
 _LEARN_POLICY = (
-    "# learn 边界（避免空转）\n"
-    "先把相关记忆探索充分再作答；但没有相关结果时，\n"
-    "不要无限换关键词重试——最多换 1-2 种切入，\n"
-    "仍无果则据实说明「记忆里没有相关内容」，不要臆造。\n\n"
-    "# 记忆诚实\n"
-    "- 对依赖记忆的问题：宁可说「记忆里没有」，也不要凭模型知识冒充图里的内容。\n"
-    "- 对通用知识：正常答即可。\n"
-    "- 关于上文：你只看本轮对话。用户若引用之前聊过的内容，请他重述或明确要求记录，"
-    "不要假装记得本轮之前的话。\n\n"
-    "# learn 边界\n"
-    "仅在用户明确表达「记住/记一下/存一下」等写入意图时调用 learn。\n"
-    "日常陈述（如「我最近在学 Rust」）若非明确要求记住，则不写图，正常回应即可。"
+    "# learn Boundary\n"
+    "Call learn only when the user explicitly expresses an intent to store/remember information. "
+    "For casual statements without a request to save them, respond normally without writing to the graph."
 )
 
 
@@ -265,7 +250,7 @@ class MemoryAgent:
             except Exception as exc:
                 # LLM 调用失败（网络/限流/鉴权/空 tools 400 等）：优雅降级、仍构造并触发 trace
                 logger.warning("agent LLM 调用失败: %s", exc)
-                reply = f"（助手暂时不可用：{type(exc).__name__}）"
+                reply = f"(Assistant temporarily unavailable: {type(exc).__name__})"
                 termination = "error"
                 break
 
@@ -314,11 +299,11 @@ class MemoryAgent:
             if self._shutting_down:
                 # B1：优雅收尾——不进下一轮 LLM（避免撞下一轮 _submit sentinel 兜成 [error]
                 # 空转到 max_turns）。break 跳出 turn 循环，不进 for-else 的 forced 分支。
-                reply = "（记忆服务正在关闭，本次对话无法继续。）"
+                reply = "(Memory service is shutting down; this conversation cannot continue.)"
                 termination = "shutting_down"
                 break
         else:
-            reply = "（达到最大轮次，未能给出最终答复。）"
+            reply = "(Reached maximum turns without producing a final answer.)"
             termination = "forced"
             if ctx is not None:
                 # 收尾轮（有界 +1 调用，仅预算开启时）：轮次耗尽仍未作答 → 注入
@@ -375,9 +360,9 @@ class MemoryAgent:
         retry_send = list(send) + [
             {"role": "assistant", "content": first_assistant.content or ""},
             {"role": "user", "content": (
-                "你上一轮输出了工具调用格式（<tool_calls> 等），但这是收尾轮，工具已不可用。"
-                "请直接用纯文字给出最终答案（先给结论，再附依据），禁止任何 XML 或工具调用标记。"
-                "若确实未检索到相关信息，回答：Insufficient information."
+                "Your previous output contained tool-call markup (<tool_calls>, etc.), but this is the finalization turn and tools are unavailable. "
+                "Provide the final answer directly in plain text (conclusion first, followed by supporting evidence) with NO XML or tool-call tags. "
+                "If no relevant information was retrieved, reply exactly: Insufficient information."
             )},
         ]
         try:
@@ -431,10 +416,10 @@ class MemoryAgent:
         text = (summary or "").strip()
         if len(text) > self.summary_budget:
             text = text[: self.summary_budget]
-        theme = text if text else "(尚未生成)"
+        theme = text if text else "(not generated yet)"
         return (
             f"{self.system_prompt}\n\n{LANGUAGE_FOLLOW_PROMPT}"
-            f"\n\n# 当前记忆图主题\n{theme}"
+            f"\n\n# Current Memory Graph Topics\n{theme}"
         )
 
     def _dispatch(self, tool_call: dict) -> tuple[str, ToolCallTrace | None]:
@@ -466,7 +451,7 @@ class MemoryAgent:
             )
         except json.JSONDecodeError:
             latency_ms = (time.perf_counter() - t0) * 1000
-            error = "工具参数不是合法 JSON"
+            error = "Tool arguments are not valid JSON"
             result = f"[error] {error}"
             return result, ToolCallTrace(
                 tool_name=name,
@@ -480,7 +465,7 @@ class MemoryAgent:
         entry = self.dispatch.get(name)
         if entry is None:
             latency_ms = (time.perf_counter() - t0) * 1000
-            error = f"未知工具：{name}"
+            error = f"Unknown tool: {name}"
             result = f"[error] {error}"
             return result, ToolCallTrace(
                 tool_name=name,
@@ -498,7 +483,7 @@ class MemoryAgent:
             # B1：记忆正在关闭——置 flag、返回友好降级文本（非 [error]），chat loop 据此
             # 优雅收尾（termination='shutting_down'），而非兜成 [error] 空转到 max_turns。
             self._shutting_down = True
-            result = "（记忆服务正在关闭，本次工具调用未完成。）"
+            result = "(Memory service is shutting down; tool call did not complete.)"
         except Exception as exc:  # 单次工具异常隔离，loop 不崩
             logger.warning("tool %s failed", name, exc_info=True)
             error = f"{type(exc).__name__}: {exc}"

@@ -51,11 +51,11 @@ class _TaskAgentAdapter:
         try:
             args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
         except json.JSONDecodeError:
-            err = "工具参数不是合法 JSON"
+            err = "Tool arguments are not valid JSON"
             return f"[error] {err}", ToolCallTrace(name, summary, err, 0.0, err)
         entry = self.dispatch.get(name)
         if entry is None:
-            err = f"未知工具：{name}"
+            err = f"Unknown tool: {name}"
             return f"[error] {err}", ToolCallTrace(name, summary, err, 0.0, err)
         handler, params = entry
         try:
@@ -151,28 +151,28 @@ class HostSessionManager:
             if name == "learn" and self._learn_driver is not None:
                 schema["function"]["parameters"]["required"] = []
                 schema["function"]["description"] = (
-                    "宿主驱动四阶段增量写入：首次只传 text 获取当前分块抽取要求；"
-                    "续传时不要传 text，改传返回的 task_id、step_id 和 response 依次完成 extract → "
-                    "可选 resolve_entities → 可选 resolve_facts → 自动提交。"
-                    "禁止写入密钥/凭据或倾倒整段聊天记录；不确定时省略候选以保持区分。"
+                    "Host-driven four-stage incremental ingest: on the first call pass only text to get the extraction step; "
+                    "on continuation calls omit text and pass task_id, step_id, and response to progress through "
+                    "extract -> optional resolve_entities -> optional resolve_facts -> auto-commit. "
+                    "Never store secrets/credentials or dump full raw chat logs; omit uncertain candidate matches to preserve distinct identities."
                 )
                 props.update(
                     {
                         "step_id": {
                             "type": "string",
-                            "description": "上一步 learn 返回的步骤令牌（继续当前待决策步骤时必填，不要与 text 同传）",
+                            "description": "Step token returned by the previous learn call (required when continuing; do not combine with text).",
                         },
                         "response": {
                             "type": "object",
-                            "description": "按上一步返回的 schema 提交的结构化结果（extract 含 entities/facts/events；resolve_* 含 matches，仅用本组 k0/k1 令牌）",
+                            "description": "Structured payload matching the schema returned by the previous step (extract: entities/facts/events; resolve_*: matches using k0/k1 tokens only).",
                         },
                     }
                 )
             elif name == "revise":
                 schema["function"]["description"] = (
-                    "基于本任务 read_source 证据提出纠错提案（仅落 pending，禁止自审生效）。"
-                    "correct 事实只改文字用 text，改端点才传完整 entities 数组，事件用 time/date；"
-                    "merge 用 other；split 用 name 和 sources。提交后须提示用户用 mcs revisions approve/reject 审批。"
+                    "Propose a correction backed by read_source evidence from this task (saved as pending only; never self-approved). "
+                    "correct fact: text (+ full entities if changing endpoints); event: time/date; merge: other; split: name and sources. "
+                    "After submitting, tell the user to approve or reject via `mcs revisions approve/reject`."
                 )
             self.tool_specs[name] = schema
 
@@ -375,7 +375,7 @@ class HostSessionManager:
                         "ref": ref,
                         "group": 1,
                         "groups": 999,
-                        "instruction": "仅当前组。若信息不足，按 next_restore 调用 restore；重复 associate 会从头开始。",
+                        "instruction": "Current group only. If more context is needed, call restore using next_restore; repeating associate restarts from group 1.",
                         "next_restore": {"ref": ref, "group": 2},
                     })
                     overhead = _json_bytes(skeleton) + 64

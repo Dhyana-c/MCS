@@ -37,6 +37,6 @@ def format_ingest_status(wctx: Any) -> str:
         concepts = sum(len(item.entity_ids) for item in native_items)
     persisted = bool(getattr(wctx, "persisted", False))
     return (
-        f"已写入：抽取概念 {concepts}、新增/合并节点 +{changed}、"
+        f"Ingested: concepts {concepts}, added/merged nodes +{changed}, "
         f"persisted={'yes' if persisted else 'no'}"
     )

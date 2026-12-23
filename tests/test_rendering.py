@@ -28,21 +28,21 @@ class _FakeWriteContext:
 
 def test_format_counts_and_no_edges():
     s = format_ingest_status(_FakeWriteContext(persisted=True))
-    assert "概念 1" in s
-    assert "节点 +2" in s
+    assert "concepts 1" in s
+    assert "nodes +2" in s
     assert "persisted=yes" in s
-    assert "边" not in s  # MUST NOT 报边计数
+    assert "edge" not in s.lower()  # MUST NOT report edge counts
 
 
 def test_format_persisted_no():
     s = format_ingest_status(_FakeWriteContext(changed=[], concepts=[], persisted=False))
     assert "persisted=no" in s
-    assert "概念 0" in s
-    assert "节点 +0" in s
+    assert "concepts 0" in s
+    assert "nodes +0" in s
 
 
 def test_format_empty_fields_safe():
     """changed / concepts 为 None 时 getattr 兜底，MUST NOT 抛。"""
     s = format_ingest_status(_FakeWriteContext(changed=None, concepts=None))
-    assert "概念 0" in s
-    assert "节点 +0" in s
+    assert "concepts 0" in s
+    assert "nodes +0" in s
