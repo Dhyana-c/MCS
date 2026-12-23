@@ -15,6 +15,7 @@ from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
 from . import audit, capacity, provenance
+from .errors import MemoryShuttingDown
 from .index import Index
 from .ingest import InvalidObject, Writer, ranges
 from .ranking import STOPWORDS
@@ -249,10 +250,16 @@ class Graph:
             if self.auto_split and self.writer.llm and not result.get("duplicate"):
                 changed = set(result["entities"].values()) | set(result["facts"])
                 try:
-                    result["maintenance"] = self.maintain(apply=True, centers=changed)
+                    result["maintenance"] = self.maintain(
+                        max_centers=max(4, min(len(changed), 16)),
+                        apply=True,
+                        centers=changed,
+                    )
+                except MemoryShuttingDown:
+                    raise
                 except Exception as exc:
-                    # Ingestion already committed. A failed optional review must
-                    # not masquerade as a failed write or prevent V0 indexing.
+                    # Ingestion already committed. A failed optional review (including
+                    # TooLarge/BudgetError on CHECK) must not abort V0 indexing.
                     result["maintenance_error"] = type(exc).__name__
             if self.index.encoder:
                 if defer_neighborhoods:

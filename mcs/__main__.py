@@ -10,7 +10,7 @@ from mcs.core.config_env import resolve_settings
 from mcs.core.llms import build_llm
 from mcs.core.quickstart import get_quickstart_story, load_quickstart_demo
 from mcs.core.request_budget import RequestBudget, request_scope
-from mcs.stores.graph_store import storage_layout
+from mcs.stores.graph_store import REALITY, storage_layout
 
 from . import Embedding, Graph
 
@@ -208,7 +208,8 @@ def main():
     ):
         p.error("旧库请先运行 python -m mcs migrate --allow-estimate --source OLD --target NEW")
     if args.action in ("plan", "reindex", "history", "undo", "source"):
-        graph = Graph(args.db, embedding=encoder)
+        readonly = args.action in ("plan", "history", "source")
+        graph = Graph(args.db, embedding=encoder, readonly=readonly)
         try:
             if args.action == "history":
                 if args.html:
@@ -287,7 +288,8 @@ def main():
                         sources = [
                             r[0]
                             for r in graph.store.rows(
-                                "SELECT id FROM documents WHERE doc IN (SELECT value FROM json_each(?))",
+                                "SELECT id FROM documents WHERE universe=? AND doc IN (SELECT value FROM json_each(?))",
+                                REALITY,
                                 json.dumps([f.name for f in paths]),
                             )
                         ]

@@ -404,8 +404,8 @@ def build_agent_from_env(
 
     if config_path:
         api_key = os.environ.get("AGENT_LLM_API_KEY") or settings.api_key
-        if not api_key and settings.provider != "ollama":
-            raise SystemExit("AGENT_LLM_API_KEY (or MCS_API_KEY) env var not set.")
+        if not settings.has_credentials and settings.provider != "ollama":
+            raise SystemExit("AGENT_LLM_API_KEY (or MCS_API_KEY / MCS_AUTH_TOKEN) env var not set.")
         if not settings.allow_estimate:
             raise SystemExit(
                 "Strict request budget requires a trusted counter via Python "
@@ -416,7 +416,13 @@ def build_agent_from_env(
         model = os.environ.get("AGENT_LLM_MODEL") or settings.model
         base_url = os.environ.get("AGENT_LLM_BASE_URL") or settings.base_url
         provider = os.environ.get("AGENT_LLM_PROVIDER") or settings.provider
-        llm = LLMConfig(provider=provider, model=model, api_key=api_key, base_url=base_url)
+        llm = LLMConfig(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            auth_token=settings.auth_token,
+            base_url=base_url,
+        )
         config = AgentConfig(
             llm=llm,
             mcs_config=mcs_config,

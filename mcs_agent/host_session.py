@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import threading
 import time
@@ -260,42 +261,47 @@ class HostSessionManager:
         else:
             return {"status": "error", "error": f"[error] {name}: arguments must be a JSON object"}
 
-        # Transport-only handle is stripped before tool schema validation.
-        task_id = args.pop("task_id", None)
-        entry, task_err = self._get_or_create_task(task_id)
-        if task_err or entry is None:
-            return {"status": "error", "error": task_err or "[error] invalid task"}
+        # Transport-only handle is validated and stripped before tool schema validation.
+        if "task_id" in args:
+            raw_tid = args.pop("task_id")
+            if not isinstance(raw_tid, str) or not raw_tid.strip():
+                return {"status": "error", "error": "[error] task_id must be a non-empty string"}
+            task_id: str | None = raw_tid
+        else:
+            task_id = None
 
-        # P3 step-based learn bypasses single-shot dispatch and returns structured protocol status.
+        # P3 step-based learn: validate strictly against exposed tool_specs BEFORE allocating a task.
         if name == "learn":
             if self._learn_driver is None:
-                return {
-                    "status": "error",
-                    "task_id": entry.task_id,
-                    "error": "[error] host-native learn driver is not configured",
-                }
+                return {"status": "error", "error": "[error] host-native learn driver is not configured"}
+            val_err = validate_tool_args("learn", self.tool_specs["learn"], args)
+            if val_err:
+                return {"status": "error", "error": val_err}
             step_id = args.pop("step_id", None)
             response = args.pop("response", None)
-            if step_id is None and response is None:
-                val_err = validate_tool_args("learn", spec.schema, args)
-                if val_err:
-                    return {"status": "error", "task_id": entry.task_id, "error": val_err}
-            elif step_id is not None and not isinstance(step_id, str):
+            has_text = "text" in args
+            if step_id is not None or response is not None:
+                if has_text:
+                    return {
+                        "status": "error",
+                        "error": "[error] learn: do not pass text together with step_id or response",
+                    }
+                if not isinstance(step_id, str) or not step_id.strip() or not isinstance(response, dict):
+                    return {
+                        "status": "error",
+                        "error": "[error] learn continuation requires non-empty step_id string and response object",
+                    }
+            elif not has_text or not str(args["text"]).strip():
                 return {
                     "status": "error",
-                    "task_id": entry.task_id,
-                    "error": "[error] learn: step_id must be a string",
+                    "error": "[error] learn requires non-empty text (or step_id + response to continue)",
                 }
-            elif response is not None and not isinstance(response, dict):
-                return {
-                    "status": "error",
-                    "task_id": entry.task_id,
-                    "error": "[error] learn: response must be an object",
-                }
+            entry, task_err = self._get_or_create_task(task_id)
+            if task_err or entry is None:
+                return {"status": "error", "error": task_err or "[error] invalid task"}
             payload = dict(args)
             if step_id is not None:
                 payload["step_id"] = step_id
-            if response is not None:
                 payload["response"] = response
             with entry.lock:
                 entry.last_used = self._clock()
@@ -314,16 +320,26 @@ class HostSessionManager:
                     }
                 return result
 
-        # Strictly validate against exposed MCP schema (blocks universe/work_id/limit on associate).
+        # Strictly validate against exposed MCP schema BEFORE allocating a task.
         val_err = validate_tool_args(name, spec.schema, args)
         if val_err:
-            return {"status": "error", "task_id": entry.task_id, "error": val_err}
+            return {"status": "error", "error": val_err}
+
+        entry, task_err = self._get_or_create_task(task_id)
+        if task_err or entry is None:
+            return {"status": "error", "error": task_err or "[error] invalid task"}
 
         with entry.lock:
             entry.last_used = self._clock()
             state = entry.state
-            if name == "search" and not state.attention.question and isinstance(args.get("query"), str):
+            if (
+                name == "search"
+                and not state.attention.question
+                and isinstance(args.get("query"), str)
+                and args["query"].strip()
+            ):
                 state.attention.question = args["query"]
+                state.attention.keywords = terms(args["query"])
             # Each MCP response completes a request/response cycle; reset incoming so
             # consecutive associate or restore(group=...) calls are permitted.
             state.incoming = None
@@ -349,12 +365,17 @@ class HostSessionManager:
 
             status = "ok"
             note = None
-            if name == "revise" and text.startswith("M"):
-                status = "pending"
-                note = (
-                    "Revision proposal saved as pending. Host-native mode cannot self-approve; "
-                    f"review it with `mcs revisions approve {text}` or `mcs revisions reject {text}`."
-                )
+            if name == "revise" and re.fullmatch(r"M[0-9a-f]{32}", text):
+                rows = self.graph.store.rows("SELECT status FROM revisions WHERE id=?", text)
+                rev_status = rows[0][0] if rows else "pending"
+                status = rev_status
+                if rev_status == "pending":
+                    note = (
+                        "Revision proposal saved as pending. Host-native mode cannot self-approve; "
+                        f"review it with `mcs revisions approve {text}` or `mcs revisions reject {text}`."
+                    )
+                else:
+                    note = f"Matching revision {text} already exists with status {rev_status!r}."
 
             envelope: dict[str, Any] = {
                 "status": status,

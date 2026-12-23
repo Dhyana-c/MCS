@@ -43,7 +43,10 @@ def _read_full_chunk(native, source_id):
         if not sep or " " not in header:
             raise ValueError("Unexpected chunk response during migration verification")
         meta = json.loads(header.split(" ", 1)[1])
-        parts.append(text)
+        # Slice using exact view bounds so any chunk navigation footer is excluded
+        # on every page without touching legitimate document text.
+        span_len = meta["view_end"] - meta["view_start"]
+        parts.append(text[:span_len])
         nxt = meta.get("next_start")
         if nxt is None:
             return "".join(parts)

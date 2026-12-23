@@ -447,17 +447,26 @@ class Revisions:
         return dict(before=before, keys=keys, cuts=cuts, after=digest(self._snapshot(keys)))
 
     def _validate_size(self, keys):
+        from . import capacity
+        from .graph import display
+
         affected = set(keys)
         for k in keys:
             affected.update(
                 r[0] for r in self.store.rows("SELECT src FROM adjacency WHERE dst=?", k)
             )
+        limit = min(self.graph.view_bytes, self.graph.budget.neighborhood_bytes)
         for k in affected:
-            if (
-                self.store.rows("SELECT 1 FROM nodes WHERE id=?", k)
-                and len(self.graph.associate(k).encode()) > self.graph.view_bytes
-            ):
-                raise ValueError("Revision exceeds neighborhood budget")
+            try:
+                center = self.store.node(k)
+            except KeyError:
+                continue
+            members = [center, *self.store.outgoing(k, -1)]
+            rows = [(r["id"], display(r) + self.graph._identity(r["id"])) for r in members]
+            try:
+                list(capacity.partition(rows, limit))
+            except ValueError as exc:
+                raise ValueError("Revision exceeds neighborhood budget") from exc
 
     def _regroup(self, db, p, context, node, keys):
         change = p["replacement"]

@@ -720,3 +720,107 @@ def test_ingest_alias_guards_block_substrings_pronouns_and_conflicts(tmp_path: P
         ) == ["caroline"]
     finally:
         graph.shutdown()
+
+
+def test_p0_p1_p2_host_and_step_ingest_regressions(tmp_path: Path):
+    from mcs_agent.graph_tools import build_native_tools, validate_tool_args
+    from mcs_agent.host_session import HostSessionManager
+
+    # 1. validate_tool_args rejects explicit JSON null for optional args.
+    _, schemas, _ = build_native_tools()
+    search_schema = next(s for s in schemas if s["function"]["name"] == "search")
+    assert "null" in (validate_tool_args("search", search_schema, {"query": "a", "limit": None}) or "")
+
+    graph = Graph(tmp_path / "reg.db", llm=None, budget=RequestBudget(strict=False))
+    try:
+        forwarded = []
+        mgr = HostSessionManager(
+            graph,
+            allow_learn=True,
+            allow_revise=True,
+            learn_driver=lambda tid, payload: (forwarded.append(payload) or {"status": "pending", "step_id": "s1"}),
+        )
+        # 2. P0-2: learn continuation strictly rejects universe/work_id and text+step_id.
+        res_evil = mgr.call_tool(
+            "learn", {"step_id": "s1", "response": {}, "universe": "evil", "work_id": "evil"}
+        )
+        assert res_evil["status"] == "error" and not forwarded
+        res_mix = mgr.call_tool("learn", {"text": "hi", "step_id": "s1", "response": {}})
+        assert res_mix["status"] == "error" and not forwarded
+        for bad in (
+            {},
+            {"task_id": None, "text": "hi"},
+            {"task_id": "", "text": "hi"},
+            {"step_id": "s1"},
+            {"response": {}},
+            {"step_id": "", "response": {}},
+            {"text": "   "},
+        ):
+            assert mgr.call_tool("learn", bad)["status"] == "error" and not forwarded
+
+        # 3. P2: whitespace-only search does not lock empty keywords; valid query sets keywords.
+        mgr.call_tool("search", {"query": "   "})
+        r_search = mgr.call_tool("search", {"query": "Alice robotics project"})
+        entry = mgr._tasks[r_search["task_id"]]
+        assert "alice" in entry.state.attention.keywords
+
+        # 4. P1-4: re-proposing a rejected revision returns status='rejected', not 'pending'.
+        ing = graph.ingest(
+            "Alice works at Acme.",
+            doc="d1",
+            data={
+                "entities": [
+                    {"id": "a", "name": "Alice", "quote": "Alice"},
+                    {"id": "b", "name": "Acme", "quote": "Acme"},
+                ],
+                "facts": [{"text": "Alice works at Acme", "refs": ["a", "b"], "quote": "Alice works at Acme."}],
+                "events": [],
+            },
+        )
+        fact_id = ing["facts"][0]
+        mid = graph.revisions.propose(
+            fact_id, "correct", {"text": "Alice leads Acme"}, [ing["source"]], "test"
+        )
+        graph.revisions.decide(mid, approved=False, reason="nope", reviewer="human")
+        r_read = mgr.call_tool("read_source", {"node_id": fact_id})
+        r_rev = mgr.call_tool(
+            "revise",
+            {
+                "task_id": r_read["task_id"],
+                "target": fact_id,
+                "operation": "correct",
+                "replacement": {"text": "Alice leads Acme"},
+                "evidence": [r_read["ref"]],
+                "reason": "test",
+            },
+        )
+        assert r_rev["status"] == "rejected"
+
+        # 5. P1-3: step_ingest preserves step_id replay when trailing chunk is already duplicate.
+        mgr_step = IngestSessionManager(graph)
+        # Pre-ingest chunk 1 directly using step_ingest's computed manifest doc so chunk 1 is a duplicate.
+        from mcs.core import provenance
+        from mcs.core.ingest import ranges
+        from mcs.stores.graph_store import REALITY
+        full = ("Alice sentence. " * 120) + "\n" + ("Acme sentence. " * 120)
+        parts = list(ranges(full, mgr_step._effective_chunk_chars()))
+        assert len(parts) == 2
+        doc_key = provenance.prepare_manifest(full, None, REALITY, None, parts).doc
+        graph.ingest(
+            parts[1], doc=doc_key, chunk="1",
+            data={"entities": [], "facts": [], "events": []},
+        )
+        s0 = mgr_step.handle("t-dup", {"text": full})
+        assert s0["status"] == "pending"
+        s1 = mgr_step.handle(
+            "t-dup",
+            {"step_id": s0["step_id"], "response": {"entities": [], "facts": [], "events": []}},
+        )
+        assert s1["status"] == "committed"
+        replay = mgr_step.handle(
+            "t-dup",
+            {"step_id": s0["step_id"], "response": {"entities": [], "facts": [], "events": []}},
+        )
+        assert replay["status"] == "committed"
+    finally:
+        graph.shutdown()

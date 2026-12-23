@@ -155,7 +155,8 @@ class Index:
                 continue
             vectors = self._encode([row["text"] for row in rows])
             if vectors is None:
-                raise RuntimeError("Bulk indexing requires an available embedding service")
+                # Primary commits must not depend on embedding availability; leave jobs queued.
+                return
             with self.store.write() as db:
                 for row, v in zip(rows, vectors, strict=True):
                     db.execute(

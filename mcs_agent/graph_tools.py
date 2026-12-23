@@ -430,7 +430,7 @@ def validate_tool_args(name: str, schema: dict[str, Any], args: Any) -> str | No
         return f"[error] {name}: missing required argument(s) {', '.join(missing)}"
     for key, value in args.items():
         if value is None and key not in required:
-            continue
+            return f"[error] {name}: {key} cannot be null; omit optional arguments instead"
         prop = props[key]
         type_err = _type_error(name, key, value, prop)
         if type_err:

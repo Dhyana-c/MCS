@@ -146,7 +146,12 @@ def ingest_documents(g, documents, checkpoint, chunk_chars, workers, width, prog
         seen.add(name)
         with g.lock:
             parts, original, doc = g._document_parts(text, name, REALITY, chunk_chars, None)
-        done = {k for (k,) in g.store.rows("SELECT chunk FROM documents WHERE doc=?", doc)}
+        done = {
+            k
+            for (k,) in g.store.rows(
+                "SELECT chunk FROM documents WHERE universe=? AND doc=?", REALITY, doc
+            )
+        }
         pos = 0
         for i, part in enumerate(parts):
             if str(i) not in done:

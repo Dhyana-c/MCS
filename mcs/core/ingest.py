@@ -529,6 +529,7 @@ class Writer:
         *,
         anchored=None,
         check_facts=True,
+        precomputed_dense=None,
     ):
         """Verify source state, frozen candidate fingerprints, and phantom new candidates."""
         existing = db.execute(
@@ -581,13 +582,16 @@ class Writer:
 
         if self.index.encoder:
             items = [i for i in data["entities"] if i["id"] not in anchored_ids]
-            dense = self.index.candidates(
-                [i["name"] + " " + i["quote"] for i in items],
-                universe,
-                "entity",
-                None,
-                min_score=0.65,
-            )
+            if isinstance(precomputed_dense, dict):
+                dense = [precomputed_dense.get(i["id"], []) for i in items]
+            else:
+                dense = self.index.candidates(
+                    [i["name"] + " " + i["quote"] for i in items],
+                    universe,
+                    "entity",
+                    None,
+                    min_score=0.65,
+                )
             for item, similar in zip(items, dense, strict=True):
                 seen = (
                     set(observed_e.get(item["id"], ()))

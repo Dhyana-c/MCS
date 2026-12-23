@@ -362,14 +362,21 @@ class QueryState:
                 sources = []
                 for ref in refs:
                     rec = self.records.get(ref)
-                    match = (
-                        re.match(r"\[id:(S[0-9a-f]+)\]", rec.text)
-                        if rec and rec.label.startswith("read_source ")
-                        else None
-                    )
-                    if not match:
+                    if (
+                        not rec
+                        or not rec.label.startswith("read_source ")
+                        or '"lineage"' in rec.label
+                        or rec.text.startswith("[error]")
+                    ):
                         raise ValueError("Read the original source first and cite its valid R... handle")
-                    sources.append(match[1])
+                    span_sources = list(dict.fromkeys(s["source"] for s in rec.spans() if s.get("source")))
+                    if not span_sources:
+                        raise ValueError("Read the original source first and cite its valid R... handle")
+                    for sid in span_sources:
+                        if sid not in sources:
+                            sources.append(sid)
+                if len(sources) > 16:
+                    raise ValueError("Too many source documents cited (max 16); pass limit=1 on read_source")
                 args[_TRUSTED_REVISE_KEY] = {"sources": sources, "run_id": audit.run_id()}
             if name == "read_source":
                 cache_key = json.dumps(args, ensure_ascii=False, sort_keys=True)

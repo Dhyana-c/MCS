@@ -299,3 +299,44 @@ def test_migration_default_strict(tmp_path):
     _legacy(source)
     with pytest.raises(BudgetError):
         migrate(source, tmp_path / "new.db", llm=provider(lambda _: pytest.fail("sent")))
+
+
+def test_migrate_multi_chunk_doc_strips_nav_footer(tmp_path):
+    source = tmp_path / "legacy_multi.db"
+    target = tmp_path / "native_multi.db"
+    db = sqlite3.connect(source)
+    db.executescript(
+        """
+        CREATE TABLE nodes(id TEXT PRIMARY KEY, node_class TEXT, universe TEXT, extensions_json TEXT);
+        CREATE TABLE edges(id TEXT PRIMARY KEY, source_id TEXT, target_id TEXT);
+        CREATE TABLE document_chunks(
+            doc_id TEXT, chunk_id TEXT, content_hash TEXT, content TEXT,
+            PRIMARY KEY(doc_id, chunk_id));
+        """
+    )
+    for idx, body in (("0", ("chunk zero line. " * 300) + "\n[chunk 1/2]"), ("1", "chunk one content")):
+        ext = {"source_tracking": {"sources": [{"doc_id": "shared", "chunk_id": idx}]}}
+        db.execute(
+            "INSERT INTO nodes VALUES(?,'概念','__reality__',?)",
+            (f"e{idx}", json.dumps(ext)),
+        )
+        db.execute(
+            "INSERT INTO document_chunks VALUES('shared',?, ?, ?)",
+            (idx, hashlib.sha256(body.encode()).hexdigest(), body),
+        )
+    single_body = "literal footer text\n[chunk 1/2]"
+    db.execute(
+        "INSERT INTO nodes VALUES('e2','概念','__reality__',?)",
+        (json.dumps({"source_tracking": {"sources": [{"doc_id": "single", "chunk_id": "0"}]}}),),
+    )
+    db.execute(
+        "INSERT INTO document_chunks VALUES('single','0',?,?)",
+        (hashlib.sha256(single_body.encode()).hexdigest(), single_body),
+    )
+    db.commit()
+    db.close()
+
+    llm = provider(lambda _: {"content": '{"entities":[],"facts":[],"events":[]}'})
+    result = migrate(source, target, llm=llm, budget=RequestBudget(counter=counter))
+    assert result["chunks_migrated"] == 3
+    assert result["source_samples_verified"] == 3

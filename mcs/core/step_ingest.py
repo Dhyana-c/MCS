@@ -230,12 +230,12 @@ class IngestSessionManager:
     def _finish_step(
         self, session: _ChunkSession, step_id: str, result: dict[str, Any]
     ) -> dict[str, Any]:
-        session.completed_steps[step_id] = result
-        # Keep replay cache bounded per session.
-        while len(session.completed_steps) > 32:
-            oldest = next(iter(session.completed_steps))
-            session.completed_steps.pop(oldest, None)
-            with self._lock:
+        with self._lock:
+            session.completed_steps[step_id] = result
+            # Keep replay cache bounded per session under the same lock used by eviction.
+            while len(session.completed_steps) > 32:
+                oldest = next(iter(session.completed_steps))
+                session.completed_steps.pop(oldest, None)
                 self._step_to_session.pop(oldest, None)
         return result
 
@@ -351,7 +351,7 @@ class IngestSessionManager:
 
         return self._begin_chunk(session)
 
-    def _begin_chunk(self, session: _ChunkSession) -> dict[str, Any]:
+    def _begin_chunk(self, session: _ChunkSession, *, cleanup_on_done: bool = True) -> dict[str, Any]:
         """Skip already-committed chunks; otherwise issue an extract step."""
         while session.chunk_index < len(session.parts):
             sha = session.current_sha
@@ -378,7 +378,8 @@ class IngestSessionManager:
 
         if session.chunk_index >= len(session.parts):
             result = self._final_summary(session)
-            self._cleanup_session(session.session_id)
+            if cleanup_on_done:
+                self._cleanup_session(session.session_id)
             return result
 
         session.stage = "extract"
@@ -626,42 +627,59 @@ class IngestSessionManager:
         chunk = str(session.chunk_index)
         location = (session.original_id, session.current_pos)
         try:
-            with self.graph.lock, self.graph.store.write() as db:
-                problem, existing_id = self.graph.writer.check_pre_commit(
-                    db,
-                    session.universe,
-                    session.doc,
-                    chunk,
-                    sha,
-                    session.data,
-                    session.matched_entities,
-                    session.entity_groups,
-                    session.fact_groups,
-                    session.snapshot,
-                )
-                if problem == "duplicate":
-                    commit_res: dict[str, Any] = {"source": existing_id, "duplicate": True}
-                elif problem in ("stale_entities", "stale_facts"):
-                    commit_res = {"_stale": problem}
-                else:
-                    source = existing_id or uid("S")
-                    commit_res = self.graph.writer._commit_tx(
+            with self.graph.lock:
+                # Compute dense phantom candidates inside graph.lock (prevents Index._sync race)
+                # but OUTSIDE the SQLite write transaction (no HTTP while holding BEGIN IMMEDIATE).
+                precomputed_dense = None
+                if self.graph.index.encoder:
+                    ents = session.data["entities"]
+                    raw_dense = self.graph.index.candidates(
+                        [i["name"] + " " + i["quote"] for i in ents],
+                        session.universe,
+                        "entity",
+                        None,
+                        min_score=0.65,
+                    )
+                    precomputed_dense = {
+                        i["id"]: sim for i, sim in zip(ents, raw_dense, strict=True)
+                    }
+                with self.graph.store.write() as db:
+                    problem, existing_id = self.graph.writer.check_pre_commit(
                         db,
-                        existing_id,
-                        source,
                         session.universe,
                         session.doc,
                         chunk,
                         sha,
-                        body,
                         session.data,
                         session.matched_entities,
-                        session.matched_facts,
-                        location=location,
-                        manifest_record=(
-                            session.manifest_record if session.chunk_index == 0 else None
-                        ),
+                        session.entity_groups,
+                        session.fact_groups,
+                        session.snapshot,
+                        precomputed_dense=precomputed_dense,
                     )
+                    if problem == "duplicate":
+                        commit_res: dict[str, Any] = {"source": existing_id, "duplicate": True}
+                    elif problem in ("stale_entities", "stale_facts"):
+                        commit_res = {"_stale": problem}
+                    else:
+                        source = existing_id or uid("S")
+                        commit_res = self.graph.writer._commit_tx(
+                            db,
+                            existing_id,
+                            source,
+                            session.universe,
+                            session.doc,
+                            chunk,
+                            sha,
+                            body,
+                            session.data,
+                            session.matched_entities,
+                            session.matched_facts,
+                            location=location,
+                            manifest_record=(
+                                session.manifest_record if session.chunk_index == 0 else None
+                            ),
+                        )
         except Exception as exc:
             self._cleanup_session(session.session_id)
             return {
@@ -677,10 +695,15 @@ class IngestSessionManager:
         session.committed.append(commit_res)
         session.chunk_index += 1
         if session.chunk_index < len(session.parts):
-            nxt = self._begin_chunk(session)
+            nxt = self._begin_chunk(session, cleanup_on_done=False)
             if nxt.get("status") == "pending":
                 nxt["committed_chunks"] = len(session.committed)
-            return self._finish_step(session, step_id, nxt)
+                return self._finish_step(session, step_id, nxt)
+            self._finish_step(session, step_id, nxt)
+            if nxt.get("status") in {"committed", "duplicate"}:
+                session.stage = "done"
+                session.step_id = ""
+            return nxt
 
         final = self._final_summary(session)
         self._finish_step(session, step_id, final)

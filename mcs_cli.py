@@ -71,8 +71,6 @@ def _run_doctor(argv: list[str]) -> int:
 
 
 def _run_revisions(argv: list[str]) -> int:
-    import os
-
     from mcs.core.graph import Graph
     from mcs.core.request_budget import RequestBudget
 
@@ -110,8 +108,10 @@ def _run_revisions(argv: list[str]) -> int:
     p_undo.add_argument("id")
     _add_db(p_undo)
 
+    from mcs.core.config_env import resolve_settings
+
     args = parser.parse_args(argv)
-    db_path = args.db or os.environ.get("MCS_DB")
+    db_path = args.db or resolve_settings(default_db="").db_path
     if not db_path:
         sys.stderr.write("error: no database path. Pass --db PATH or set MCS_DB.\n")
         return 2
