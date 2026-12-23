@@ -746,6 +746,13 @@ def main():
     p.add_argument("--base-url", default="https://www.moyu.cn/v1")
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--cap", type=int, default=2_000_000)
+    p.add_argument(
+        "--auto-split",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run incremental directional compaction (graph.maintain) after each committed window (use --no-auto-split to disable).",
+    )
+    p.add_argument("--maintain-rounds", type=int, default=2)
     p.add_argument("--known-alias", action="append", default=[], help="Offline diagnostics only")
     args = p.parse_args()
     args.folder.mkdir(parents=True, exist_ok=True)
@@ -804,6 +811,8 @@ def run(args):
         base_url=args.base_url,
         window=args.window,
         cap=args.cap,
+        auto_split=args.auto_split,
+        maintain_rounds=args.maintain_rounds,
         code=code_fingerprint(),
         runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     )
@@ -831,6 +840,8 @@ def run(args):
     tool_totals: Counter[str] = Counter()
     term_totals: Counter[str] = Counter()
     retries_total = 0
+    maint_cuts_total = 0
+    maint_failed_total = 0
     started = time.monotonic()
     try:
         manifests: dict[str, tuple[str, str]] = {}
@@ -876,6 +887,23 @@ def run(args):
                 if row:
                     participant_ids[speaker_name] = row[0][0]
             rec["turn_span"] = [start_t, end_t]
+            if args.auto_split and rec["termination"] == "committed":
+                changed = (
+                    set(rec["commit"]["created_entities"])
+                    | set(rec["commit"]["linked_entities"])
+                    | set(rec["commit"]["facts_written"])
+                )
+                if changed:
+                    try:
+                        maint = graph.maintain(
+                            apply=True, rounds=args.maintain_rounds, centers=changed
+                        )
+                        rec["maintenance"] = maint
+                        maint_cuts_total += sum(v["cuts"] for v in maint.values())
+                        maint_failed_total += sum(v["failed_reviews"] for v in maint.values())
+                    except Exception as exc:
+                        rec["maintenance_error"] = type(exc).__name__
+                        maint_failed_total += 1
             if graph.index.encoder:
                 graph.index.refresh(16)
             tool_totals.update(rec["tool_counts"])
@@ -890,6 +918,7 @@ def run(args):
                     "charged": model.counts["charged"],
                     "retries": retries_total,
                     "committed": term_totals["committed"],
+                    "maintenance_cuts": maint_cuts_total,
                 }
                 write(args.folder / "progress.json", state)
                 print(state, flush=True)
@@ -901,6 +930,8 @@ def run(args):
             "usage": dict(model.counts),
             "terminations": dict(term_totals),
             "validation_retries": retries_total,
+            "maintenance_cuts": maint_cuts_total,
+            "maintenance_failed": maint_failed_total,
             "tool_counts": dict(tool_totals),
             "graph_audit": audit,
             "vector_errors": meter.errors,

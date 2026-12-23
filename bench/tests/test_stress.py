@@ -95,7 +95,8 @@ def test_malformed_review_does_not_block_other_centers():
     from mcs import RequestBudget
     from tests.graph_helpers import company, counter, provider
 
-    answers = iter(["{}{}", '{"approved":[0]}'])
+    # Center 1 fails both the initial review and its single retry; center 2 still runs.
+    answers = iter(["{}{}", "{}{}", '{"approved":[0]}'])
     graph = Graph(
         ":memory:",
         view_bytes=256,

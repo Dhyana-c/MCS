@@ -342,3 +342,18 @@ def test_two_reads_of_one_source_do_not_close_other_topics():
     )
     assert "search" in [t["function"]["name"] for t in calls[3]["tools"]]
     assert not any(e.kind == "auto_restore" for e in trace.context_events)
+
+
+def test_mixed_search_results_keep_graph_traversal_tools_visible():
+    def setup(graph):
+        graph.search = lambda **kw: "[id:EA] 实体A\n[id:SA] 原文预览"
+
+    calls, _ = run_script(
+        [
+            action("search", query="A"),
+            {"content": "完成 [R1]"},
+        ],
+        setup,
+    )
+    tool_names = {t["function"]["name"] for t in calls[1]["tools"]}
+    assert {"associate", "events_for", "timeline", "read_source", "search"} <= tool_names
