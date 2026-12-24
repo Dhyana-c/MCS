@@ -291,6 +291,12 @@ def evaluate(args):
         cache_name(p): hashlib.sha256((base_cache / cache_name(p)).read_bytes()).hexdigest()
         for p in parts
     }
+    recorded_baseline_prompt = baseline_config.get("extract_prompt")
+    if recorded_baseline_prompt is not None and recorded_baseline_prompt != BASELINE_EXTRACT:
+        raise ValueError(
+            "Baseline cache extract_prompt differs from current BASELINE_EXTRACT; "
+            "run a fresh baseline extraction to avoid mixing prompt versions."
+        )
     config = dict(
         baseline=str(args.baseline.resolve()),
         data=baseline_config["data_sha"],
@@ -301,7 +307,8 @@ def evaluate(args):
         window=baseline_config["window"],
         source_cache=hashes,
         prompts={k: PROFILES[k] for k in args.profiles},
-        baseline_prompt=BASELINE_EXTRACT,
+        baseline_prompt=recorded_baseline_prompt,
+        baseline_prompt_verified=recorded_baseline_prompt is not None,
         code=code_fingerprint(),
         runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         labels={k: sorted(v) for k, v in labels.items()},

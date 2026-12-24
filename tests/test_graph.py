@@ -250,6 +250,85 @@ def test_search_cleans_stopwords_punctuation_and_includes_chunks(graph):
     assert "Error: entity_id 'Nate' not found" in msg and "E..." in msg
 
 
+def test_search_chunk_preview_centers_on_match_and_links_nodes(tmp_path):
+    g = Graph(str(tmp_path / "kwic.db"))
+    try:
+        filler = "Unrelated opening preamble about weather and lunch. " * 8
+        target = "Evan asked Sam for recipes with more vegetables for dinner."
+        body = filler + target + " " + ("Closing filler words. " * 10)
+        res = g.ingest(
+            body,
+            doc="s1",
+            data={
+                "entities": [{"id": "e1", "name": "Adding more vegetables", "quote": "more vegetables"}],
+                "facts": [{"text": "Evan wants more vegetables.", "refs": ["e1"], "quote": target}],
+                "events": [],
+            },
+            bindings={},
+        )
+        sid = g.store.rows("SELECT id FROM documents WHERE doc='s1'")[0][0]
+        # 1) KWIC centers on query terms far past char 100 and exposes overlapping anchors.
+        out = g.search("recipe vegetables", mode="keyword", kind="chunk", limit=5)
+        assert "source preview" in out and "more vegetables" in out and "…" in out
+        assert f"[links: {res['entities']['e1']}" in out
+        assert "Unrelated opening preamble" not in out
+        # 2) Without literal query hits, falls back to ranked evidence.start.
+        ev_preview = g._chunk_preview(sid, body, ["nonexistent"], [res["entities"]["e1"]])
+        assert "more vegetables" in ev_preview and ev_preview.startswith("…")
+        # 3) Clean fallback with no hits and no ranked objects.
+        plain = g._chunk_preview(sid, body, ["nonexistent"], [])
+        assert plain.startswith("Unrelated opening preamble") and plain.endswith("…")
+    finally:
+        g.shutdown()
+
+
+def test_search_exclude_and_exclude_seen(tmp_path):
+    import re
+
+    g = Graph(str(tmp_path / "excl.db"))
+    try:
+        for idx in range(3):
+            g.ingest(
+                f"Alice mentioned project alpha item {idx}.",
+                doc=f"d{idx}",
+                data={"entities": [], "facts": [], "events": []},
+                bindings={},
+            )
+        first = g.search("alpha", mode="keyword", kind="chunk", limit=1)
+        s0 = re.search(r"\[id:(S\w+)\]", first)[1]
+        second = g.search("alpha", mode="keyword", kind="chunk", limit=1, exclude=[s0])
+        s1 = re.search(r"\[id:(S\w+)\]", second)[1]
+        assert s1 != s0
+
+        seen_calls = []
+
+        def complete(p):
+            i = len(seen_calls)
+            seen_calls.append(p)
+            if i == 0:
+                return action("search", query="alpha", kind="chunk", limit=1)
+            if i == 1:
+                return action("search", query="alpha", kind="chunk", limit=1, exclude_seen=True)
+            return {"content": "done [R1] [R2]"}
+
+        agent = create_agent(
+            str(tmp_path / "excl.db"),
+            llm=provider(complete),
+            budget=RequestBudget(window=16000, output=256, margin=100, counter=counter),
+        )
+        try:
+            traces = []
+            agent.on_trace = traces.append
+            agent.chat("list alpha items")
+            assert s0 in traces[0].observations["R1"]["ids"]
+            assert s0 not in traces[0].observations["R2"]["ids"]
+            assert s1 in traces[0].observations["R2"]["ids"]
+        finally:
+            agent.memory.shutdown()
+    finally:
+        g.shutdown()
+
+
 def test_propose_prioritizes_small_clusters_over_peer_hub():
     # Two mutual hubs A (deg=50) and B (deg=30 >= 25, shared=30 >= 4) share 30 facts,
     # while A also has a smaller sub-topic T (deg=20 < 25) with 20 facts.

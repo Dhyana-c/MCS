@@ -41,7 +41,14 @@ def isolate_invalid(text, data):
 
 
 def extract(writer, text, path):
+    fp = _extract_fingerprint(writer)
+    meta_path = path.with_suffix(".meta.json")
     if path.exists():
+        if not meta_path.exists() or read(meta_path) != fp:
+            raise ValueError(
+                f"Extraction cache mismatch for {path.name}: model or prompt changed. "
+                "Clear the checkpoint directory or resume with the original model and prompt."
+            )
         result = read(path)
         validate(text, result)
         return result
@@ -59,6 +66,7 @@ def extract(writer, text, path):
                     raise ValueError("Invalid evidence")
                 result = best
             validate(text, result)
+            write(meta_path, fp)
             write(path, result)
             return result
         except BudgetError:
@@ -75,11 +83,21 @@ def extract(writer, text, path):
                             dict(section="unparsed_chunk", error=type(exc).__name__, attempts=4)
                         ],
                     )
+                write(meta_path, fp)
                 write(path, best)
                 return best
             from .ingest import EXTRACT_RETRY
 
             prompt = f"{EXTRACT_RETRY}Error type: {type(exc).__name__}.\nEnsure all refs are declared.\n{text}"
+
+
+def _extract_fingerprint(writer):
+    llm = getattr(writer, "llm", None)
+    model = str(getattr(llm, "model", None) or type(llm).__name__)
+    return {
+        "model": model,
+        "prompt_sha": hashlib.sha256(EXTRACT.encode("utf-8")).hexdigest(),
+    }
 
 
 def batches(jobs, width):

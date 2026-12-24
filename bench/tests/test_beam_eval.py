@@ -133,6 +133,12 @@ def test_run_judge_blinding_truncation_and_resume(tmp_path: Path, monkeypatch):
     assert rep2["summary"]["mcs"]["pass_rate"] == 1.0
     assert seen == []
 
+    # Modifying a candidate answer invalidates the cached Judge verdict.
+    write(mcs_dir / "q-00.json", {"id": "q-00", "reply": "Updated answer"})
+    rep3 = run_judge(conv, {"mcs": mcs_dir, "rag": rag_dir}, judge_dir, args)
+    assert len(seen) == 1
+    assert rep3["summary"]["mcs"]["pass_rate"] == 0.0
+
 
 def test_load_real_beam_100k_sample_if_present():
     parquet = Path("bench/beam/data/100K-00000-of-00001.parquet")

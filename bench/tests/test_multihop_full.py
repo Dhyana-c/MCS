@@ -182,6 +182,45 @@ def test_unparseable_chunk_retains_text_without_claims(tmp_path):
     assert read(path) == result
 
 
+def test_extract_cache_rejects_model_or_prompt_change(tmp_path):
+    from mcs.core.bulk import extract
+    from mcs.core.ingest import EXTRACT
+
+    path = tmp_path / "chunk.json"
+    writer_a = SimpleNamespace(
+        llm=SimpleNamespace(model="model-a"),
+        budget=RequestBudget(strict=False),
+        ask=lambda system, text: {
+            "entities": [{"id": "a", "name": "Alice", "quote": "Alice"}],
+            "facts": [],
+            "events": [],
+        },
+    )
+    assert extract(writer_a, "Alice is here.", path)["entities"][0]["name"] == "Alice"
+    assert path.with_suffix(".meta.json").is_file()
+
+    writer_same = SimpleNamespace(
+        llm=SimpleNamespace(model="model-a"),
+        budget=RequestBudget(strict=False),
+        ask=lambda *a: (_ for _ in ()).throw(AssertionError("should reuse cache")),
+    )
+    assert extract(writer_same, "Alice is here.", path)["entities"][0]["name"] == "Alice"
+
+    writer_b = SimpleNamespace(
+        llm=SimpleNamespace(model="model-b"),
+        budget=RequestBudget(strict=False),
+        ask=lambda *a: (_ for _ in ()).throw(AssertionError("should reject before ask")),
+    )
+    with pytest.raises(ValueError, match="Extraction cache mismatch"):
+        extract(writer_b, "Alice is here.", path)
+
+    meta = path.with_suffix(".meta.json")
+    assert EXTRACT
+    meta.write_text('{"model":"model-a","prompt_sha":"old"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Extraction cache mismatch"):
+        extract(writer_a, "Alice is here.", path)
+
+
 @pytest.mark.parametrize("grading", [False, True])
 def test_repair_does_not_force_grading(tmp_path, monkeypatch, grading):
     import sys

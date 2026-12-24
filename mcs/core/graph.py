@@ -542,9 +542,77 @@ class Graph:
         )
         return combine_documents(items, query, used)
 
-    def search(self, query, mode="hybrid", universe=REALITY, kind="all", limit=12, offset=0):
+    def _chunk_preview(self, source_id, body, query_terms, ranked_objs, width=220):
+        """Return a format-agnostic dynamic snippet (~width chars) plus overlapping graph anchors."""
+        length = len(body)
+        start = None
+        if query_terms and length > width:
+            folded = body.lower()
+            positions = []
+            for term in query_terms:
+                needle = term.lower()
+                idx = folded.find(needle)
+                count = 0
+                while idx >= 0 and count < 8:
+                    positions.append(idx)
+                    idx = folded.find(needle, idx + len(needle))
+                    count += 1
+            if positions:
+                best = None
+                for pos in sorted(set(positions)):
+                    win_start = max(0, min(pos - 60, length - width))
+                    win_end = win_start + width
+                    seg = folded[win_start:win_end]
+                    hits = sum(1 for term in query_terms if term.lower() in seg)
+                    score = (hits, -win_start)
+                    if best is None or score > best[0]:
+                        best = (score, win_start)
+                start = best[1]
+        if start is None and ranked_objs and length > width:
+            rank_map = {obj: i for i, obj in enumerate(ranked_objs)}
+            ev_rows = self.store.rows(
+                "SELECT obj, start FROM evidence WHERE source=? AND obj IN (SELECT value FROM json_each(?))",
+                source_id,
+                json.dumps(list(ranked_objs)[:64]),
+            )
+            if ev_rows:
+                best_ev = min(ev_rows, key=lambda r: (rank_map.get(r[0], 9999), r[1]))
+                start = max(0, min(int(best_ev[1]) - 50, length - width))
+        if start is None:
+            start = 0
+        end = min(length, start + width)
+        snippet = body[start:end].replace("\n", " ")
+        if start > 0:
+            snippet = "…" + snippet
+        if end < length:
+            snippet += "…"
+        links_rows = self.store.rows(
+            """SELECT DISTINCT e.obj, coalesce(n.kind, 'event') AS kind, coalesce(n.name, '') AS name
+               FROM evidence e
+               LEFT JOIN nodes n ON n.id=e.obj
+               LEFT JOIN events v ON v.id=e.obj
+               WHERE e.source=? AND e.start < ? AND e.end > ? AND (n.id IS NOT NULL OR v.id IS NOT NULL)
+               ORDER BY (e.obj IN (SELECT value FROM json_each(?))) DESC,
+                        (coalesce(n.kind, 'event') = 'entity') DESC,
+                        e.obj
+               LIMIT 3""",
+            source_id,
+            end,
+            start,
+            json.dumps(list(ranked_objs)[:64]),
+        )
+        anchors = [
+            f"{obj} ({name[:32]})" if name else obj for obj, _, name in links_rows
+        ]
+        suffix = f" [links: {', '.join(anchors)}]" if anchors else ""
+        return snippet + suffix
+
+    def search(
+        self, query, mode="hybrid", universe=REALITY, kind="all", limit=12, offset=0, exclude=None
+    ):
         limit, offset = bounds(limit, offset)
-        k = offset + limit + 1
+        excluded = {str(x) for x in exclude if x} if exclude else set()
+        k = min(500, offset + limit + 1 + len(excluded))
         kinds = ["entity", "fact", "event", "chunk"] if kind == "all" else [kind]
         if mode not in {"keyword", "vector", "hybrid"}:
             raise ValueError("Unknown search mode")
@@ -631,17 +699,24 @@ class Graph:
                     k,
                 )
             add_ranking(matches, (r[0] for r in rows))
-        keys = sorted(matches, key=lambda key: (-matches[key], key))[offset:k]
+        keys = [
+            key
+            for key in sorted(matches, key=lambda key: (-matches[key], key))
+            if key not in excluded
+        ][offset : offset + limit + 1]
         audit.emit(
             "candidates", query=query, mode=mode, kind=kind, ranked=[(k, matches[k]) for k in keys]
         )
         provenance.observed(keys[:limit])
+        query_terms = _search_terms(query)
+        ranked_objs = [k for k in keys if not k.startswith("S")]
         lines = []
         for key in keys:
             if key.startswith("S"):
                 row = self.store.rows("SELECT body,doc FROM documents WHERE id=?", key)[0]
+                preview = self._chunk_preview(key, row[0], query_terms, ranked_objs)
                 lines.append(
-                    f"[id:{key}] {row[1][:64]} source preview (read with read_source) {row[0][:100]}"
+                    f"[id:{key}] {row[1][:64]} source preview (read with read_source) {preview}"
                 )
             elif key.startswith("T"):
                 row = self.store.rows("SELECT content,raw FROM events WHERE id=?", key)[0]

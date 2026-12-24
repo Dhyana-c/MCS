@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
@@ -198,6 +199,19 @@ def _strip_json(raw: str) -> dict[str, Any]:
     return obj
 
 
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _check_or_write_manifest(path: Path, expected: dict[str, Any], *, resume: bool) -> None:
+    if path.exists() and resume:
+        existing = read(path)
+        if existing != expected:
+            raise ValueError(f"Resume manifest mismatch in {path}: expected {expected}, found {existing}")
+        return
+    write(path, expected)
+
+
 def _strip_citations_for_judge(text: str) -> str:
     """Remove MCS inline [R1]-style handles so the Judge cannot identify the system."""
     return re.sub(r"\s*\[R\d+\]", "", text or "").strip()
@@ -333,6 +347,19 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=True)
     db_path = folder / "graph.db"
     ckpt = folder / "checkpoint"
+    _check_or_write_manifest(
+        folder / "manifest.json",
+        {
+            "conversation_id": conv["conversation_id"],
+            "model": args.model,
+            "base_url": args.base_url,
+            "window": args.window,
+            "chunk_chars": args.chunk_chars,
+            "auto_split": args.auto_split,
+            "code": code_fingerprint(),
+        },
+        resume=args.resume,
+    )
     model = _make_model(folder, args.model, args.base_url, args.build_cap, args.window, resume=args.resume)
     meter = _healthcheck_meter()
     graph = Graph(
@@ -415,6 +442,21 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
 
 def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=True)
+    build_rep = db_path.parent / "report.json"
+    build_fp = _sha256_text(build_rep.read_text(encoding="utf-8")) if build_rep.exists() else ""
+    _check_or_write_manifest(
+        folder / "manifest.json",
+        {
+            "conversation_id": conv["conversation_id"],
+            "model": args.model,
+            "base_url": args.base_url,
+            "window": args.window,
+            "max_turns": args.max_turns,
+            "build_report_sha": build_fp,
+            "code": code_fingerprint(),
+        },
+        resume=args.resume,
+    )
     model = _make_model(folder, args.model, args.base_url, args.qa_cap, args.window, resume=args.resume)
     meter = _healthcheck_meter()
     budget = RequestBudget(window=args.window, strict=False, output=4096)
@@ -489,6 +531,20 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
 
 def run_rag_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=True)
+    _check_or_write_manifest(
+        folder / "manifest.json",
+        {
+            "conversation_id": conv["conversation_id"],
+            "model": args.model,
+            "base_url": args.base_url,
+            "window": args.window,
+            "chunk_chars": args.chunk_chars,
+            "rag_top_k": args.rag_top_k,
+            "prompt_sha": _sha256_text(RAG_SYSTEM),
+            "code": code_fingerprint(),
+        },
+        resume=args.resume,
+    )
     model = _make_model(folder, args.model, args.base_url, args.qa_cap, args.window, resume=args.resume)
     meter = _healthcheck_meter()
     questions = _select_questions(conv, args.max_questions)
@@ -577,6 +633,18 @@ def run_fc_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
         report = {"system": "fc", "conversation_id": conv["conversation_id"], "n": 0, "skipped": True, "reason": "no questions"}
         write(folder / "report.json", report)
         return report
+    _check_or_write_manifest(
+        folder / "manifest.json",
+        {
+            "conversation_id": conv["conversation_id"],
+            "model": args.model,
+            "base_url": args.base_url,
+            "window": args.window,
+            "prompt_sha": _sha256_text(FC_SYSTEM),
+            "code": code_fingerprint(),
+        },
+        resume=args.resume,
+    )
     model = _make_model(
         folder,
         args.model,
@@ -670,6 +738,8 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
     import random
 
     folder.mkdir(parents=True, exist_ok=True)
+    judge_code = code_fingerprint()
+    judge_prompt_sha = _sha256_text(BEAM_JUDGE_SYSTEM)
     model = _make_model(
         folder, args.model, args.base_url, args.judge_cap, min(args.window, 24000), resume=args.resume
     )
@@ -687,18 +757,27 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
 
     def grade_one(q: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         out_file = folder / f"{q['id']}.json"
-        if args.resume and out_file.exists():
-            cached = read(out_file)
-            if set(cached.get("verdicts", {}).keys()) == set(labels):
-                return q["id"], cached
         mapping = orders[q["id"]]
         cands = {}
+        answer_hashes: dict[str, str] = {}
         for letter, lab in mapping.items():
             rec = read(runs[lab] / f"{q['id']}.json")
             raw_reply = _strip_citations_for_judge(rec["reply"])
             if len(raw_reply) > 8000:
                 raw_reply = raw_reply[:8000] + "\n[TRUNCATED]"
             cands[letter] = raw_reply
+            answer_hashes[lab] = _sha256_text(raw_reply)
+        if args.resume and out_file.exists():
+            cached = read(out_file)
+            if (
+                set(cached.get("verdicts", {}).keys()) == set(labels)
+                and cached.get("judge_model") == args.model
+                and cached.get("judge_prompt_sha") == judge_prompt_sha
+                and cached.get("code") == judge_code
+                and cached.get("seed") == args.seed
+                and cached.get("answer_hashes") == answer_hashes
+            ):
+                return q["id"], cached
         payload = {
             "ability": q["ability"],
             "question": q["question"],
@@ -733,7 +812,16 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
                         "score": score,
                         "reason": reason,
                     }
-                item = {"ability": q["ability"], "question": q["question"], "verdicts": verdicts}
+                item = {
+                    "ability": q["ability"],
+                    "question": q["question"],
+                    "judge_model": args.model,
+                    "judge_prompt_sha": judge_prompt_sha,
+                    "code": judge_code,
+                    "seed": args.seed,
+                    "answer_hashes": answer_hashes,
+                    "verdicts": verdicts,
+                }
                 write(out_file, item)
                 return q["id"], item
             except Exception as exc:
@@ -826,7 +914,27 @@ def main():
             flush=True,
         )
         build_dir = args.folder / "mcs_build"
-        if not (args.resume and (build_dir / "report.json").exists()):
+        build_expected = {
+            "conversation_id": conv["conversation_id"],
+            "model": args.model,
+            "base_url": args.base_url,
+            "window": args.window,
+            "chunk_chars": args.chunk_chars,
+            "auto_split": args.auto_split,
+            "code": code_fingerprint(),
+        }
+        build_manifest = build_dir / "manifest.json"
+        reuse_build = (
+            args.resume
+            and (build_dir / "report.json").exists()
+            and build_manifest.exists()
+            and read(build_manifest) == build_expected
+        )
+        if args.resume and (build_dir / "report.json").exists() and not reuse_build:
+            raise ValueError(
+                f"Existing build in {build_dir} does not match current config/model/code; use a new folder."
+            )
+        if not reuse_build:
             run_build(conv, build_dir, args)
         mcs_dir = args.folder / "mcs_qa"
         run_mcs_qa(conv, build_dir / "graph.db", mcs_dir, args)

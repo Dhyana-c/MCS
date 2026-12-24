@@ -316,7 +316,7 @@ def test_parallel_refs_survive_small_projection():
 def test_chunk_multi_term_ranks_and_preserves_full_source(graph):
     data = {"entities": [], "facts": [], "events": []}
     graph.ingest("其他档案 核验编号", doc="other", data=data)
-    source = graph.ingest("档案甲" + "正文" * 100 + "核验编号123", doc="example", data=data)[
+    source = graph.ingest("档案甲" + "正文" * 200 + "核验编号123", doc="example", data=data)[
         "source"
     ]
     preview = graph.search("档案甲 核验编号", kind="chunk", mode="keyword", limit=1)
