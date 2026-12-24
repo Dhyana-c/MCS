@@ -52,9 +52,9 @@ python -m pip install ".[agent]"
 ```
 
 
-Optional extras: [vector] (numpy for local BGE-M3), [claude], [yaml], [mcp], [dev]
+Optional extras include `[local]` for in-process BGE-M3, `[vector]` for HTTP embeddings, `[claude]`, `[yaml]`, `[mcp]` and `[dev]`.
 
-> Local vector search (BGE-M3 at `127.0.0.1:11345`) is **optional**. First-time setup only needs one tool-calling LLM (or zero keys for offline demo mode).
+For CPU vector search, run `python -m pip install ".[local]"` and `mcs demo --embedding local`. First use downloads about 558 MiB of verified weights and tokenizer files. To prefetch, run `mcs models pull bge-m3`. Set `MCS_EMBEDDING=local` for the CLI, Web, MCP or `Memory.from_env()`. Set `MCS_OFFLINE=1` to disable model downloads. Existing HTTP users can keep `--vectors`. If you switch weights, run `mcs reindex --db memory.db --embedding local` to rebuild vectors without re-ingesting documents.
 
 ### 2. Try Offline (No API Key)
 

@@ -17,7 +17,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
-import pyarrow.parquet as pq
 
 from bench.multihop_rag.full_eval import CachedMeter, CappedModel
 from bench.multihop_rag.official_probe import code_fingerprint, run_lock
@@ -142,6 +141,15 @@ def format_turn_line(turn: dict[str, Any]) -> str:
 
 def load_conversation(parquet_path: Path, index: int) -> dict[str, Any]:
     """Load one BEAM conversation and normalize its sessions and 10-ability questions."""
+    try:
+        import pyarrow.parquet as pq
+    except ModuleNotFoundError as exc:
+        if exc.name != "pyarrow":
+            raise
+        raise ModuleNotFoundError(
+            'Reading BEAM Parquet data requires PyArrow. Run python -m pip install -e ".[bench]"'
+        ) from exc
+
     table = pq.read_table(parquet_path)
     if not 0 <= index < table.num_rows:
         raise IndexError(f"Conversation index {index} out of range (0..{table.num_rows - 1})")

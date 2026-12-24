@@ -205,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             "  mcs demo [--lang en|zh]       Run the offline sample story (no API key)\n"
             "  mcs serve [--demo]            Start the Web UI at http://127.0.0.1:8000\n"
             "  mcs doctor [--live]           Verify environment, config, and database\n"
+            "  mcs models list|pull bge-m3   Manage local embedding weights\n"
             "  mcs revisions <action>        Inspect, approve, reject, or undo proposals\n"
             "  mcs install-host              Configure Claude Code / Codex MCP and Skill\n"
             "  mcs ingest <path>             Ingest a file or directory into a Graph DB\n"
@@ -213,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     cmd, rest = args[0], args[1:]
+    if cmd == "models":
+        from mcs.core.models import main as models_main
+
+        return models_main(rest)
     if cmd == "serve":
         _run_serve(rest)
         return 0

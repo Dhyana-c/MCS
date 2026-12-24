@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from mcs.core.config_env import resolve_settings
-from mcs.core.index import Embedding
+from mcs.core.index import configured_embedding
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import storage_layout
 from mcs_agent.builder import create_agent
@@ -81,6 +81,7 @@ def _run_cli(argv: list[str]) -> None:
     p.add_argument("value")
     p.add_argument("--db")
     p.add_argument("--vectors", action="store_true")
+    p.add_argument("--embedding", choices=("auto", "local", "http", "off"))
     p.add_argument("--auto-split", action="store_true")
     p.add_argument("--auto-revise", action="store_true")
     p.add_argument("--trace-db", help="Opt in to local recording of query, source and model text")
@@ -124,7 +125,7 @@ def _run_cli(argv: list[str]) -> None:
         )
     if not args.model or not settings.has_credentials:
         p.error("Configure MCS_MODEL and MCS_API_KEY")
-    encoder = Embedding(url=settings.embedding_url) if args.vectors else None
+    encoder = configured_embedding(vectors=args.vectors, mode=args.embedding)
     budget = RequestBudget(
         window=args.window, working=args.working, output=args.output, total=args.total, strict=False
     )

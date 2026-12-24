@@ -63,6 +63,8 @@ def reinforce(store, keys):
                     "INSERT OR REPLACE INTO memory_activation(obj,strength,updated) VALUES(?,?,?)",
                     (key, strength, now),
                 )
+                # SQLite counts even rolled-back writes in total_changes.
+                store.activation_changes += 1
 
 
 def hot_neighbors(store, center):

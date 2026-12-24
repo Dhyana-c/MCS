@@ -140,10 +140,35 @@ def test_run_judge_blinding_truncation_and_resume(tmp_path: Path, monkeypatch):
     assert rep3["summary"]["mcs"]["pass_rate"] == 0.0
 
 
+def test_load_beam_parquet_without_external_dataset(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "sample.parquet"
+    row = {
+        "conversation_id": 42,
+        "conversation_seed": {"category": "work", "title": "Meetings"},
+        "chat": [[{"role": "user", "id": 1, "content": "Meet Monday.", "time_anchor": None}]],
+        "probing_questions": repr({
+            "information_extraction": [
+                {"question": "When?", "answer": "Monday", "rubric": ["day"]}
+            ]
+        }),
+    }
+    pq.write_table(pa.Table.from_pylist([row]), path)
+    sample = load_conversation(path, 0)
+    assert sample["sessions"] == [("beam_42_batch_1", "[Turn 1] User: Meet Monday.\n")]
+    assert sample["questions"][0]["rubric"] == ["day"]
+    assert "Monday" in sample["questions"][0]["reference"]
+    with pytest.raises(IndexError):
+        load_conversation(path, 1)
+
+
 def test_load_real_beam_100k_sample_if_present():
     parquet = Path("bench/beam/data/100K-00000-of-00001.parquet")
     if not parquet.exists():
         pytest.skip("BEAM 100K dataset not downloaded")
+    pytest.importorskip("pyarrow")
     conv = load_conversation(parquet, 0)
     assert conv["conversation_id"] == "1"
     assert len(conv["sessions"]) >= 1

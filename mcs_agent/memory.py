@@ -7,6 +7,7 @@ from pathlib import Path
 
 from mcs import Embedding, Graph, RequestBudget
 from mcs.core.config_env import resolve_settings
+from mcs.core.index import configured_embedding
 from mcs.core.llms import AgentLLMInterface
 from mcs_agent.builder import create_agent
 from mcs_agent.trace import ChatTrace
@@ -30,7 +31,7 @@ class Memory:
         auth_token: str | None = None,
         llm: AgentLLMInterface | None = None,
         citation_memory: bool = True,
-        embedding: Embedding | None = None,
+        embedding: Embedding | str | None = None,
         on_trace: Callable[[ChatTrace], None] | None = None,
     ):
         database = str(db_path)
@@ -56,7 +57,7 @@ class Memory:
         *,
         budget: RequestBudget | None = None,
         citation_memory: bool = True,
-        embedding: Embedding | None = None,
+        embedding: Embedding | str | None = None,
         on_trace: Callable[[ChatTrace], None] | None = None,
     ) -> Memory:
         """Use the same model environment settings as the standalone Agent."""
@@ -76,7 +77,7 @@ class Memory:
             api_key=settings.api_key,
             base_url=settings.base_url,
             auth_token=settings.auth_token,
-            embedding=embedding,
+            embedding=configured_embedding() if embedding is None else embedding,
             on_trace=on_trace,
         )
 

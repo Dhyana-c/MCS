@@ -27,7 +27,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package and dev dependencies
-        run: python -m pip install --upgrade pip && pip install -e ".[dev,agent,yaml,mcp,vector]"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,agent,yaml,mcp,vector,bench]"
+          python -m pip check
 
       - name: Lint with ruff
         run: ruff check mcs mcs_agent mcs_mcp tests bench/tests mcs_cli.py
@@ -36,7 +39,9 @@ jobs:
         run: python -m pytest -q
 
       - name: Run benchmark scaffold tests
-        run: python -m pytest bench/tests -q
+        run: |
+          python -c "import pyarrow.parquet, nltk, filelock"
+          python -m pytest bench/tests -q
 
       - name: Run offline examples
         env:
@@ -70,5 +75,8 @@ jobs:
           /tmp/smoke/bin/mcs demo
           /tmp/smoke/bin/mcs demo --lang zh
           /tmp/smoke/bin/mcs doctor
+          /tmp/smoke/bin/mcs models list
+          /tmp/smoke/bin/pip install "$(ls "$GITHUB_WORKSPACE"/dist/*.whl)[local]"
+          MCS_OFFLINE=1 /tmp/smoke/bin/python -c "import onnxruntime, tokenizers, filelock; from mcs import Graph; g=Graph(':memory:', embedding='local'); assert g.index.encoder.dim == 1024; g.shutdown()"
           /tmp/smoke/bin/pip install "$(ls "$GITHUB_WORKSPACE"/dist/*.whl)[agent]"
           /tmp/smoke/bin/python -c "from fastapi.testclient import TestClient; from mcs_agent.app import build_demo_agent, create_app; a=build_demo_agent(); c=TestClient(create_app(a, mode='demo')); assert c.get('/').status_code==200; assert c.get('/health').json()=={'ok':True}; assert c.post('/chat', json={'message':c.get('/meta').json()['sample_questions'][0]}).status_code==200; assert c.get('/trace/latest').json()['trace']['tool_calls']; a.memory.shutdown(); print('WHEEL_SMOKE_OK')"

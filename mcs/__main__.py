@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from mcs.core.config_env import resolve_settings
+from mcs.core.index import configured_embedding
 from mcs.core.llms import build_llm
 from mcs.core.quickstart import get_quickstart_story, load_quickstart_demo
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import REALITY, storage_layout
 
-from . import Embedding, Graph
+from . import Graph
 
 
 def demo(encoder, lang: str = "en"):
@@ -76,6 +78,7 @@ def main():
     p.add_argument("--source", type=Path, help="Read-only legacy plugin database for migrate")
     p.add_argument("--target", type=Path, help="New native Graph database for migrate")
     p.add_argument("--vectors", action="store_true")
+    p.add_argument("--embedding", choices=("auto", "local", "http", "off"))
     p.add_argument("--trace-db", help="Opt in to local recording of execution traces")
     p.add_argument(
         "--repair-pending",
@@ -123,9 +126,11 @@ def main():
     args.model = settings.model
     args.base_url = settings.base_url
     args.allow_estimate = settings.allow_estimate
-    encoder = (
-        Embedding(url=settings.embedding_url) if args.vectors or args.action == "reindex" else None
-    )
+    encoder = configured_embedding(vectors=args.vectors, mode=args.embedding)
+    if args.action == "reindex" and encoder is None:
+        if args.embedding or os.getenv("MCS_EMBEDDING"):
+            p.error("reindex requires an enabled embedding backend")
+        encoder = configured_embedding(vectors=True)
     if args.action == "migrate":
         from .core.migrate import migrate
 
@@ -227,6 +232,8 @@ def main():
             elif args.action == "plan":
                 print(json.dumps(graph.maintain(args.limit), ensure_ascii=False))
             else:
+                # A missing model must not invalidate the existing index.
+                encoder.encode(["MCS"])
                 graph.index.rebuild()
                 count = graph.index.refresh(10**9)
                 if graph.store.rows("SELECT 1 FROM vector_jobs"):

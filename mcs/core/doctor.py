@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -104,14 +105,29 @@ def run_doctor(*, db_path: str | None = None, live: bool = False) -> dict:
         db_status, db_detail = "error", f"{db} ({type(exc).__name__}: {exc})"
     checks.append({"name": "database", "status": db_status, "detail": db_detail})
 
-    emb_ok, emb_detail = (
-        _probe_embedding(settings.embedding_url) if live else (False, "not probed (use --live)")
-    )
+    mode = os.getenv("MCS_EMBEDDING", "http")
+    emb_ok = False
+    if mode == "http" or (mode == "auto" and os.getenv("MCS_EMBEDDING_URL")):
+        emb_ok, detail = (
+            _probe_embedding(settings.embedding_url) if live else (False, "not probed (use --live)")
+        )
+        emb_detail = f"{settings.embedding_url} — {detail}"
+    else:
+        from .index import configured_embedding
+
+        try:
+            encoder = configured_embedding()
+            emb_detail = f"local {encoder.root}" if encoder else "keyword only"
+            if live and encoder:
+                encoder.encode(["MCS"])
+                emb_ok = True
+        except Exception as exc:
+            emb_detail = f"Local embedding unavailable ({type(exc).__name__}). Check mcs-core[local] and mcs models list."
     checks.append(
         {
             "name": "embedding_service",
             "status": "ok" if emb_ok else "info",
-            "detail": f"{settings.embedding_url} — {emb_detail}",
+            "detail": emb_detail,
         }
     )
 

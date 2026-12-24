@@ -12,7 +12,7 @@ python -m venv .venv
 .venv\Scripts\activate          # Windows
 # source .venv/bin/activate     # macOS / Linux
 
-pip install -e ".[dev,agent,yaml,mcp]"
+python -m pip install -e ".[dev,agent,yaml,mcp,vector,bench]"
 ```
 
 ## Verify Locally

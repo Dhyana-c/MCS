@@ -223,5 +223,8 @@ def ingest_documents(g, documents, checkpoint, chunk_chars, workers, width, prog
         g.index.refresh(10000, batch_size=256)
     else:
         g.index.refresh(10000)
-    state["index_ready"] = not bool(g.store.rows("SELECT 1 FROM vector_jobs LIMIT 1"))
+    state["index_ready"] = (
+        not g.store.rows("SELECT 1 FROM vector_jobs LIMIT 1")
+        and not g.index.has_incompatible_vectors()
+    )
     return state

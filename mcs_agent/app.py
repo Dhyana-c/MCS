@@ -31,6 +31,7 @@ except ImportError as exc:  # pragma: no cover - core-only install
 
 from mcs.core.config_env import resolve_settings
 from mcs.core.graph import Graph
+from mcs.core.index import configured_embedding
 from mcs.core.quickstart import get_quickstart_story, load_quickstart_demo
 from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
@@ -425,6 +426,7 @@ def build_agent_from_env(
         )
         config = AgentConfig(
             llm=llm,
+            embedding=configured_embedding(),
             mcs_config=mcs_config,
             db_path=db_path,
             request_budget=RequestBudget(strict=False),
@@ -452,6 +454,7 @@ def build_agent_from_env(
     )
     config = AgentConfig(
         llm=llm,
+        embedding=configured_embedding(),
         db_path=settings.db_path,
         request_budget=RequestBudget(strict=False),
         on_trace=_log_trace_summary,

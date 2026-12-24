@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from mcs import Graph, RequestBudget
+from mcs.core import activation
+from mcs.stores.graph_store import REALITY
 from mcs_agent import create_agent
 from mcs_agent.llms import AnthropicAgentLLM
 from tests.graph_helpers import action, company, counter, provider
@@ -129,11 +131,22 @@ def test_vector_model_version_and_namespace(tmp_path):
     doc, data = company()
     g.ingest(doc, data=data)
     assert "研发部" in g.search("R&D", kind="entity", mode="vector", limit=1)
+    key = (REALITY, "entity", "demo1")
+    cached = g.index.cache[key]
+    activation.reinforce(g.store, [cached[0][0]])
+    g.search("R&D", kind="entity", mode="vector", limit=1)
+    assert g.index.cache[key] is cached
+    with g.store.write() as db:
+        db.execute("UPDATE vectors SET hop=NULL WHERE obj=?", (cached[0][0],))
+    g.search("R&D", kind="entity", mode="vector", limit=1)
+    assert g.index.cache[key] is not cached
     assert "研发部" not in g.search("R&D", kind="entity", universe="fiction", mode="vector")
     g.index.encoder.fingerprint = "demo2"
     assert "研发部" not in g.search("R&D", kind="entity", mode="vector")
+    assert not g.ingest_documents([], checkpoint=tmp_path / "jobs")["index_ready"]
     g.index.rebuild()
     assert g.index.refresh(2) == 20
+    assert g.ingest_documents([], checkpoint=tmp_path / "jobs")["index_ready"]
     assert "研发部" in g.search("R&D", kind="entity", mode="vector", limit=1)
     g.shutdown()
 

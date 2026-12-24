@@ -30,9 +30,29 @@ MCS_ALLOW_ESTIMATE=1
 
 ## 向量与安装成本
 
-当前的向量索引存储在同一 SQLite 图库内。Python SDK 的 `Embedding` 内置实现通过 HTTP 调用向量模型。可以安装 `python -m pip install -e ".[vector]"`，并在 SDK 里传 `embedding=Embedding(url=...)`。关键词模式可以独立使用。
+默认以关键词检索，向量索引保存在同一 SQLite 图库。源码安装后可直接在进程内运行 BGE-M3，无需启动额外服务。
 
-后续可提供可选的进程内模型适配器，实现与 HTTP 适配器相同的批量 `encode`、向量维度 `dim` 和模型指纹 `fingerprint` 契约。首次启用时下载固定版本的模型，之后从本地缓存加载。向量不可用时走现有关键词回退，保持待索引任务可恢复。模型版本、维度或权重变化需要重建向量索引。进程内向量能力应与宿主账号分开配置，SDK、独立 Agent 和 MCP 共用一份后端实现。这属于待实现方案。
+```bash
+python -m pip install ".[local]"
+mcs models pull bge-m3 --source modelscope
+mcs models list
+mcs demo --embedding local --lang zh
+```
+
+预下载可省略。第一次编码时自动从 [Hugging Face](https://huggingface.co/Xenova/bge-m3/tree/main/onnx) 下载，失败时尝试 [ModelScope](https://www.modelscope.cn/models/Xenova/bge-m3)。下载使用文件锁、断点续传和 SHA-256 校验。默认缓存目录为 `~/.cache/mcs/bge-m3/<revision>`，可设置 `MCS_MODEL_CACHE` 更换缓存根目录。`MCS_MODEL_SOURCE` 支持 `huggingface`、`modelscope`、`auto` 和提供同样文件的 HTTPS 根地址。`MCS_OFFLINE=1` 禁止下载向量模型，LLM 和显式 HTTP 服务仍按各自配置运行。
+
+CLI 的 `--embedding`、Python 的 `embedding=` 和环境变量 `MCS_EMBEDDING` 使用同一套模式。Web、`Memory.from_env()` 和 MCP 可通过环境变量启用，宿主启动的 MCP 需在宿主进程环境中设置。显式构造 `Graph`、`Memory` 或 `create_agent` 时直接传模式。
+
+| 模式 | 行为 |
+|---|---|
+| `local` | 安装 `[local]`，按需加载 CPU 模型。同一进程内共享推理会话 |
+| `http` | 安装 `[vector]`，使用 `MCS_EMBEDDING_URL` 或默认的 `http://127.0.0.1:11345/v1/embeddings`。旧参数 `--vectors` 保留 |
+| `auto` | 有显式 URL 时用 HTTP，否则在已安装本地依赖时用内嵌模型，其余情况用关键词 |
+| `off` | 仅关键词，默认不下载模型 |
+
+要复用已有 storyteller-embed INT8 权重，设置 `MCS_MODEL_DIR` 指向含 `int8/model.int8.onnx` 和 `onnx/tokenizer.json` 的 BGE-M3 根目录。也支持直接指定公开版的根目录，内含 `onnx/model_int8.onnx` 和 `tokenizer.json`。自定义目录只读，仅接受校验通过的版本。
+
+本机原版与公开版量化权重不同，向量不能混用。切换权重后，在可写图库上执行 `mcs reindex --db memory.db --embedding local`，无需重新抽取文档。只读 MCP 仅使用已匹配的索引。模型暂时不可用时，查询回退到关键词，待索引任务保留。可用 `mcs doctor --live` 检查当前环境。
 
 ## 联合验收
 

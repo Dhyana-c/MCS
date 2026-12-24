@@ -28,6 +28,7 @@ import sys
 from typing import Any
 
 from mcs.core.graph import Graph
+from mcs.core.index import configured_embedding
 from mcs.core.request_budget import RequestBudget
 from mcs.core.step_ingest import IngestSessionManager
 from mcs.entities.config import MCSConfig
@@ -218,6 +219,8 @@ class MCPServer:
                 "`--allow-estimate` / `MCS_ALLOW_ESTIMATE=1`"
             )
         # create_agent → AgentBuilder.build 直接构造原生 Graph；同步段完成数据库初始化。
+        if os.getenv("MCS_EMBEDDING"):
+            kwargs["embedding"] = configured_embedding()
         self._agent: MemoryAgent = create_agent(**kwargs)
 
     @classmethod
@@ -325,6 +328,7 @@ class HostNativeMCPServer:
         self.readonly = not (self.allow_learn or self.allow_revise)
         self.graph = Graph(
             db_path,
+            embedding=configured_embedding(),
             llm=None,
             readonly=self.readonly,
             budget=RequestBudget(strict=False),

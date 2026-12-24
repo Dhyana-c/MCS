@@ -134,6 +134,8 @@ class Store:
     def __init__(self, path, *, readonly=False):
         self.before_commit = None
         self.lock = threading.RLock()
+        # Citation counters do not change vector contents or membership.
+        self.activation_changes = 0
         self._closed = False
         self.readonly = bool(readonly)
         if self.readonly:

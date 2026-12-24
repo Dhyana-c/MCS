@@ -76,7 +76,9 @@ cd MCS
 python -m pip install ".[agent]"
 ```
 
-可选依赖：`[vector]`（numpy，本地 BGE-M3）、`[claude]`、`[yaml]`、`[mcp]`、`[dev]`。本地向量服务（`127.0.0.1:11345` BGE-M3）为**可选项**；首次体验只需一个支持 tool calling 的模型，或零密钥跑离线演示。
+可选依赖包括 `[local]`（内嵌 BGE-M3）、`[vector]`（HTTP 向量服务）、`[claude]`、`[yaml]`、`[mcp]` 和 `[dev]`。
+
+在源码目录执行 `python -m pip install ".[local]"`，再运行 `mcs demo --lang zh --embedding local` 即可用 CPU 体验向量检索。首次使用自动下载约 558 MiB 的模型和分词器。国内可先运行 `mcs models pull bge-m3 --source modelscope`。已有 HTTP 服务可继续用 `--vectors`。详见[本地模型配置和索引切换](docs/integration.md#向量与安装成本)。
 
 ### 2. 零密钥离线体验
 

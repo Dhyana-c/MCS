@@ -16,7 +16,7 @@ from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
 from . import activation, audit, capacity, provenance
 from .errors import MemoryShuttingDown
-from .index import Index
+from .index import Index, resolve_embedding
 from .ingest import InvalidObject, Writer, ranges
 from .ranking import STOPWORDS
 from .revisions import Revisions
@@ -138,6 +138,7 @@ class Graph:
         self.auto_revise = auto_revise
         self.view_bytes = view_bytes
         self.readonly = bool(readonly)
+        embedding = resolve_embedding(embedding)
         self.store = Store(path, readonly=self.readonly)
         self.revisions = Revisions(self)
         self.index = Index(self.store, embedding)

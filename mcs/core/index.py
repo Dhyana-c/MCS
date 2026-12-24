@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import urllib.request
@@ -48,10 +49,37 @@ class Embedding:
         return matrix / lengths
 
 
+def resolve_embedding(value):
+    """Leave explicit encoder instances and disabled graphs untouched."""
+    if not isinstance(value, str):
+        return value
+    from .local_embedding import LocalEmbedding, installed
+
+    url = os.getenv("MCS_EMBEDDING_URL")
+    if value == "auto":
+        value = "http" if url else ("local" if installed() else "off")
+    if value == "http":
+        return Embedding(url=url or Embedding.url)
+    if value == "local":
+        return LocalEmbedding()
+    if value == "off":
+        return None
+    raise ValueError("Expected embedding mode auto, local, http or off")
+
+
+def configured_embedding(*, vectors=False, mode=None):
+    return resolve_embedding(mode or ("http" if vectors else os.getenv("MCS_EMBEDDING", "off")))
+
+
 class Index:
     def __init__(self, store, encoder):
         self.store = store
         self.encoder = encoder
+        if self.has_incompatible_vectors():
+            logger.warning(
+                "Different embedding versions in this graph. Only matching vectors are used. "
+                "Run mcs reindex with the selected backend for full coverage."
+            )
         self.blocked_until = 0
         self.cache = {}
         self._load_lock = threading.Lock()
@@ -59,8 +87,21 @@ class Index:
         self.revision = None
         self.hop_bytes = 8000
 
+    def has_incompatible_vectors(self):
+        # Two index ranges, including vectors invalidated during a rebuild.
+        return self.encoder is not None and bool(
+            self.store.rows(
+                "SELECT 1 FROM vectors WHERE model<?1 OR model>?1 LIMIT 1",
+                self.encoder.fingerprint,
+            )
+        )
+
     def _sync(self):
-        revision = (self.store.db.total_changes, self.store.rows("PRAGMA data_version")[0][0])
+        with self.store.lock:
+            revision = (
+                self.store.db.total_changes - self.store.activation_changes,
+                self.store.rows("PRAGMA data_version")[0][0],
+            )
         if self.revision != revision:
             self.cache.clear()
             self.revision = revision

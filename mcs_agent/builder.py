@@ -95,7 +95,7 @@ class AgentConfig:
     context_budget: int | None = None
     backend: AgentLLMInterface | None = None
     thinking: str | None = None
-    embedding: Embedding | None = None
+    embedding: Embedding | str | None = None
     view_bytes: int | None = None
     auto_split: bool = False
     auto_revise: bool = False
@@ -137,6 +137,11 @@ class AgentConfig:
 
         mcs_path = data.get("mcs_config")
         mcs_config = MCSConfig.from_file(mcs_path) if mcs_path else None
+        embedding = data.get("embedding")
+        if isinstance(embedding, dict):
+            embedding = Embedding(**embedding)
+        elif isinstance(embedding, bool):
+            embedding = Embedding() if embedding else None
 
         tools_data = data.get("tools") or {}
         tools = ToolsetConfig(
@@ -152,11 +157,7 @@ class AgentConfig:
             storage=data.get("storage"),
             thinking=data.get("thinking"),
             view_bytes=data.get("view_bytes"),
-            embedding=Embedding(
-                **(data["embedding"] if isinstance(data.get("embedding"), dict) else {})
-            )
-            if data.get("embedding")
-            else None,
+            embedding=embedding,
             auto_split=data.get("auto_split", False),
             auto_revise=data.get("auto_revise", False),
             trace_path=data.get("trace_path"),
@@ -301,7 +302,7 @@ def create_agent(
     provider: str | None = None,
     base_url: str | None = None,
     llm: AgentLLMInterface | None = None,
-    embedding: Embedding | None = None,
+    embedding: Embedding | str | None = None,
     thinking: str | None = None,
     auto_split: bool = False,
     auto_revise: bool = False,
