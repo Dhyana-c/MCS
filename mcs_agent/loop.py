@@ -102,7 +102,7 @@ def _default_system_prompt(enabled: set[str]) -> str:
     """Keep the default instructions aligned with the tools available to this agent."""
     parts = [_ROLE_PROMPT]
     if enabled:
-        parts.append("# 工具")
+        parts.append("# Tools")
         parts.extend(hint for name, hint in _TOOL_HINTS.items() if name in enabled)
     parts.append(_ANSWER_PROMPT)
     if "learn" in enabled:

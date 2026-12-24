@@ -36,25 +36,25 @@ def tmp_db():
 
 
 def test_missing_llm_raises():
-    with pytest.raises(ValueError, match="无 LLM"):
+    with pytest.raises(ValueError, match="Missing LLM backend"):
         AgentBuilder(AgentConfig(llm=None, db_path="x.db")).build()
 
 
 def test_missing_llm_with_mcs_config_also_raises():
     """只给 mcs_config 不给 llm 也报错（mcs_config 的 LLM 无 tool-calling，救不了 agent chat）。"""
-    with pytest.raises(ValueError, match="无 LLM"):
+    with pytest.raises(ValueError, match="Missing LLM backend"):
         AgentBuilder(AgentConfig(llm=None, mcs_config=MCSConfig.knowledge_graph())).build()
 
 
 def test_missing_graph_source_raises():
     cfg = AgentConfig(llm=LLMConfig(provider="deepseek", model="m", api_key="k"))
-    with pytest.raises(ValueError, match="图谱来源"):
+    with pytest.raises(ValueError, match="Missing graph source"):
         AgentBuilder(cfg).build()
 
 
 def test_unknown_provider_raises():
     cfg = AgentConfig(llm=LLMConfig(provider="unknown", model="m", api_key="k"), db_path="x.db")
-    with pytest.raises(ValueError, match="未知 LLM provider"):
+    with pytest.raises(ValueError, match=r"Unknown LLM provider.*openai"):
         AgentBuilder(cfg).build()
 
 

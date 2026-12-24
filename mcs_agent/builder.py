@@ -182,13 +182,13 @@ class AgentBuilder:
     def build(self) -> MemoryAgent:
         cfg = self.config
         if cfg.llm is None:
-            raise ValueError("agent chat 无 LLM 后端：AgentConfig.llm 缺失")
+            raise ValueError("Missing LLM backend: AgentConfig.llm is required")
         if cfg.llm.provider not in AGENT_LLM_REGISTRY and cfg.llm.provider != "openai":
             raise ValueError(
-                f"未知 LLM provider: {cfg.llm.provider!r}；可用: {sorted(AGENT_LLM_REGISTRY)}"
+                f"Unknown LLM provider: {cfg.llm.provider!r}; available: {sorted({*AGENT_LLM_REGISTRY, 'openai'})}"
             )
         if cfg.mcs_config is None and cfg.db_path is None:
-            raise ValueError("无图谱来源：AgentConfig 需 db_path 或 mcs_config")
+            raise ValueError("Missing graph source: AgentConfig requires db_path or mcs_config")
         if cfg.storage not in (None, "graph"):
             raise ValueError("Plugin storage is migration-only; create_agent always uses Graph")
 

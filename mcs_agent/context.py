@@ -174,7 +174,7 @@ class SessionContext:
             args_brief=brief,
             node_ids=[],
             turn=turn,
-            result_head="[预算耗尽]",
+            result_head="[budget exhausted]",
             protected=True,
         )
         self.records.append(rec)
@@ -214,7 +214,7 @@ class SessionContext:
                         ContextEvent(
                             kind="pin_rejected",
                             stub_no=no,
-                            detail=f"超防御上限 {int(cap)} token",
+                            detail=f"exceeds defensive cap {int(cap)} tokens",
                             tokens_before=cost,
                         )
                     )
@@ -277,7 +277,7 @@ class SessionContext:
         self.exhausted = est > self.budget
         if self.exhausted and not was_exhausted:
             self.events.append(
-                ContextEvent(kind="overflow", detail=f"折叠+逐出后仍超预算：{est}/{self.budget}")
+                ContextEvent(kind="overflow", detail=f"still over budget after fold+evict: {est}/{self.budget}")
             )
         self._last_estimate = est
         return view

@@ -306,6 +306,8 @@ def test_conclusion_switch_resolves_only_cited_topics():
         }
     )
     state.update({"conclude": {"topic": "乙", "answer": "乙有效", "evidence": ["R999"]}})
+    state.records["R2"] = Record("乙", "search {}", "(none)")
+    state.update({"conclude": {"topic": "乙", "answer": "乙空结论", "evidence": ["R2"]}})
     view = json.loads(state.project(2048))
     assert view["focus"] == "乙" and view["pending"] == ["乙"]
     assert view["conclusions"] == {

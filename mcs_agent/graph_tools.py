@@ -91,7 +91,7 @@ HOST_PARAM_DESCRIPTIONS: dict[str, dict[str, str]] = {
     "revise": {
         "target": "target E.../F.../T... ID",
         "operation": "correct / merge / split",
-        "replacement": "correct fact: text (+ full entities if changing endpoints); event: time/date; merge: other; split: name & sources",
+        "replacement": "correct fact: text (+ full entities if changing endpoints); event: time/date; merge: other; split: name, optional description & sources",
         "evidence": "R... handle(s) from read_source in this task (never raw S... IDs)",
         "reason": "short source-backed reason",
     },
@@ -147,7 +147,7 @@ def graph_prompt(enabled):
     if "revise" in enabled:
         parts.append(
             "Call revise only after verifying an explicit extraction error in the original text via read_source; "
-            "cite R... handles from this turn. Proposals take effect only after independent review or human approval."
+            "cite R... handles from read_source in this task. Proposals take effect only after independent review or human approval."
         )
     return "\n".join(parts)
 
@@ -342,7 +342,7 @@ def _base_native_specs(
             name="revise",
             schema=_schema(
                 "revise",
-                "Propose a correction from this turn's read_source R... handles (correct: text/entities or time/date; merge: other; split: name,sources). Reviewed before apply.",
+                "Propose a correction from read_source R... handles in this task (correct: text/entities or time/date; merge: other; split: name, optional description & sources). Reviewed before apply.",
                 {
                     "target": {"type": "string"},
                     "operation": {"type": "string", "enum": ["correct", "merge", "split"]},

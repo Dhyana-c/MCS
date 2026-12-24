@@ -246,7 +246,7 @@ class QueryState:
                 and all(
                     isinstance(r, str)
                     and r in self.records
-                    and self.records[r].text.strip() not in ("", "(无)")
+                    and self.records[r].text.strip() not in ("", "(none)")
                     and not self.records[r].text.startswith("[error]")
                     for r in refs
                 )
@@ -465,12 +465,13 @@ class QueryState:
         self.records[ref] = rec
         audit.emit("tool", ref=ref, focus=self.focus, name=name, arguments=raw, result=result)
         if name == "revise" and name in agent.dispatch and re.fullmatch("M[0-9a-f]{32}", result):
-            self.revisions[result] = "pending"
+            rows = agent.memory.store.rows("SELECT status FROM revisions WHERE id=?", result)
+            self.revisions[result] = rows[0][0] if rows else "pending"
         if not result.startswith("[error]"):
             if atomic:
                 rec.atomic = True
                 self.incoming = ref
-            if cache_key and result != "(无)":
+            if cache_key and result != "(none)":
                 canonical = next(
                     (r for r in self.cache.values() if self.records[r].text == result), ref
                 )
@@ -862,7 +863,10 @@ def _run_focus(agent, question, budget):
                     if gap_check and not final:
                         content += "\nVerify uncovered relationship clues; read distinct sources in parallel if needed and ignore irrelevant leads. Once sufficient, deliver all relevant source refs immediately."
                     if recovering:
-                        content += "\nSearch repeated. Switch to associate(E...), events_for, or timeline for graph exploration, or switch focus to any remaining target rather than repeating search or re-reading the same document. Use restore only to recheck, or answer if complete."
+                        if state.attention.pending or state.attention.sources:
+                            content += "\nSearch repeated. Switch to associate(E...), events_for, or timeline for graph exploration, or switch focus to any remaining target rather than repeating search or re-reading the same document. Use restore only to recheck, or answer if complete."
+                        else:
+                            content += "\nSearch repeated and no unread leads remain. Use restore only to recheck prior results, or answer now from the reviewed evidence and state clearly what is missing."
                     elif not final and search_streak >= 4 and state.hints():
                         content += "\nYou have searched 4+ times in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline to follow graph links before searching again."
                     if final:
