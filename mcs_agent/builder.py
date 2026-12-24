@@ -103,6 +103,7 @@ class AgentConfig:
     allow_learn: bool = True
     storage: str | None = None
     evidence_guidance: bool = False
+    citation_memory: bool = True
 
     @classmethod
     def from_file(cls, path: str) -> AgentConfig:
@@ -161,6 +162,7 @@ class AgentConfig:
             trace_path=data.get("trace_path"),
             allow_learn=data.get("allow_learn", True),
             evidence_guidance=data.get("evidence_guidance", False),
+            citation_memory=data.get("citation_memory", True),
             request_budget=(
                 RequestBudget(**data["request_budget"])
                 if data.get("request_budget") is not None
@@ -238,6 +240,7 @@ class AgentBuilder:
                     trace_path=cfg.trace_path,
                     auto_revise=cfg.auto_revise,
                 )
+            memory.citation_memory = cfg.citation_memory
             enabled = [
                 "search",
                 "associate",
@@ -306,6 +309,7 @@ def create_agent(
     view_bytes: int | None = None,
     allow_learn: bool | None = None,
     evidence_guidance: bool = False,
+    citation_memory: bool = True,
     budget: RequestBudget | None = None,
     storage: str | None = None,
     llm_provider: str | None = None,
@@ -357,6 +361,7 @@ def create_agent(
         trace_path=trace_path,
         allow_learn=writable,
         evidence_guidance=evidence_guidance,
+        citation_memory=citation_memory,
         view_bytes=view_bytes,
         mcs_config=mcs_config,
         db_path=db_path,

@@ -61,7 +61,8 @@ def probe(path, window, selected=None):
     llm._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=capture)))
     budget = RequestBudget(window=window, working=window, strict=False)
     agent = create_agent(
-        str(path), llm=llm, budget=budget, on_trace=traces.append, allow_learn=False
+        str(path), llm=llm, budget=budget, on_trace=traces.append, allow_learn=False,
+        citation_memory=False,
     )
     g = agent.memory
     results = []

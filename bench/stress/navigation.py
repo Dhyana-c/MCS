@@ -33,6 +33,7 @@ def main():
     traces = []
     agent = create_agent(
         str(path),
+        citation_memory=False,
         llm=meter,
         budget=RequestBudget(strict=False),
         on_trace=traces.append,

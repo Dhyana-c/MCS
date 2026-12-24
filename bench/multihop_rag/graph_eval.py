@@ -7,9 +7,9 @@ import time
 from pathlib import Path
 
 from mcs import Embedding, RequestBudget
-from mcs_agent import create_agent
 from mcs.core.checkpoint import replace_checkpoint
 from mcs.core.request_budget import request_scope
+from mcs_agent import create_agent
 
 from .data import MultiHopDataLoader
 
@@ -102,6 +102,7 @@ def main():
         folder.mkdir(parents=True, exist_ok=False)
     agent = create_agent(
         str(folder / "graph.db"),
+        citation_memory=False,
         model=args.model,
         provider="deepseek",
         thinking="disabled",

@@ -12,11 +12,11 @@ from pathlib import Path
 from statistics import mean
 
 from mcs import Embedding, RequestBudget
-from mcs_agent import create_agent
 from mcs.core.checkpoint import read, write
 from mcs.core.ingest import EXTRACT, RESOLVE
 from mcs.core.request_budget import BudgetError
 from mcs.core.supplement import REPAIR
+from mcs_agent import create_agent
 from mcs_agent.llms import OpenAIAgentLLM
 
 from .data import MultiHopDataLoader
@@ -417,6 +417,7 @@ def main():
     traces = []
     agent = create_agent(
         str(folder / "graph.db"),
+        citation_memory=False,
         llm=model,
         embedding=meter,
         budget=RequestBudget(window=args.window, output=8192, strict=False),

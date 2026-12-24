@@ -73,6 +73,7 @@ def main():
                 backup(getattr(a, name) / "graph.db", path)
             agent = create_agent(
                 str(path),
+                citation_memory=False,
                 llm=model,
                 embedding=meter,
                 budget=RequestBudget(window=a.window, output=8192, strict=False),

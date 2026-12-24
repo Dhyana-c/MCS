@@ -237,7 +237,8 @@ def evaluate(args):
     if meter.encode(["health"]).shape != (1, 1024):
         raise ValueError("Expected original embedding service")
     agent = create_agent(
-        str(path), llm=model, embedding=meter, budget=RequestBudget(strict=False), allow_learn=False
+        str(path), llm=model, embedding=meter, budget=RequestBudget(strict=False),
+        allow_learn=False, citation_memory=False,
     )
     if profile is not None:
         from mcs_agent import focus

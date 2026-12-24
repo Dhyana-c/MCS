@@ -7,8 +7,8 @@ from contextlib import closing
 from pathlib import Path
 
 from mcs import RequestBudget
-from mcs_agent import create_agent
 from mcs.stores.graph_store import digest
+from mcs_agent import create_agent
 
 from .graph_eval import save
 
@@ -52,6 +52,7 @@ def main():
     traces = []
     agent = create_agent(
         str(args.folder / "graph.db"),
+        citation_memory=False,
         model=os.environ["MCS_MODEL"],
         api_key=os.environ["MCS_API_KEY"],
         base_url=os.environ["MCS_BASE_URL"],

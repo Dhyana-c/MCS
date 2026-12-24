@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -81,7 +82,7 @@ class Record:
     def split(self, ref, target, keywords):
         """Use the persisted layout, or regroup a legacy view for the current budget."""
         obs = self.observation
-        if not obs or len(obs.neighborhood) < 3 or self.groups:
+        if not obs or len(obs.neighborhood) < 3 or self.groups or self.navigation:
             return False
         # Keep semantic neighbor order for ties, including when no terms match.
         order = sorted(
@@ -89,11 +90,24 @@ class Record:
             key=lambda i: len(terms(obs.neighborhood[i]) & keywords),
             reverse=True,
         )
-        # Try a complete view first. When grouping is necessary, use the page
-        # with the best match first and revalidate it against this reader's window.
+        # Preserve two query-ranked slots per hot slot. Without a question
+        # recent citations lead. Both queues refer to the same complete view.
+        if obs.heat:
+            hot = deque(sorted(
+                (i for i in order if obs.ids[i] in obs.heat),
+                key=lambda i: -obs.heat[obs.ids[i]],
+            ))
+            ranked = deque(order)
+            merged = {}
+            while ranked or hot:
+                prefer_hot = not keywords or len(merged) % 3 == 2
+                queue = hot if hot and (prefer_hot or not ranked) else ranked
+                merged[queue.popleft()] = None
+            order = list(merged)
+        # Only reuse physical pages when they won't scatter prioritized rows.
         buckets = {}
-        for i in order:
-            if obs.pages:
+        if obs.pages and not (obs.heat or keywords):
+            for i in order:
                 buckets.setdefault(obs.pages[obs.ids[i]], []).append(i)
         room = target - line_bytes(obs.neighborhood[0])
         if not buckets or any(
@@ -1035,6 +1049,13 @@ def _run_focus(agent, question, budget):
     )
     reply = re.sub(r"\[(R\d+)\]", lambda m: m[0] if m[1] in state.records else "[invalid ref]", reply)
     if stop in ("implicit", "finalized"):
+        reinforce = getattr(agent.memory, "reinforce_citations", None)
+        if used and reinforce:
+            try:
+                reinforce([state.records[ref].observation for ref in used if state.records[ref].spans()])
+            except Exception as exc:
+                audit.emit("activation_failed", error=type(exc).__name__)
+                logger.warning("Could not record memory use: %s", type(exc).__name__)
         with request_scope(budget) as review_budget:
             review_budget.spent = max(review_budget.spent, ledger.spent)
             for key in state.revisions:

@@ -14,7 +14,7 @@ from threading import RLock
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
-from . import audit, capacity, provenance
+from . import activation, audit, capacity, provenance
 from .errors import MemoryShuttingDown
 from .index import Index
 from .ingest import InvalidObject, Writer, ranges
@@ -126,7 +126,9 @@ class Graph:
         auto_revise=False,
         trace_path=None,
         readonly=False,
+        citation_memory=True,
     ):
+        self.citation_memory = citation_memory
         if view_bytes < 256:
             raise ValueError("view_bytes must be >= 256")
         if trace_path and Path(trace_path).resolve() == Path(path).resolve():
@@ -501,6 +503,10 @@ class Graph:
     def verify_source(self, span):
         return provenance.verified_span(self.store, span) is not None
 
+    def reinforce_citations(self, observations):
+        if self.citation_memory and not self.store.readonly:
+            activation.reinforce(self.store, activation.cited_nodes(self.store, observations))
+
     def source_candidates(self, observed, query, focus, limit=12):
         """Return navigation hints for actual hits, not evidence for an answer."""
         from .ranking import rank_source_hints
@@ -749,7 +755,11 @@ class Graph:
                             "SELECT dst,page FROM neighborhood_pages WHERE src=?", seed_id
                         )
                     )
-                provenance.neighborhood((r["id"] for r in members), lines, pages)
+                heat = (
+                    activation.hot_neighbors(self.store, seed_id)
+                    if self.citation_memory and not complete and provenance.capturing() else {}
+                )
+                provenance.neighborhood((r["id"] for r in members), lines, pages, heat)
                 return "\n".join(lines)
         limit, offset = bounds(20 if limit is None else limit, offset)
         rows = self.store.outgoing(seed_id, limit + 1, offset, complete)
@@ -828,6 +838,7 @@ class Graph:
         limit, offset = bounds(limit, offset)
         if scope != "lineage" and node_id.startswith(("E", "F")):
             node_id = self.resolve_id(node_id)
+        provenance.source_target(node_id)
         if scope:
             if scope == "lineage":
                 return json.dumps(

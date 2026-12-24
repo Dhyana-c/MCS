@@ -71,6 +71,7 @@ def run(model, base_url, window, thinking="disabled", dense=False):
     traces = []
     agent = create_agent(
         ":memory:",
+        citation_memory=False,
         model=model,
         base_url=base_url,
         api_key=os.environ["MCS_API_KEY"],

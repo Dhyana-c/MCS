@@ -469,7 +469,7 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
             cached = read(out_file)
             if cached.get("termination") not in ("budget", "error"):
                 return cached
-        g = Graph(str(db_path), readonly=True, embedding=meter, budget=budget)
+        g = Graph(str(db_path), readonly=True, embedding=meter, budget=budget, citation_memory=False)
         traces = []
         t0 = time.monotonic()
         try:

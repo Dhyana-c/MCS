@@ -175,6 +175,9 @@ class Store:
                     "Expected a native MCS graph database; migrate legacy stores explicitly"
                 )
             self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS memory_activation(
+                    obj TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+                    strength REAL NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS originals(
                     id TEXT PRIMARY KEY, universe TEXT, name TEXT, version TEXT, doc TEXT,
                     hash TEXT, body TEXT, lengths TEXT, UNIQUE(universe,doc));

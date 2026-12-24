@@ -4,6 +4,7 @@ import hashlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from copy import deepcopy
 from pathlib import Path
 
 from mcs.stores.graph_store import REALITY
@@ -113,7 +114,7 @@ def batches(jobs, width):
 
 
 def speculate(writer, future):
-    data = future.result()
+    data = deepcopy(future.result())
     memo = {}
     with request_scope(writer.budget), writer.reuse_decisions(memo):
         writer.resolve(data, REALITY)
@@ -124,7 +125,9 @@ def prepared(g, jobs, folder, workers, width):
     waves = iter(batches(jobs, width))
     with ThreadPoolExecutor(workers) as reads, ThreadPoolExecutor(width) as choices:
         waiting = deque()
+        pending = {}
         while True:
+            pending = {path: f for path, f in pending.items() if not f.done()}
             while len(waiting) * width < max(workers * 4, width * 3):
                 wave = next(waves, None)
                 if not wave:
@@ -133,16 +136,18 @@ def prepared(g, jobs, folder, workers, width):
                 for job in wave:
                     part = job[0]
                     path = folder / "cache" / (hashlib.sha256(part.encode()).hexdigest() + ".json")
-                    items.append(
-                        (job, reads.submit(copy_context().run, extract, g.writer, part, path))
-                    )
+                    # Identical parts share one extraction and cache writer.
+                    # Each document still resolves and commits its own copy.
+                    if path not in pending:
+                        pending[path] = reads.submit(copy_context().run, extract, g.writer, part, path)
+                    items.append((job, pending[path]))
                 waiting.append(items)
             if not waiting:
                 return
             items = waiting.popleft()
             if len(items) == 1:
                 job, future = items[0]
-                yield job, future.result(), {}
+                yield job, deepcopy(future.result()), {}
                 continue
             # No graph writes until the whole read-only wave has finished.
             futures = [choices.submit(copy_context().run, speculate, g.writer, f) for _, f in items]

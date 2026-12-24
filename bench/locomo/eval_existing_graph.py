@@ -118,6 +118,7 @@ def evaluate(args):
         raise ValueError("Expected BGE-M3 embedding service")
     agent = create_agent(
         str(graph_path),
+        citation_memory=False,
         llm=model,
         embedding=meter,
         budget=RequestBudget(window=args.window, strict=False, output=8192),

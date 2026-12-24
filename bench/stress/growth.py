@@ -90,6 +90,7 @@ def main():
     def open_agent():
         return create_agent(
             str(a.folder / "graph.db"),
+            citation_memory=False,
             llm=model,
             budget=RequestBudget(strict=False),
             view_bytes=a.view,

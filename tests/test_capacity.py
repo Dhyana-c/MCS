@@ -61,6 +61,25 @@ def test_incremental_personal_memory_across_restarts(tmp_path):
     assert calls == [EXTRACT, EXTRACT, RESOLVE]
 
 
+def test_duplicate_parts_share_one_extraction_but_keep_both_sources(tmp_path):
+    calls = []
+
+    def respond(payload):
+        calls.append(payload)
+        return {"content": '{"entities":[],"facts":[],"events":[]}'}
+
+    g = Graph(":memory:", llm=provider(respond), budget=RequestBudget(strict=False))
+    try:
+        g.ingest_documents(
+            [("doc-a", "same text"), ("doc-b", "same text")],
+            checkpoint=tmp_path / "jobs", workers=2, resolve_workers=2,
+        )
+        assert len(calls) == 1
+        assert {row[0] for row in g.store.rows("SELECT doc FROM documents")} == {"doc-a", "doc-b"}
+    finally:
+        g.shutdown()
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_rechunk_before_manifest_without_charging_preview(tmp_path, bulk):
     sent = []
