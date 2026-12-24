@@ -49,6 +49,7 @@ def main():
     )
     p.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
     p.add_argument("--base-url", default="https://www.moyu.cn/v1")
+    p.add_argument("--thinking", choices=("disabled", "enabled"), default="disabled")
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--cap", type=int, default=3_000_000)
     p.add_argument("--resume", action="store_true")
@@ -91,6 +92,7 @@ def evaluate(args):
         chunk=args.chunk,
         model=args.model,
         base_url=args.base_url,
+        thinking=args.thinking,
         window=args.window,
         cap=args.cap,
         answer_prompt=FORMAT_ONLY_PROMPT,

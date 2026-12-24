@@ -64,6 +64,7 @@ def main():
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
     p.add_argument("--base-url", default="https://www.moyu.cn/v1")
+    p.add_argument("--thinking", choices=("disabled", "enabled"), default="disabled")
     p.add_argument("--cap", type=int, default=2_000_000)
     args = p.parse_args()
     if not os.environ.get("MCS_API_KEY"):
@@ -84,6 +85,7 @@ def run(args):
         transcript_chars=len(transcript),
         model=args.model,
         base_url=args.base_url,
+        thinking=args.thinking,
         cap=args.cap,
         system_sha=hashlib.sha256(FC_SYSTEM.encode()).hexdigest(),
     )
@@ -95,6 +97,7 @@ def run(args):
             base_url=args.base_url,
             folder=args.folder,
             cap=args.cap,
+            thinking=args.thinking,
             window=64000,
         )
     )

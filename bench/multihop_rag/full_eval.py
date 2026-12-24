@@ -71,7 +71,8 @@ class CappedModel(OpenAIAgentLLM):
     """Reserve a window before a call and settle with provider usage. Keep unknown charges."""
 
     def __init__(self, args):
-        super().__init__(args.model, os.environ["MCS_API_KEY"], args.base_url, thinking="disabled")
+        thinking = getattr(args, "thinking", "disabled")
+        super().__init__(args.model, os.environ["MCS_API_KEY"], args.base_url, thinking=thinking)
         self.lock = threading.Lock()
         self.path = args.folder / "usage.json"
         self.counts = Counter(read(self.path)) if self.path.exists() else Counter()
