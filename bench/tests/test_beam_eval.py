@@ -1,0 +1,148 @@
+"""Offline tests for the BEAM benchmark harness."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from bench.beam.beam_eval import (
+    _format_reference,
+    _select_questions,
+    _strip_citations_for_judge,
+    _strip_json,
+    _usage_tokens,
+    format_turn_line,
+    load_conversation,
+    run_judge,
+)
+from mcs.core.checkpoint import write
+
+
+def test_format_turn_and_all_ten_references():
+    line = format_turn_line({"role": "user", "id": 3, "time_anchor": "May-1-2024", "content": "Hello"})
+    assert line == "[Time Anchor: May-1-2024] [Turn 3] User: Hello\n"
+    line_no_anchor = format_turn_line({"role": "assistant", "id": 4, "time_anchor": None, "content": "Hi"})
+    assert line_no_anchor == "[Turn 4] Assistant: Hi\n"
+
+    assert "no info" in _format_reference("abstention", {"ideal_response": "no info", "why_unanswerable": "missing"})
+    ref_cr = _format_reference("contradiction_resolution", {"ideal_answer": "conflict", "topic_questioned": "db"})
+    assert "conflict" in ref_cr and "Topic: db" in ref_cr
+    ref_sum = _format_reference("summarization", {"ideal_summary": "summary", "key_elements_tested": ["a", "b"]})
+    assert "summary" in ref_sum and "a; b" in ref_sum
+    assert "syntax" in _format_reference(
+        "instruction_following",
+        {
+            "instruction_being_tested": "use syntax highlighting",
+            "expected_compliance": "fenced code",
+            "compliance_indicators": ["```python", "```"],
+        },
+    )
+    ref_pf = _format_reference(
+        "preference_following",
+        {"preference_being_tested": "concise", "non_compliance_signs": ["verbose"]},
+    )
+    assert "concise" in ref_pf and "verbose" in ref_pf
+    assert "chronology" in _format_reference("event_ordering", {"answer": "A then B", "ordering_tested": "chronology"})
+    assert "March 29" in _format_reference("information_extraction", {"answer": "March 29", "key_facts_tested": "date"})
+    assert "old -> new" in _format_reference("knowledge_update", {"answer": "new", "potential_confusion": "old -> new"})
+    assert "step 1" in _format_reference("multi_session_reasoning", {"answer": "yes", "reasoning_steps": ["step 1"]})
+    ref_tr = _format_reference("temporal_reasoning", {"answer": "4 weeks", "calculation_required": "double it"})
+    assert "4 weeks" in ref_tr and "double it" in ref_tr
+
+
+def test_strip_json_citations_and_helpers():
+    assert _strip_json('```json\n{"grades": {}}\n```') == {"grades": {}}
+    assert _strip_json('Here is the result:\n{"grades": {"A": {"verdict": "PASS"}}}\nDone.') == {
+        "grades": {"A": {"verdict": "PASS"}}
+    }
+    assert _strip_citations_for_judge("Answer is 42 [R1] [R2].") == "Answer is 42."
+    assert _usage_tokens(SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=0)) == 15
+    assert _usage_tokens(SimpleNamespace(prompt_tokens=None, completion_tokens=None, total_tokens=9)) == 9
+    assert _select_questions({"questions": [{"id": "q-0"}, {"id": "q-1"}]}, 0) == []
+    assert len(_select_questions({"questions": [{"id": "q-0"}, {"id": "q-1"}]}, None)) == 2
+
+
+def test_run_judge_blinding_truncation_and_resume(tmp_path: Path, monkeypatch):
+    mcs_dir = tmp_path / "mcs"
+    rag_dir = tmp_path / "rag"
+    judge_dir = tmp_path / "judge"
+    mcs_dir.mkdir()
+    rag_dir.mkdir()
+    write(mcs_dir / "q-00.json", {"id": "q-00", "reply": "MCS answer [R1] " + ("x" * 8200)})
+    write(rag_dir / "q-00.json", {"id": "q-00", "reply": "RAG answer"})
+
+    seen = []
+
+    class FakeJudge:
+        def __init__(self):
+            self.counts = {"charged": 0, "grade_calls": 0}
+
+        def chat(self, messages, tools):
+            payload = json.loads(messages[1]["content"])
+            seen.append(payload)
+            return SimpleNamespace(
+                content=json.dumps(
+                    {
+                        "grades": {
+                            k: {"verdict": "PASS" if "MCS" in v else "PARTIAL", "reason": "ok"}
+                            for k, v in payload["candidates"].items()
+                        }
+                    }
+                )
+            )
+
+    fake = FakeJudge()
+    monkeypatch.setattr("bench.beam.beam_eval._make_model", lambda *a, **kw: fake)
+    conv = {
+        "conversation_id": "test",
+        "questions": [
+            {
+                "id": "q-00",
+                "ability": "information_extraction",
+                "question": "Q?",
+                "reference": "ref",
+                "rubric": ["rub"],
+            }
+        ],
+    }
+    args = SimpleNamespace(
+        model="fake",
+        base_url="http://localhost",
+        judge_cap=100000,
+        window=50000,
+        max_questions=None,
+        seed=42,
+        qa_workers=1,
+        resume=False,
+    )
+    rep = run_judge(conv, {"mcs": mcs_dir, "rag": rag_dir}, judge_dir, args)
+    assert rep["summary"]["mcs"]["pass_rate"] == 1.0
+    assert rep["summary"]["rag"]["rubric_score"] == 0.5
+    cands = list(seen[0]["candidates"].values())
+    mcs_cand = next(c for c in cands if "MCS" in c)
+    assert "[R1]" not in mcs_cand
+    assert mcs_cand.endswith("\n[TRUNCATED]")
+
+    # Resume reuses cached q-00.json without calling FakeJudge again.
+    args.resume = True
+    seen.clear()
+    rep2 = run_judge(conv, {"mcs": mcs_dir, "rag": rag_dir}, judge_dir, args)
+    assert rep2["summary"]["mcs"]["pass_rate"] == 1.0
+    assert seen == []
+
+
+def test_load_real_beam_100k_sample_if_present():
+    parquet = Path("bench/beam/data/100K-00000-of-00001.parquet")
+    if not parquet.exists():
+        pytest.skip("BEAM 100K dataset not downloaded")
+    conv = load_conversation(parquet, 0)
+    assert conv["conversation_id"] == "1"
+    assert len(conv["sessions"]) >= 1
+    assert len(conv["questions"]) == 20
+    abilities = {q["ability"] for q in conv["questions"]}
+    assert len(abilities) == 10
+    assert all(q["rubric"] and q["reference"] for q in conv["questions"])
+    assert json.dumps(conv["questions"][0], ensure_ascii=False)
