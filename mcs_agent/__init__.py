@@ -12,6 +12,7 @@ from mcs_agent.llms import (
     OpenAIAgentLLM,
 )
 from mcs_agent.loop import DEFAULT_SYSTEM_PROMPT, MEMORY_TOOLS, MemoryAgent
+from mcs_agent.memory import Memory
 from mcs_agent.tools import BUILTIN_TOOLS, ToolsetConfig, ToolSpec
 
 __all__ = [
@@ -30,6 +31,7 @@ __all__ = [
     "BUILTIN_TOOLS",
     "ToolsetConfig",
     "MemoryAgent",
+    "Memory",
     "DEFAULT_SYSTEM_PROMPT",
     "MEMORY_TOOLS",
     "make_openai_llm_call",
