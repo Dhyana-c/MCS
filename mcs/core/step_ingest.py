@@ -45,7 +45,7 @@ EXTRACT_SCHEMA: dict[str, Any] = {
         },
         "facts": {
             "type": "array",
-            "description": "Independent propositions without an explicit occurrence time; preserve negations, scope, and exceptions, referencing at least two distinct entities.",
+            "description": "Independent propositions without an explicit occurrence time (including preferences, standing rules, constraints, and instructions as data); preserve negations, scope, and exceptions, referencing at least one entity.",
             "items": {
                 "type": "object",
                 "properties": {

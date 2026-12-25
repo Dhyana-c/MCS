@@ -342,6 +342,57 @@ def test_bulk_ingest_speakers_bind_and_protect_non_speakers(tmp_path):
         g.shutdown()
 
 
+def test_unary_fact_persists_without_events_and_zero_ref_stays_pending(tmp_path):
+    from mcs.diagnostics.graph_quality import diagnose_evidence
+
+    g = Graph(str(tmp_path / "unary.db"))
+    try:
+        text = 'Always format dates as "Month Day, Year" when I ask about scheduling details.'
+        res = g.ingest(
+            text,
+            doc="d1",
+            data={
+                "entities": [{"id": "u", "name": "User", "quote": "I"}],
+                "facts": [
+                    {
+                        "text": 'User requests dates be formatted as "Month Day, Year" for scheduling details',
+                        "refs": ["u"],
+                        "quote": text,
+                    },
+                    {"text": "Orphan dangling fact without subject", "refs": [], "quote": text},
+                ],
+                "events": [],
+            },
+        )
+        assert len(res["facts"]) == 1
+        assert res["events"] == []
+        assert res["pending"] == 1
+        fid = res["facts"][0]
+        uid = res["entities"]["u"]
+        assert "Month Day, Year" in g.search("Month Day Year", mode="keyword", kind="fact")
+        assert fid in g.associate(uid)
+        assert [r[0] for r in g.store.rows("SELECT entity FROM fact_entities WHERE fact=?", fid)] == [uid]
+        rep = diagnose_evidence(g.store.db)
+        assert rep["malformed_facts"] == 0
+        # Unary fact deduplication picks up identical single-entity candidate pool.
+        f_groups = g.writer.fact_groups(
+            {
+                "facts": [
+                    {
+                        "text": "User prefers Month Day, Year formatting",
+                        "refs": ["u"],
+                        "quote": text,
+                    }
+                ]
+            },
+            REALITY,
+            {"u": uid},
+        )
+        assert f_groups and fid in f_groups[0]["candidates"]
+    finally:
+        g.shutdown()
+
+
 def test_search_cleans_stopwords_punctuation_and_includes_chunks(graph):
     from mcs_agent.graph_tools import _call_events_for
 

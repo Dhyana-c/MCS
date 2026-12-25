@@ -16,7 +16,7 @@ def test_repair_is_source_bound_and_resumable(tmp_path):
     graph = Graph(tmp_path / "graph.db")
     try:
         text, data = company(1)
-        data["facts"][0]["refs"] = ["D"]
+        data["facts"][0]["refs"] = []
         data["facts"][1]["refs"] = []
         graph.ingest(text, data=data)
 

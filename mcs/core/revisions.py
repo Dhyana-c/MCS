@@ -104,9 +104,9 @@ class Revisions:
             if not isinstance(text, str) or not text.strip() or len(text) > 2000:
                 raise ValueError("Expected corrected fact text")
             refs = change.get("entities", item["refs"])
-            if not isinstance(refs, list) or len(set(refs)) < 2:
+            if not isinstance(refs, list) or not refs:
                 raise ValueError(
-                    "Supply two or more distinct entity IDs or omit entities to retain existing endpoints"
+                    "Supply one or more distinct entity IDs or omit entities to retain existing endpoints"
                 )
             for k in refs:
                 n = self.store.node(k)
@@ -397,7 +397,7 @@ class Revisions:
 
     def _links(self, db, key, text, refs):
         refs = sorted(set(refs))
-        if len(refs) < 2:
+        if not refs:
             raise ValueError("Merge would collapse a fact")
         db.execute("DELETE FROM adjacency WHERE src=? OR dst=?", (key, key))
         db.execute("DELETE FROM fact_entities WHERE fact=?", (key,))

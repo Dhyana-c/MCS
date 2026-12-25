@@ -209,7 +209,7 @@ def test_agent_revises_from_live_refs_and_replays(tmp_path):
 def test_supplement_repairs_pending_without_rewriting_events(g, monkeypatch):
     text, data = company(1)
     fact = data["facts"][0]
-    fact["refs"] = ["C"]
+    fact["refs"] = []
     result = g.ingest(text, data=data)
     assert result["pending"] == 1
     ids = result["entities"]

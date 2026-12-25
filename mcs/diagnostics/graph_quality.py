@@ -219,7 +219,7 @@ def diagnose_evidence(db, participants=None):
         ),
         malformed_facts=count(
             """SELECT count(*) FROM nodes n WHERE kind='fact'
-            AND (SELECT count(*) FROM fact_entities f WHERE f.fact=n.id)<2"""
+            AND (SELECT count(*) FROM fact_entities f WHERE f.fact=n.id)<1"""
         ),
         unsupported_objects=count(
             """SELECT count(*) FROM (SELECT id FROM nodes UNION ALL SELECT id FROM events) x

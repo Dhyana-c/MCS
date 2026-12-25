@@ -286,8 +286,8 @@ class Store:
 
     def fact(self, universe, content, refs):
         refs = sorted(set(refs))
-        if len(refs) < 2:
-            raise ValueError("At least two distinct entities required")
+        if not refs:
+            raise ValueError("At least one entity required")
         sig = digest(content.strip(), refs)
         found = self.rows(
             "SELECT id FROM nodes WHERE universe=? AND kind='fact' AND signature=?", universe, sig

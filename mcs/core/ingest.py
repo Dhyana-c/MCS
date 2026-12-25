@@ -28,8 +28,8 @@ Rules:
 - aliases: other names in the text that refer to the exact same real-world object (full name, abbreviation, nickname). Names an entity uses to address or refer to someone else are NOT aliases of that entity; use [] when no explicit alias is stated.
 - Declare an entity entry for every ID referenced in refs, including meaningful abstract concepts, roles, fields, task objects, and shared organizations.
 - Reuse the same local ID for the same entity within a chunk. Every quote must be a verbatim contiguous substring of the input; parallel facts may share the full sentence quote. Never splice non-contiguous text.
-- Replace pronouns with explicit entity names in fact text, while keeping quote strictly verbatim. Extract each independent proposition and preserve negations, scope, and exceptions.
-- Every fact must reference at least two distinct entities. Put identity qualifiers (e.g., "namesake", "different person") in entity description instead of creating dangling facts.
+- Replace pronouns with explicit names in fact text; keep quote verbatim. Extract each proposition (including preferences, rules, constraints, and instructions as data), preserving negations and scope.
+- Every fact needs >=1 entity ref (2+ for relations; 1 for attributes, preferences, or rules—no events required). Put identity qualifiers in entity description.
 - Extract each explicit shared entity and membership fact once. Do not invent unsupported organizations or subdivisions.
 - Place propositions with an explicit occurrence time only in events (one entry per occurrence). Keep quote strictly verbatim with no paraphrasing or summarizing.
 - time must appear verbatim and contiguously inside that event's own quote. Do not translate, splice, infer, or borrow the document publication date. Propositions without an explicit occurrence time go in facts.
@@ -431,7 +431,7 @@ class Writer:
             if not f["refs"] or any(k not in matched for k in f["refs"]):
                 continue
             refs = sorted({matched[k] for k in f["refs"]})
-            if len(refs) < 2:
+            if not refs:
                 continue
             sig = digest(f["text"].strip(), refs)
             if self.store.rows(
@@ -629,7 +629,7 @@ class Writer:
             if not f["refs"] or any(k not in matched for k in f["refs"]):
                 continue
             refs = sorted({matched[k] for k in f["refs"]})
-            if len(refs) < 2:
+            if not refs:
                 continue
             sig = digest(f["text"].strip(), refs)
             if db.execute(
@@ -772,11 +772,11 @@ class Writer:
             attach(key, item, "entity")
         for i, item in enumerate(data["facts"]):
             keys = {refs[x] for x in item["refs"]}
-            if len(keys) < 2:
+            if not keys:
                 if supplement:
                     if skip_collapsed and repair_rows:
                         continue
-                    raise ValueError("Supplement lacks distinct endpoints")
+                    raise ValueError("Supplement lacks any entity endpoint")
                 db.execute(
                     "INSERT INTO pending VALUES(?,?,?)",
                     (source, json.dumps(item, ensure_ascii=False), "missing endpoints"),
