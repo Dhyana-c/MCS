@@ -27,7 +27,14 @@ from mcs.core.errors import MemoryShuttingDown
 from mcs.core.graph import Graph
 from mcs.core.mcs import MCS
 from mcs.core.ranking import rank_observations
-from mcs.core.request_budget import BudgetError, RequestBudget
+from mcs.core.request_budget import BudgetError, RequestBudget, request_scope
+from mcs_agent.answerer import (
+    Answerer,
+    AnswerInput,
+    AnswerResult,
+    PreferenceProvider,
+    format_context_messages,
+)
 from mcs_agent.attention import IDS
 from mcs_agent.context import (
     CONTEXT_MANAGEMENT_PROMPT,
@@ -38,7 +45,7 @@ from mcs_agent.context import (
 from mcs_agent.focus import bounded_chat, run_focus
 from mcs_agent.llms import AgentLLMInterface, CallableAgentLLM
 from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, build_toolset
-from mcs_agent.trace import ChatTrace, LLMCallTrace, ToolCallTrace
+from mcs_agent.trace import ChatTrace, ContextEvent, LLMCallTrace, ToolCallTrace
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +155,8 @@ class MemoryAgent:
         fold_after_turns: int = 2,
         pin_cap_ratio: float = 0.7,
         token_counter: Callable[[str], int] | None = None,
+        answerer: Answerer | None = None,
+        preference_provider: PreferenceProvider | None = None,
     ) -> None:
         if isinstance(memory, MCS):
             memory = memory.graph
@@ -178,6 +187,8 @@ class MemoryAgent:
         self.fold_after_turns = fold_after_turns
         self.pin_cap_ratio = pin_cap_ratio
         self.token_counter = token_counter
+        self.answerer = answerer
+        self.preference_provider = preference_provider
 
     def _publish_trace(self, trace, query, records):
         """Run the same document ranking and trace callback for either storage adapter."""
@@ -243,8 +254,10 @@ class MemoryAgent:
         reply = ""
         termination = "implicit"
         used_refs: list[str] = []
+        final_send: list[dict] = list(messages)
         for turn in range(self.max_turns):
             send = ctx.assemble(messages, turn, self.max_turns) if ctx is not None else messages
+            final_send = list(send)
             try:
                 assistant = self.llm.chat(send, self.schemas)  # -> AssistantMessage
             except Exception as exc:
@@ -305,12 +318,28 @@ class MemoryAgent:
         else:
             reply = "(Reached maximum turns without producing a final answer.)"
             termination = "forced"
-            if ctx is not None:
+            if self.answerer is not None:
+                events = ctx.events if ctx is not None else None
+                final_ctx_msgs = (
+                    ctx.assemble(messages, self.max_turns, self.max_turns, finalize=True)
+                    if ctx is not None
+                    else messages
+                )
+                reply, _, applied = self._call_answerer(
+                    user_message,
+                    format_context_messages(final_ctx_msgs),
+                    "finalized",
+                    llm_traces,
+                    events=events,
+                )
+                termination = "finalized" if applied else "error"
+            elif ctx is not None:
                 # 收尾轮（有界 +1 调用，仅预算开启时）：轮次耗尽仍未作答 → 注入
                 # 「立即交付」硬指令再调一次，工具调用被忽略——forced 从「无答案失败」
                 # 降级为「降级交付」（termination=finalized）；仍无内容则保持 forced 兜底。
                 try:
                     send = ctx.assemble(messages, self.max_turns, self.max_turns, finalize=True)
+                    final_send = list(send)
                     # 收尾轮不传工具 schema——强制作答。传 schemas 时 deepseek 仍可调工具、
                     # 输出 "Let me search..." 前言，被当 finalized 答案返回（locomo v7 18+ 题失分根因）。
                     # openai.py 对空 tools 省略不传（deepseek 空 tools 报 400 已规避）。
@@ -333,6 +362,19 @@ class MemoryAgent:
                 except Exception as exc:
                     logger.warning("收尾轮 LLM 调用失败: %s", exc)
 
+        events = ctx.events if ctx is not None else None
+        if self.answerer is not None and termination in ("implicit", "finish"):
+            reply, _, applied = self._call_answerer(
+                user_message,
+                format_context_messages(final_send),
+                termination,
+                llm_traces,
+                fallback=reply,
+                events=events,
+            )
+            if not applied and not reply:
+                termination = "error"
+
         # 构造 ChatTrace 并回调
         total_latency_ms = (time.perf_counter() - t_start) * 1000
         chat_trace = ChatTrace(
@@ -349,6 +391,69 @@ class MemoryAgent:
         self._publish_trace(chat_trace,user_message,observations)
 
         return reply
+
+    def _fetch_preferences(
+        self, question: str, events: list[ContextEvent] | None = None
+    ) -> tuple[str, ...]:
+        """Collect standing user preferences/instructions for the final answer turn."""
+        if self.preference_provider is None:
+            return ()
+        try:
+            return tuple(
+                str(item).strip()
+                for item in self.preference_provider(question)
+                if str(item).strip()
+            )
+        except Exception as exc:
+            logger.warning("preference_provider failed: %s", type(exc).__name__)
+            if events is not None:
+                events.append(ContextEvent("preference_failed", detail=type(exc).__name__))
+            return ()
+
+    def _call_answerer(
+        self,
+        question: str,
+        context: str,
+        termination: str,
+        llm_traces: list[LLMCallTrace],
+        *,
+        fallback: str = "",
+        prior_spent: int = 0,
+        events: list[ContextEvent] | None = None,
+    ) -> tuple[str, int, bool]:
+        """Replace the final answer turn with the configured external answerer."""
+        if self.answerer is None:
+            return fallback, 0, False
+        prefs = self._fetch_preferences(question, events)
+        payload = AnswerInput(
+            question=question,
+            context=context,
+            preferences=prefs,
+            termination=termination,
+        )
+        try:
+            if self.request_budget is not None:
+                with request_scope(self.request_budget) as ans_budget:
+                    ans_budget.spent = max(ans_budget.spent, prior_spent)
+                    out = self.answerer(payload)
+            else:
+                out = self.answerer(payload)
+            if isinstance(out, AnswerResult):
+                text = (out.text or "").strip()
+                if isinstance(out.trace, LLMCallTrace):
+                    llm_traces.append(out.trace)
+            elif isinstance(out, str):
+                text = out.strip()
+            else:
+                raise TypeError(f"Unsupported answerer return type: {type(out).__name__}")
+            if not text:
+                raise ValueError("Answerer returned empty answer")
+            return text, len(prefs), True
+        except Exception as exc:
+            logger.warning("answerer failed (%s)", type(exc).__name__)
+            if events is not None:
+                events.append(ContextEvent("answerer_failed", detail=type(exc).__name__))
+            return fallback or f"(Answerer failed: {type(exc).__name__})", len(prefs), False
 
     def _finalize_retry(self, send, first_assistant, ctx, llm_traces) -> tuple[str, Any]:
         """收尾轮 strip 后无实质答案：重试一次（强指令纯文字作答）；仍空 → 弃答。

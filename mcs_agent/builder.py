@@ -30,6 +30,7 @@ from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
 from mcs.presets import Phase1Builder
 from mcs.stores.graph_store import storage_layout
+from mcs_agent.answerer import Answerer, PreferenceProvider
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.tools import ToolsetConfig
 from mcs_agent.trace import ChatTrace
@@ -91,6 +92,8 @@ class AgentConfig:
     summary_budget: int = 1000
     system_prompt: str | None = None
     on_trace: Callable[[ChatTrace], None] | None = None
+    answerer: Answerer | None = None
+    preference_provider: PreferenceProvider | None = None
     request_budget: RequestBudget | None = None
     context_budget: int | None = None
     backend: AgentLLMInterface | None = None
@@ -270,6 +273,8 @@ class AgentBuilder:
                 max_turns=cfg.max_turns,
                 summary_budget=cfg.summary_budget,
                 on_trace=cfg.on_trace,
+                answerer=cfg.answerer,
+                preference_provider=cfg.preference_provider,
             )
             return agent
         except Exception:
@@ -326,6 +331,8 @@ def create_agent(
     request_budget: RequestBudget | None = None,
     context_budget: int | None = None,
     on_trace: Callable[[ChatTrace], None] | None = None,
+    answerer: Answerer | None = None,
+    preference_provider: PreferenceProvider | None = None,
 ) -> MemoryAgent:
     """Unified agent entry point. Existing files determine their storage layout."""
     if budget is not None and request_budget is not None and budget != request_budget:
@@ -373,5 +380,7 @@ def create_agent(
         summary_budget=summary_budget,
         system_prompt=system_prompt,
         on_trace=on_trace,
+        answerer=answerer,
+        preference_provider=preference_provider,
     )
     return AgentBuilder(cfg).build()

@@ -23,6 +23,7 @@ from mcs.core.request_budget import (
     request_scope,
     working_scope,
 )
+from mcs_agent.answerer import AnswerInput, build_answer_messages
 from mcs_agent.attention import IDS, Attention, excerpt, terms
 from mcs_agent.context import SessionContext, has_substantive_answer, strip_toolcall_xml
 from mcs_agent.trace import ChatTrace, ContextEvent, ToolCallTrace
@@ -860,6 +861,9 @@ def _run_focus(agent, question, budget):
     followup = False
     gap_check = False
     draft = None
+    final_context = ""
+    answer_via_external = False
+    prefs: tuple[str, ...] | None = None
     search_streak = 0
     with request_scope(budget) as ledger:
         try:
@@ -884,32 +888,50 @@ def _run_focus(agent, question, budget):
                         names.add("search")
                     tools = [t for t in schemas if t["function"]["name"] in names]
                 keys = state.ranked_refs()
+                if final and agent.answerer is not None:
+                    cap = next(projections(state, [], budget, agent.context_budget), (0, [], True))[0]
+                    final_context = state.project(cap, keys) if state.records else ""
+                    stop = "finalized"
+                    answer_via_external = True
+                    break
                 for cap, menu, soft in projections(state, tools, budget, agent.context_budget):
-                    content = question
-                    if state.records:
-                        content += "\n\nWorking material for this turn (JSON data)\n" + state.project(cap, keys)
-                    if review:
-                        content += "\nReview each focus now. If the task is covered, give the cited final answer immediately; search only for concrete gaps."
-                    if followup and state.attention.pending:
-                        content += "\nPending items remain; verify them first. If unavailable, list clearly what is missing."
-                    if gap_check and not final:
-                        content += "\nVerify uncovered relationship clues; read distinct sources in parallel if needed and ignore irrelevant leads. Once sufficient, deliver all relevant source refs immediately."
-                    if recovering:
-                        if state.attention.pending or state.attention.sources:
-                            content += "\nSearch repeated. Switch to associate(E...), events_for, or timeline for graph exploration, or switch focus to any remaining target rather than repeating search or re-reading the same document. Use restore only to recheck, or answer if complete."
-                        else:
-                            content += "\nSearch repeated and no unread leads remain. Use restore only to recheck prior results, or answer now from the reviewed evidence and state clearly what is missing."
-                    elif not final and search_streak >= 4 and state.hints():
-                        content += "\nYou have searched 4+ times in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline to follow graph links before searching again."
+                    material = state.project(cap, keys) if state.records else ""
                     if final:
-                        content += "\nFinal turn: no tools remain. Answer now from retrieved evidence; check actor/polarity/negation/date, reject false premises first, label inferences, note gaps."
-                    messages = [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": content},
-                    ]
+                        if prefs is None:
+                            prefs = agent._fetch_preferences(question, state.events)
+                        messages = build_answer_messages(
+                            AnswerInput(
+                                question=question,
+                                context=material,
+                                preferences=prefs,
+                                termination="finalized",
+                            )
+                        )
+                    else:
+                        content = question
+                        if material:
+                            content += "\n\nWorking material for this turn (JSON data)\n" + material
+                        if review:
+                            content += "\nReview each focus now. If the task is covered, give the cited final answer immediately; search only for concrete gaps."
+                        if followup and state.attention.pending:
+                            content += "\nPending items remain; verify them first. If unavailable, list clearly what is missing."
+                        if gap_check:
+                            content += "\nVerify uncovered relationship clues; read distinct sources in parallel if needed and ignore irrelevant leads. Once sufficient, deliver all relevant source refs immediately."
+                        if recovering:
+                            if state.attention.pending or state.attention.sources:
+                                content += "\nSearch repeated. Switch to associate(E...), events_for, or timeline for graph exploration, or switch focus to any remaining target rather than repeating search or re-reading the same document. Use restore only to recheck, or answer if complete."
+                            else:
+                                content += "\nSearch repeated and no unread leads remain. Use restore only to recheck prior results, or answer now from the reviewed evidence and state clearly what is missing."
+                        elif search_streak >= 4 and state.hints():
+                            content += "\nYou have searched 4+ times in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline to follow graph links before searching again."
+                        messages = [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": content},
+                        ]
                     try:
                         with working_scope(soft, agent.context_budget):
                             answer = bounded_chat(agent.llm, messages, menu, budget)
+                        final_context = material
                         break
                     except TooLarge as exc:
                         reason = str(exc)
@@ -1001,6 +1023,9 @@ def _run_focus(agent, question, budget):
                     elif answer.content and not answer.tool_calls:
                         reply = clean
                         stop = "finalized" if final else "implicit"
+                        if not final and agent.answerer is not None:
+                            draft = clean
+                            answer_via_external = True
                     break
                 state.incoming = None
                 state.recent.clear()
@@ -1039,6 +1064,20 @@ def _run_focus(agent, question, budget):
             logger.warning("Focus query failed: %s", type(exc).__name__)
             reply = f"(Query failed: {type(exc).__name__})"
             stop = "error"
+    pref_count = len(prefs or ())
+    answerer_applied = False
+    if answer_via_external and stop in ("finalized", "implicit"):
+        reply, pref_count, answerer_applied = agent._call_answerer(
+            question,
+            final_context,
+            stop,
+            llms,
+            fallback=draft or "",
+            prior_spent=ledger.spent,
+            events=state.events,
+        )
+        if not answerer_applied and not draft:
+            stop = "error"
     reply, _, declared = SessionContext.parse_finish(reply)
     refs = []
     for tag in declared:
@@ -1070,7 +1109,15 @@ def _run_focus(agent, question, budget):
                 except Exception as exc:
                     audit.emit("review_failed", revision=key, error=type(exc).__name__)
                     logger.warning("Revision %s deferred: %s", key, type(exc).__name__)
-    audit.emit("answer", reply=reply, termination=stop, used=used, revisions=state.revisions)
+    answer_audit: dict = dict(
+        reply=reply, termination=stop, used=used, revisions=state.revisions
+    )
+    if answer_via_external or pref_count:
+        answer_audit["external_answerer"] = answer_via_external
+        answer_audit["preferences_count"] = pref_count
+        if answer_via_external:
+            answer_audit["answerer_applied"] = answerer_applied
+    audit.emit("answer", **answer_audit)
     if agent.on_trace:
         try:
             trace = ChatTrace(

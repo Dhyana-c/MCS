@@ -9,6 +9,7 @@ from mcs import Embedding, Graph, RequestBudget
 from mcs.core.config_env import resolve_settings
 from mcs.core.index import configured_embedding
 from mcs.core.llms import AgentLLMInterface
+from mcs_agent.answerer import Answerer, PreferenceProvider
 from mcs_agent.builder import create_agent
 from mcs_agent.trace import ChatTrace
 
@@ -33,6 +34,8 @@ class Memory:
         citation_memory: bool = True,
         embedding: Embedding | str | None = None,
         on_trace: Callable[[ChatTrace], None] | None = None,
+        answerer: Answerer | None = None,
+        preference_provider: PreferenceProvider | None = None,
     ):
         database = str(db_path)
         self._checkpoint = None if database == ":memory:" else Path(f"{database}.ingest").absolute()
@@ -48,6 +51,8 @@ class Memory:
             citation_memory=citation_memory,
             embedding=embedding,
             on_trace=on_trace,
+            answerer=answerer,
+            preference_provider=preference_provider,
         )
 
     @classmethod
@@ -59,6 +64,8 @@ class Memory:
         citation_memory: bool = True,
         embedding: Embedding | str | None = None,
         on_trace: Callable[[ChatTrace], None] | None = None,
+        answerer: Answerer | None = None,
+        preference_provider: PreferenceProvider | None = None,
     ) -> Memory:
         """Use the same model environment settings as the standalone Agent."""
         settings = resolve_settings(db_path=str(db_path) if db_path is not None else None)
@@ -79,6 +86,8 @@ class Memory:
             auth_token=settings.auth_token,
             embedding=configured_embedding() if embedding is None else embedding,
             on_trace=on_trace,
+            answerer=answerer,
+            preference_provider=preference_provider,
         )
 
     @property
