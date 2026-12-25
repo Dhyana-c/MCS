@@ -218,6 +218,130 @@ def test_extract_and_search_and_compress():
     g.shutdown()
 
 
+def test_find_path_rejects_event_and_unknown_ids(tmp_path):
+    g = Graph(str(tmp_path / "path.db"))
+    try:
+        res = g.ingest(
+            "Alice met Bob yesterday.",
+            doc="d1",
+            data={
+                "entities": [
+                    {"id": "a", "name": "Alice", "quote": "Alice"},
+                    {"id": "b", "name": "Bob", "quote": "Bob"},
+                ],
+                "facts": [],
+                "events": [
+                    {
+                        "text": "Alice met Bob yesterday.",
+                        "refs": ["a", "b"],
+                        "quote": "Alice met Bob yesterday.",
+                        "time": "yesterday",
+                    }
+                ],
+            },
+            bindings={},
+        )
+        eid = res["entities"]["a"]
+        tid = res["events"][0]
+        msg_event = g.find_path(tid, eid)
+        assert "event ID" in msg_event and "events_for" in msg_event
+        msg_missing = g.find_path("E_missing", eid)
+        assert "unknown node ID" in msg_missing
+        assert "Alice" in g.find_path(eid, eid)
+    finally:
+        g.shutdown()
+
+
+def test_bulk_ingest_speakers_bind_and_protect_non_speakers(tmp_path):
+    import json as _json
+
+    resolve_candidates = []
+
+    def complete(p):
+        sys_msg = p["messages"][0]["content"]
+        usr_msg = p["messages"][1]["content"]
+        if "Classify whether each extracted entity refers to the persistent dialogue speaker" in sys_msg:
+            items = _json.loads(usr_msg)
+            return {
+                "content": _json.dumps(
+                    {"speakers": [it["id"] for it in items if "model" not in it["description"]]}
+                )
+            }
+        if "Compare" in sys_msg or "matches" in sys_msg:
+            resolve_candidates.append(_json.loads(usr_msg))
+            return {"content": '{"matches":{}}'}
+        if "Turn 1" in usr_msg:
+            return {
+                "content": _json.dumps(
+                    {
+                        "entities": [
+                            {
+                                "id": "u",
+                                "name": "User",
+                                "description": "person asking about Flask",
+                                "quote": "User",
+                                "aliases": ["buddy"],
+                            },
+                            {"id": "f", "name": "Flask", "description": "framework", "quote": "Flask"},
+                        ],
+                        "facts": [{"text": "User uses Flask", "refs": ["u", "f"], "quote": "User: I use Flask, buddy."}],
+                        "events": [],
+                    }
+                )
+            }
+        return {
+            "content": _json.dumps(
+                {
+                    "entities": [
+                        {
+                            "id": "u_spk",
+                            "name": "User",
+                            "description": "person adding SQLAlchemy",
+                            "quote": "User",
+                            "aliases": [],
+                        },
+                        {
+                            "id": "u_cls",
+                            "name": "User",
+                            "description": "SQLAlchemy model class",
+                            "quote": "class User",
+                            "aliases": [],
+                        },
+                        {"id": "s", "name": "SQLAlchemy", "description": "ORM", "quote": "SQLAlchemy"},
+                    ],
+                    "facts": [{"text": "User uses SQLAlchemy", "refs": ["u_spk", "s"], "quote": "User: I use SQLAlchemy."}],
+                    "events": [],
+                }
+            )
+        }
+
+    speakers = {"User": "Human speaker across all turns of this conversation."}
+    g = Graph(str(tmp_path / "spk.db"), llm=provider(complete), budget=RequestBudget(strict=False))
+    try:
+        g.ingest_documents(
+            [
+                ("d1", "[Turn 1] User: I use Flask, buddy."),
+                ("d2", "[Turn 2] User: I use SQLAlchemy. class User: pass"),
+            ],
+            checkpoint=tmp_path / "ckpt",
+            speakers=speakers,
+        )
+        users = g.store.rows("SELECT id, name, content FROM nodes WHERE kind='entity' AND lower(name)='user' ORDER BY content")
+        assert len(users) == 2
+        canon_id = next(r[0] for r in users if "Human speaker" in r[2])
+        assert any("SQLAlchemy model class" in r[2] for r in users)
+        # Secondary aliases must not pollute canonical speaker nodes.
+        als = [r[0] for r in g.store.rows("SELECT name FROM aliases WHERE entity=?", canon_id)]
+        assert als == ["user"]
+        # Non-speaker mentions must never be offered the canonical speaker as a RESOLVE candidate.
+        assert all(canon_id not in grp["candidates"] for batch in resolve_candidates for grp in batch)
+        # EXTRACT cache stays pure (no speaker prompt baked in).
+        meta = _json.loads(next((tmp_path / "ckpt" / "cache").glob("*.meta.json")).read_text())
+        assert set(meta.keys()) == {"model", "prompt_sha"}
+    finally:
+        g.shutdown()
+
+
 def test_search_cleans_stopwords_punctuation_and_includes_chunks(graph):
     from mcs_agent.graph_tools import _call_events_for
 

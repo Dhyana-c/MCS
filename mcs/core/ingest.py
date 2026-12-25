@@ -377,8 +377,11 @@ class Writer:
                 continue
         return selected
 
-    def entity_groups(self, data, universe, anchored=None, *, return_observed=False):
+    def entity_groups(
+        self, data, universe, anchored=None, *, return_observed=False, exclude_keys=()
+    ):
         """Build entity disambiguation groups from aliases and dense vector candidates."""
+        blocked = set(exclude_keys)
         items = [i for i in data["entities"] if i["id"] not in (anchored or {})]
         groups = []
         observed = {}
@@ -399,8 +402,9 @@ class Writer:
                     universe,
                     norm(name),
                 ):
-                    keys[r[0]] = None
-            keys.update({k: None for k, score in similar if score >= 0.65})
+                    if r[0] not in blocked:
+                        keys[r[0]] = None
+            keys.update({k: None for k, score in similar if score >= 0.65 and k not in blocked})
             observed[item["id"]] = sorted(keys)
             if keys:
                 candidates = {}
@@ -461,8 +465,8 @@ class Writer:
                 groups.append({"id": str(i), "item": f["text"], "candidates": candidates})
         return (groups, observed) if return_observed else groups
 
-    def resolve(self, data, universe, anchored=None):
-        e_groups = self.entity_groups(data, universe, anchored)
+    def resolve(self, data, universe, anchored=None, *, exclude_keys=()):
+        e_groups = self.entity_groups(data, universe, anchored, exclude_keys=exclude_keys)
         matched = {**self.choose(e_groups), **(anchored or {})}
         f_groups = self.fact_groups(data, universe, matched)
         facts = self.choose(f_groups)
@@ -678,6 +682,7 @@ class Writer:
         structured_timestamp=None,
         structured_anchor="structured",
         manifest_record=None,
+        canonical_entities=(),
     ):
         from .provenance import save_manifest
 
@@ -750,7 +755,7 @@ class Writer:
                 safe_aliases = _safe_secondary_aliases(
                     db, universe, key, target_name, extras, body, claimed_aliases
                 )
-                if safe_aliases:
+                if safe_aliases and key not in canonical_entities:
                     self.store.aliases(universe, key, safe_aliases)
             else:
                 safe_aliases = _safe_secondary_aliases(
@@ -907,6 +912,9 @@ class Writer:
         structured_timestamp=None,
         structured_anchor="structured",
         manifest_record=None,
+        canonical_entities=(),
+        anchored=None,
+        exclude_keys=(),
     ):
         from .provenance import save_manifest
 
@@ -989,7 +997,7 @@ class Writer:
                 data = self.ask(EXTRACT, EXTRACT_RETRY + body)
                 validate(body, data)
             if bindings is None:
-                anchored = {
+                auto_anchored = {
                     e["id"]: e["id"]
                     for e in data["entities"]
                     if supplement
@@ -1000,7 +1008,14 @@ class Writer:
                         universe,
                     )
                 }
-                matched, facts = self.resolve(data, universe, anchored)
+                if anchored:
+                    auto_anchored.update(anchored)
+                if exclude_keys:
+                    matched, facts = self.resolve(
+                        data, universe, auto_anchored, exclude_keys=exclude_keys
+                    )
+                else:
+                    matched, facts = self.resolve(data, universe, auto_anchored)
             else:
                 matched, facts = bindings, {}
             source = existing[0][0] if existing else uid("S")
@@ -1026,4 +1041,5 @@ class Writer:
                     structured_timestamp=structured_timestamp,
                     structured_anchor=structured_anchor,
                     manifest_record=manifest_record,
+                    canonical_entities=canonical_entities,
                 )

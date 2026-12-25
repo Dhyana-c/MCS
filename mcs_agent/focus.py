@@ -902,7 +902,7 @@ def _run_focus(agent, question, budget):
                     elif not final and search_streak >= 4 and state.hints():
                         content += "\nYou have searched 4+ times in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline to follow graph links before searching again."
                     if final:
-                        content += "\nCheck every actor, polarity, negation, and date against originals. Reject contradicted premises first; otherwise give the supported answer or labeled inference, noting missing facts."
+                        content += "\nFinal turn: no tools remain. Answer now from retrieved evidence; check actor/polarity/negation/date, reject false premises first, label inferences, note gaps."
                     messages = [
                         {"role": "system", "content": system},
                         {"role": "user", "content": content},

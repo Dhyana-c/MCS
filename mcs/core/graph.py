@@ -354,12 +354,20 @@ class Graph:
         workers=1,
         resolve_workers=1,
         progress=None,
+        speakers=None,
     ):
         """Ingest (document ID, text) pairs with resumable, validated extraction."""
         from .bulk import ingest_documents
 
         return ingest_documents(
-            self, documents, checkpoint, chunk_chars, workers, resolve_workers, progress
+            self,
+            documents,
+            checkpoint,
+            chunk_chars,
+            workers,
+            resolve_workers,
+            progress,
+            speakers=speakers,
         )
 
     def _document_parts(self, text, doc, universe, chunk_chars, version):
@@ -782,11 +790,26 @@ class Graph:
 
     def find_path(self, source_id, target_id, max_hops=6):
         source_id, target_id = self.resolve_id(source_id), self.resolve_id(target_id)
-        a, b = self.store.node(source_id), self.store.node(target_id)
+        try:
+            a = self.store.node(source_id)
+        except KeyError:
+            return self._missing_path_node(source_id)
+        try:
+            b = self.store.node(target_id)
+        except KeyError:
+            return self._missing_path_node(target_id)
         if a["universe"] != b["universe"]:
             return "(none)"
         path = self.store.path(source_id, target_id, max(0, min(12, int(max_hops))))
         return " → ".join(display(self.store.node(k)) for k in path) if path else "(not found within bounded search)"
+
+    def _missing_path_node(self, key):
+        if self.store.rows("SELECT 1 FROM events WHERE id=?", key):
+            return (
+                f"(find_path only accepts entity E... or fact F... node IDs; {key} is an event ID — "
+                "use events_for, timeline, or read_source)"
+            )
+        return f"(unknown node ID: {key}; find_path only accepts entity E... or fact F... IDs)"
 
     def events_for(self, entity_id, limit=5):
         rows = self.store.sample_events(self.resolve_id(entity_id), limit)

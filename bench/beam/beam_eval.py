@@ -22,6 +22,7 @@ from bench.multihop_rag.full_eval import CachedMeter, CappedModel
 from bench.multihop_rag.official_probe import code_fingerprint, run_lock
 from bench.stress.growth import audit
 from mcs import Embedding, RequestBudget
+from mcs.core.bulk import SPEAKER_BIND
 from mcs.core.checkpoint import read, write
 from mcs.core.graph import CHECK, Graph
 from mcs.core.ingest import EXTRACT, RESOLVE, ranges
@@ -36,6 +37,19 @@ TIER_FILES = {
     "100K": "100K-00000-of-00001.parquet",
     "500K": "500K-00000-of-00001.parquet",
     "1M": "1M-00000-of-00001.parquet",
+}
+
+DEFAULT_SPEAKERS = {
+    "User": (
+        "Canonical dialogue speaker in this conversation (the human user across all turns). "
+        "Match mentions of this speaker even when per-turn descriptions differ; never merge "
+        "code classes, database models, end users, or other people."
+    ),
+    "Assistant": (
+        "Canonical dialogue speaker in this conversation (the AI assistant across all turns). "
+        "Match mentions of this speaker even when per-turn descriptions differ; never merge "
+        "software components, hired assistants, or other people."
+    ),
 }
 
 RAG_SYSTEM = (
@@ -256,6 +270,7 @@ class BeamCappedModel(CappedModel):
         kind = {
             EXTRACT: "extract",
             RESOLVE: "resolve",
+            SPEAKER_BIND: "bind",
             REPAIR: "repair",
             CHECK: "compact",
             BEAM_JUDGE_SYSTEM: "grade",
@@ -355,6 +370,7 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=True)
     db_path = folder / "graph.db"
     ckpt = folder / "checkpoint"
+    speakers = DEFAULT_SPEAKERS if getattr(args, "bind_speakers", True) else None
     _check_or_write_manifest(
         folder / "manifest.json",
         {
@@ -364,6 +380,7 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
             "window": args.window,
             "chunk_chars": args.chunk_chars,
             "auto_split": args.auto_split,
+            "bind_speakers": bool(speakers),
             "code": code_fingerprint(),
         },
         resume=args.resume,
@@ -398,6 +415,7 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
             workers=args.build_workers,
             resolve_workers=1,
             progress=on_progress,
+            speakers=speakers,
         )
         # Optional bounded pass after bulk commit to clean remaining hot centers.
         maint_info: dict[str, Any] = {}
@@ -899,6 +917,7 @@ def main():
     p.add_argument("--build-workers", type=int, default=6)
     p.add_argument("--qa-workers", type=int, default=6)
     p.add_argument("--auto-split", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--bind-speakers", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--include-fc", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=42)
@@ -929,6 +948,7 @@ def main():
             "window": args.window,
             "chunk_chars": args.chunk_chars,
             "auto_split": args.auto_split,
+            "bind_speakers": args.bind_speakers,
             "code": code_fingerprint(),
         }
         build_manifest = build_dir / "manifest.json"
