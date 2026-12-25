@@ -40,11 +40,13 @@ class OpenAIAgentLLM(AgentLLMInterface):
         base_url: str | None = None,
         auth_token: str | None = None,  # noqa: ARG002  # openai-compat 忽略；仅 claude 用
         thinking: str | None = None,
+        temperature: float | None = None,
     ) -> None:
         self.model = model
         if thinking not in (None, "disabled", "enabled"):
             raise ValueError("Unsupported thinking mode")
         self.thinking = thinking
+        self.temperature = temperature
         self.api_key = api_key
         self.base_url = base_url
         self._client = None  # 惰性构造后缓存（避免每次 chat 重建 httpx 连接池）
@@ -67,6 +69,8 @@ class OpenAIAgentLLM(AgentLLMInterface):
         kwargs: dict = {"model": self.model, "messages": messages}
         if tools:
             kwargs["tools"] = tools
+        if self.temperature is not None:
+            kwargs["temperature"] = self.temperature
         if self.thinking:
             kwargs["extra_body"] = {"thinking": {"type": self.thinking}}
         return kwargs

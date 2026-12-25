@@ -315,10 +315,24 @@ class BeamCappedModel(CappedModel):
 
 
 def _make_model(
-    folder: Path, model_name: str, base_url: str, cap: int, window: int = 50000, *, resume: bool = False
+    folder: Path,
+    model_name: str,
+    base_url: str,
+    cap: int,
+    window: int = 50000,
+    *,
+    resume: bool = False,
+    temperature: float | None = None,
 ) -> BeamCappedModel:
     return BeamCappedModel(
-        SimpleNamespace(model=model_name, base_url=base_url, folder=folder, cap=cap, window=window),
+        SimpleNamespace(
+            model=model_name,
+            base_url=base_url,
+            folder=folder,
+            cap=cap,
+            window=window,
+            temperature=temperature,
+        ),
         resume=resume,
     )
 
@@ -385,7 +399,15 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
         },
         resume=args.resume,
     )
-    model = _make_model(folder, args.model, args.base_url, args.build_cap, args.window, resume=args.resume)
+    model = _make_model(
+        folder,
+        args.model,
+        args.base_url,
+        args.build_cap,
+        args.window,
+        resume=args.resume,
+        temperature=getattr(args, "temperature", None),
+    )
     meter = _healthcheck_meter()
     graph = Graph(
         str(db_path),
@@ -483,7 +505,15 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
         },
         resume=args.resume,
     )
-    model = _make_model(folder, args.model, args.base_url, args.qa_cap, args.window, resume=args.resume)
+    model = _make_model(
+        folder,
+        args.model,
+        args.base_url,
+        args.qa_cap,
+        args.window,
+        resume=args.resume,
+        temperature=getattr(args, "temperature", None),
+    )
     meter = _healthcheck_meter()
     budget = RequestBudget(window=args.window, strict=False, output=4096)
     questions = _select_questions(conv, args.max_questions)
@@ -571,7 +601,15 @@ def run_rag_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
         },
         resume=args.resume,
     )
-    model = _make_model(folder, args.model, args.base_url, args.qa_cap, args.window, resume=args.resume)
+    model = _make_model(
+        folder,
+        args.model,
+        args.base_url,
+        args.qa_cap,
+        args.window,
+        resume=args.resume,
+        temperature=getattr(args, "temperature", None),
+    )
     meter = _healthcheck_meter()
     questions = _select_questions(conv, args.max_questions)
     if not questions:
@@ -678,6 +716,7 @@ def run_fc_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
         args.fc_cap,
         window=max(args.window, approx_tok + 16384),
         resume=args.resume,
+        temperature=getattr(args, "temperature", None),
     )
 
     # Probe one question first so an oversized window aborts cleanly without retrying all 20.
@@ -766,8 +805,15 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
     folder.mkdir(parents=True, exist_ok=True)
     judge_code = code_fingerprint()
     judge_prompt_sha = _sha256_text(BEAM_JUDGE_SYSTEM)
+    judge_temperature = getattr(args, "judge_temperature", 0.0)
     model = _make_model(
-        folder, args.model, args.base_url, args.judge_cap, min(args.window, 24000), resume=args.resume
+        folder,
+        args.model,
+        args.base_url,
+        args.judge_cap,
+        min(args.window, 24000),
+        resume=args.resume,
+        temperature=judge_temperature,
     )
     questions = _select_questions(conv, args.max_questions)
     labels = sorted(runs.keys())
@@ -801,6 +847,7 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
                 and cached.get("judge_prompt_sha") == judge_prompt_sha
                 and cached.get("code") == judge_code
                 and cached.get("seed") == args.seed
+                and cached.get("judge_temperature") == judge_temperature
                 and cached.get("answer_hashes") == answer_hashes
             ):
                 return q["id"], cached
@@ -848,6 +895,7 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
                     "judge_prompt_sha": judge_prompt_sha,
                     "code": judge_code,
                     "seed": args.seed,
+                    "judge_temperature": judge_temperature,
                     "answer_hashes": answer_hashes,
                     "verdicts": verdicts,
                 }
@@ -935,6 +983,8 @@ def main():
     p.add_argument("--include-fc", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--temperature", type=float, default=None)
+    p.add_argument("--judge-temperature", type=float, default=0.0)
     p.add_argument("--build-cap", type=int, default=5_000_000)
     p.add_argument("--qa-cap", type=int, default=3_500_000)
     p.add_argument("--fc-cap", type=int, default=6_000_000)

@@ -95,7 +95,13 @@ def test_run_judge_blinding_truncation_and_resume(tmp_path: Path, monkeypatch):
             )
 
     fake = FakeJudge()
-    monkeypatch.setattr("bench.beam.beam_eval._make_model", lambda *a, **kw: fake)
+    captured_kwargs = []
+
+    def fake_make_model(*a, **kw):
+        captured_kwargs.append(kw)
+        return fake
+
+    monkeypatch.setattr("bench.beam.beam_eval._make_model", fake_make_model)
     conv = {
         "conversation_id": "test",
         "questions": [
@@ -119,6 +125,7 @@ def test_run_judge_blinding_truncation_and_resume(tmp_path: Path, monkeypatch):
         resume=False,
     )
     rep = run_judge(conv, {"mcs": mcs_dir, "rag": rag_dir}, judge_dir, args)
+    assert captured_kwargs[0]["temperature"] == 0.0
     assert rep["summary"]["mcs"]["pass_rate"] == 1.0
     assert rep["summary"]["rag"]["rubric_score"] == 0.5
     cands = list(seen[0]["candidates"].values())

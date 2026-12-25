@@ -72,7 +72,14 @@ class CappedModel(OpenAIAgentLLM):
 
     def __init__(self, args):
         thinking = getattr(args, "thinking", "disabled")
-        super().__init__(args.model, os.environ["MCS_API_KEY"], args.base_url, thinking=thinking)
+        temperature = getattr(args, "temperature", None)
+        super().__init__(
+            args.model,
+            os.environ["MCS_API_KEY"],
+            args.base_url,
+            thinking=thinking,
+            temperature=temperature,
+        )
         self.lock = threading.Lock()
         self.path = args.folder / "usage.json"
         self.counts = Counter(read(self.path)) if self.path.exists() else Counter()

@@ -91,6 +91,14 @@ def test_backends_are_interface():
         assert issubclass(cls, AgentLLMInterface)
 
 
+def test_openai_prepare_payload_temperature():
+    default_llm = OpenAIAgentLLM("m", "k", "http://localhost")
+    assert "temperature" not in default_llm.prepare_payload([{"role": "user", "content": "hi"}], [])
+    det_llm = OpenAIAgentLLM("m", "k", "http://localhost", temperature=0)
+    payload = det_llm.prepare_payload([{"role": "user", "content": "hi"}], [])
+    assert payload["temperature"] == 0
+
+
 # === anthropic 翻译纯函数 ===
 
 
