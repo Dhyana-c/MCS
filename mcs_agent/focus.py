@@ -14,7 +14,7 @@ from itertools import groupby
 
 from mcs.core import audit, provenance
 from mcs.core.capacity import line_bytes, partition
-from mcs.core.llms import bounded_chat
+from mcs.core.llms import OutputTruncated, bounded_chat
 from mcs.core.ranking import STOPWORDS, rank_documents
 from mcs.core.request_budget import (
     BudgetError,
@@ -1023,6 +1023,12 @@ def _run_focus(agent, question, budget):
                     state.execute(agent, call, traces)
                     if agent._shutting_down:
                         return "(Memory service is shutting down.)"
+        except OutputTruncated as exc:
+            if draft:
+                reply = f"(Output truncated: {exc}. Preliminary answer before completion:)\n" + draft
+            else:
+                reply = f"(Output truncated: {exc}. Could not complete query.)"
+            stop = "budget"
         except BudgetError as exc:
             if draft:
                 reply = f"(Budget guard: {exc}. Preliminary answer before review completed:)\n" + draft

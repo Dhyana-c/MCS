@@ -6,6 +6,7 @@ from mcs.core.llms.base import (
     AssistantMessage,
     LLMCallTrace,
     MessageSummary,
+    OutputTruncated,
     TokenUsage,
     bounded_chat,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "TokenUsage",
     "MessageSummary",
     "LLMCallTrace",
+    "OutputTruncated",
     "bounded_chat",
     "DEFAULT_BASE_URLS",
     "AGENT_LLM_REGISTRY",

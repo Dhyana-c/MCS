@@ -12,7 +12,7 @@
   ``asyncio.to_thread`` 桥（不阻塞 stdio 事件循环），不自建 executor。
 - **shutdown**：进程退出调 ``agent.memory.shutdown()``，幂等关闭原生 Store。
 - **mcp 惰性 import**：``mcp`` 包仅在 ``build_fastmcp`` / ``main`` 内按需 import，缺失时报
-  ``pip install mcs[mcp]``。``import mcs_mcp.server`` 在 mcp 未装时仍可导入（核心库不受影响）。
+  ``pip install mcs-core[mcp]``。``import mcs_mcp.server`` 在 mcp 未装时仍可导入（核心库不受影响）。
 
 工具处理函数（``MCPServer.run_query`` / ``run_ingest``）不依赖 mcp SDK，可独立单测
 （注入脚本化 agent）；结果来自 ``agent.chat`` / ``agent.memory.learn``。
@@ -25,6 +25,7 @@ import logging
 import os
 import signal
 import sys
+from pathlib import Path
 from typing import Any
 
 from mcs.core.graph import Graph
@@ -86,6 +87,11 @@ def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
         "--allow-revise",
         action="store_true",
         help="enable pending revise proposal tool (host-native mode only; no self-approval)",
+    )
+    parser.add_argument(
+        "--no-learn",
+        action="store_true",
+        help="disable write/ingest tools in legacy --config mode",
     )
     parser.add_argument(
         "--max-output-bytes",
@@ -203,11 +209,19 @@ class MCPServer:
         config_path: str,
         *,
         allow_estimate: bool = False,
+        allow_learn: bool = True,
         budget: RequestBudget | None = None,
     ) -> None:
         self._config_path = config_path
+        self._allow_learn = bool(allow_learn)
         mcs_config = MCSConfig.from_file(config_path)
+        sqlite_cfg = mcs_config.plugin_configs.get("sqlite_storage")
+        if isinstance(sqlite_cfg, dict) and sqlite_cfg.get("path"):
+            raw_db = str(sqlite_cfg["path"])
+            if raw_db != ":memory:" and not Path(raw_db).is_absolute():
+                sqlite_cfg["path"] = str((Path(config_path).resolve().parent / raw_db).resolve())
         kwargs = _llm_config_from_mcs(mcs_config)  # 早失败（_McpConfigError）
+        kwargs["allow_learn"] = self._allow_learn
         if budget is not None:
             kwargs["budget"] = budget
         elif allow_estimate:
@@ -224,7 +238,9 @@ class MCPServer:
         self._agent: MemoryAgent = create_agent(**kwargs)
 
     @classmethod
-    def from_agent(cls, agent: MemoryAgent, config_path: str = "") -> MCPServer:
+    def from_agent(
+        cls, agent: MemoryAgent, config_path: str = "", *, allow_learn: bool = True
+    ) -> MCPServer:
         """测试注入路径：直接注入已构造的 ``MemoryAgent``，绕过反推 + ``create_agent``。
 
         生产走 ``__init__(config_path)``（反推 LLM + ``create_agent``），测试走 ``from_agent``
@@ -232,6 +248,7 @@ class MCPServer:
         """
         server = cls.__new__(cls)
         server._config_path = config_path
+        server._allow_learn = bool(allow_learn)
         server._agent = agent
         return server
 
@@ -265,7 +282,7 @@ class MCPServer:
 def build_fastmcp(server: MCPServer) -> Any:
     """用 MCP SDK 构建一个 FastMCP server，注册 query / ingest 工具。
 
-    ``mcp`` 缺失时抛含 ``pip install mcs[mcp]`` 指引的 ImportError。工具处理器把每次调用
+    ``mcp`` 缺失时抛含 ``pip install mcs-core[mcp]`` 指引的 ImportError。工具处理器把每次调用
     ``await asyncio.to_thread`` offload（不阻塞事件循环）；单次异常隔离为错误响应。
     """
     try:
@@ -273,7 +290,7 @@ def build_fastmcp(server: MCPServer) -> Any:
     except ImportError as exc:
         raise ImportError(
             "the 'mcp' package is required to run the MCP server. "
-            "Install it with: pip install mcs[mcp]"
+            "Install it with: pip install mcs-core[mcp]"
         ) from exc
 
     import asyncio
@@ -293,18 +310,20 @@ def build_fastmcp(server: MCPServer) -> Any:
             logger.warning("query tool failed", exc_info=True)
             return f"[error] query failed: {type(exc).__name__}: {exc}"
 
-    @mcp_server.tool()
-    async def ingest(text: str, work_id: str | None = None) -> str:
-        """Ingest text into the MCS memory graph (via agent.memory.learn) and return a concise write status summary.
+    if getattr(server, "_allow_learn", True):
 
-        Extracts concepts into the graph using the MCS ingest pipeline (includes LLM extraction).
-        When ``work_id`` is non-empty, ingests under that work universe (triggering narrative event extraction).
-        """
-        try:
-            return await asyncio.to_thread(server.run_ingest, text, work_id)
-        except Exception as exc:  # 单次异常隔离，server 不崩
-            logger.warning("ingest tool failed", exc_info=True)
-            return f"[error] ingest failed: {type(exc).__name__}: {exc}"
+        @mcp_server.tool()
+        async def ingest(text: str, work_id: str | None = None) -> str:
+            """Ingest text into the MCS memory graph (via agent.memory.learn) and return a concise write status summary.
+
+            Extracts concepts into the graph using the MCS ingest pipeline (includes LLM extraction).
+            When ``work_id`` is non-empty, ingests under that work universe (triggering narrative event extraction).
+            """
+            try:
+                return await asyncio.to_thread(server.run_ingest, text, work_id)
+            except Exception as exc:  # 单次异常隔离，server 不崩
+                logger.warning("ingest tool failed", exc_info=True)
+                return f"[error] ingest failed: {type(exc).__name__}: {exc}"
 
     return mcp_server
 
@@ -373,7 +392,7 @@ def build_host_native_fastmcp(server: HostNativeMCPServer) -> Any:
     except ImportError as exc:
         raise ImportError(
             "the 'mcp' package is required to run the MCP server. "
-            "Install it with: pip install mcs[mcp]"
+            "Install it with: pip install mcs-core[mcp]"
         ) from exc
 
     import asyncio
@@ -454,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError:
             sys.stderr.write(
                 "error: the 'mcp' package is required to run the MCP server. "
-                "Install it with: pip install mcs[mcp]\n"
+                "Install it with: pip install mcs-core[mcp]\n"
             )
             return 1
         _install_sigterm_handler()
@@ -498,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:
         sys.stderr.write(
             "error: the 'mcp' package is required to run the MCP server. "
-            "Install it with: pip install mcs[mcp]\n"
+            "Install it with: pip install mcs-core[mcp]\n"
         )
         return 1
 
@@ -507,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     server: MCPServer | None = None
     try:
         server = MCPServer(
-            config_path, allow_estimate=allow_estimate
+            config_path, allow_estimate=allow_estimate, allow_learn=not args.no_learn
         )  # 反推 + create_agent；失败抛 _McpConfigError 等
     except _McpConfigError as exc:
         sys.stderr.write(f"error: {exc}\n")

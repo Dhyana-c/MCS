@@ -816,13 +816,16 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
         last_err = None
-        for _ in range(3):
+        retry_messages = messages
+        for _ in range(5):
             try:
-                ans = model.chat(messages, [])
+                ans = model.chat(retry_messages, [])
                 parsed = _strip_json(ans.content or "")
                 grades = parsed["grades"]
                 verdicts = {}
                 for letter, lab in mapping.items():
+                    if letter not in grades:
+                        raise KeyError(f"missing grade key {letter!r}; expected {sorted(mapping)}")
                     g = grades[letter]
                     if isinstance(g, str):
                         v = g.upper().strip()
@@ -852,6 +855,17 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
                 return q["id"], item
             except Exception as exc:
                 last_err = exc
+                retry_messages = [
+                    messages[0],
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{messages[1]['content']}\n\n"
+                            f"Previous output was invalid ({type(exc).__name__}: {str(exc)[:160]}). "
+                            f"Output valid JSON with EVERY key in {sorted(mapping)}."
+                        ),
+                    },
+                ]
         raise RuntimeError(f"Judge failed for {q['id']}: {last_err}")
 
     per_q: dict[str, Any] = {}

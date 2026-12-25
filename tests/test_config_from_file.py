@@ -180,5 +180,5 @@ def test_missing_pyyaml_reports_install_hint(tmp_path, monkeypatch):
     monkeypatch.setattr(builtins, "__import__", fake_import)
     monkeypatch.delitem(sys.modules, "yaml", raising=False)
 
-    with pytest.raises(ImportError, match=r"pip install mcs\[yaml\]"):
+    with pytest.raises(ImportError, match=r"pip install mcs-core\[yaml\]"):
         MCSConfig.from_file(path)

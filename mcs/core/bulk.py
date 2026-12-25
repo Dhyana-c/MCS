@@ -11,7 +11,7 @@ from mcs.stores.graph_store import REALITY, norm
 
 from .checkpoint import read, write
 from .ingest import EXTRACT, validate
-from .request_budget import BudgetError, request_scope
+from .request_budget import BudgetError, TooLarge, request_scope
 
 SPEAKER_BIND = (
     "Classify whether each extracted entity refers to the persistent dialogue speaker listed "
@@ -321,7 +321,38 @@ def ingest_documents(
                 folder / "quarantine" / f"{original}-{chunk}.json",
                 dict(doc=doc, chunk=chunk, rejected=data["rejected"]),
             )
-        with g.writer.reuse_decisions(memo):
+        try:
+            with g.writer.reuse_decisions(memo):
+                g.ingest(
+                    part,
+                    doc=doc,
+                    chunk=chunk,
+                    location=(original, pos),
+                    data=data,
+                    defer_neighborhoods=width > 1,
+                    canonical_entities=canonical_entities,
+                    anchored=anchored,
+                    exclude_keys=excluded,
+                )
+        except TooLarge as exc:
+            folder.joinpath("quarantine").mkdir(exist_ok=True)
+            oversized = dict(
+                section="oversized_chunk",
+                error=str(exc)[:120],
+                original_counts={
+                    k: len(data.get(k, [])) for k in ("entities", "facts", "events")
+                },
+            )
+            data = {
+                "entities": [],
+                "facts": [],
+                "events": [],
+                "rejected": [*data.get("rejected", []), oversized],
+            }
+            write(
+                folder / "quarantine" / f"{original}-{chunk}.json",
+                dict(doc=doc, chunk=chunk, rejected=data["rejected"]),
+            )
             g.ingest(
                 part,
                 doc=doc,
@@ -329,9 +360,6 @@ def ingest_documents(
                 location=(original, pos),
                 data=data,
                 defer_neighborhoods=width > 1,
-                canonical_entities=canonical_entities,
-                anchored=anchored,
-                exclude_keys=excluded,
             )
 
         state.update(

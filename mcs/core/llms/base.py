@@ -8,6 +8,10 @@ from dataclasses import dataclass, field
 from mcs.core.request_budget import BudgetError, RequestBudget, guard
 
 
+class OutputTruncated(ValueError):
+    """Raised when the provider stopped generation due to its output token limit."""
+
+
 @dataclass
 class TokenUsage:
     """Token counts returned by an LLM call; missing fields remain ``None``."""

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
+import tempfile
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -79,6 +81,20 @@ def _is_within(path: Path, parent: Path) -> bool:
         return False
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text via a same-directory temp file and atomic os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _plan_claude(
     project_dir: Path,
     home_dir: Path,
@@ -93,7 +109,10 @@ def _plan_claude(
 
     existing: dict[str, Any] = {}
     if mcp_file.is_file():
-        existing = json.loads(mcp_file.read_text(encoding="utf-8"))
+        try:
+            existing = json.loads(mcp_file.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in {mcp_file}: {exc}") from exc
         if not isinstance(existing, dict):
             raise ValueError(f"{mcp_file} must contain a JSON object")
     servers = existing.get("mcpServers")
@@ -118,6 +137,10 @@ def _plan_claude(
             actions.append(f"remove '{SERVER_NAME}' from {mcp_file}")
             writes.append(("write", mcp_file, new_text))
         if skill_file.is_file():
+            if skill_file.read_text(encoding="utf-8") != load_skill_text():
+                raise ValueError(
+                    f"Conflict in {skill_file}: existing Skill file does not match MCS bundled content"
+                )
             actions.append(f"remove {skill_file}")
             writes.append(("delete", skill_file, None))
         return actions, writes
@@ -136,8 +159,13 @@ def _plan_claude(
         actions.append(f"keep {mcp_file} (already configured)")
 
     skill_text = load_skill_text()
-    if not skill_file.is_file() or skill_file.read_text(encoding="utf-8") != skill_text:
+    if not skill_file.is_file():
         actions.append(f"write {skill_file}")
+        writes.append(("write", skill_file, skill_text))
+    elif skill_file.read_text(encoding="utf-8") != skill_text:
+        backup = skill_file.with_suffix(".md.bak")
+        actions.append(f"backup {skill_file} to {backup} and update")
+        writes.append(("write", backup, skill_file.read_text(encoding="utf-8")))
         writes.append(("write", skill_file, skill_text))
     else:
         actions.append(f"keep {skill_file} (already up to date)")
@@ -173,6 +201,10 @@ def _plan_codex(
             actions.append(f"remove '{_TOML_HEADER}' from {config_file}")
             writes.append(("write", config_file, updated))
         if skill_file.is_file():
+            if skill_file.read_text(encoding="utf-8") != load_skill_text():
+                raise ValueError(
+                    f"Conflict in {skill_file}: existing Skill file does not match MCS bundled content"
+                )
             actions.append(f"remove {skill_file}")
             writes.append(("delete", skill_file, None))
         return actions, writes
@@ -191,8 +223,13 @@ def _plan_codex(
         writes.append(("write", config_file, updated))
 
     skill_text = load_skill_text()
-    if not skill_file.is_file() or skill_file.read_text(encoding="utf-8") != skill_text:
+    if not skill_file.is_file():
         actions.append(f"write {skill_file}")
+        writes.append(("write", skill_file, skill_text))
+    elif skill_file.read_text(encoding="utf-8") != skill_text:
+        backup = skill_file.with_suffix(".md.bak")
+        actions.append(f"backup {skill_file} to {backup} and update")
+        writes.append(("write", backup, skill_file.read_text(encoding="utf-8")))
         writes.append(("write", skill_file, skill_text))
     else:
         actions.append(f"keep {skill_file} (already up to date)")
@@ -258,8 +295,7 @@ def install_host(
             Graph(db, llm=None, readonly=False, budget=RequestBudget(strict=False)).shutdown()
         for op, path, content in writes:
             if op == "write" and content is not None:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content, encoding="utf-8")
+                _atomic_write_text(path, content)
             elif op == "delete" and path.is_file():
                 path.unlink()
                 # Clean up empty skill directory if nothing else lives there.

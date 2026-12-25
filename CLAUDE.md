@@ -11,7 +11,7 @@
    - 旧插件库（`storage_layout(path) == "plugin"`）**禁止就地打开写入或静默兼容**，只允许经 `mcs.core.migrate.migrate` / `python -m mcs migrate --source OLD --target NEW` 只读校验后从原文重建。
 
 2. **数据模型与不变量**
-   - **三类知识对象**：实体（`entity`）、事实（`fact`，至少连接两个不同实体）、事件（`event`，带时间依据，存入独立 `events` 表且触发器禁止 UPDATE）。不使用属性边，也不允许实体直连。
+   - **三类知识对象**：实体（`entity`）、事实（`fact`，至少连接一个实体：关系类两个以上，属性/偏好/规则类一个；无需关联事件）、事件（`event`，带时间依据，存入独立 `events` 表且触发器禁止 UPDATE）。不使用属性边，也不允许实体直连。
    - **语义参与关系与可见方向分离**：`fact_entities` 记录原始参与者，`adjacency` 记录当前可见有向出边。新增事实时双向写入；压缩/维护只能经替代路径校验后移除某一侧可见出边，不得删除参与关系；`undo` 可恢复裁边。事件不参与压缩。
    - **单空间隔离（多 universe 尚未实现）**：底层表保留 `universe` 字段（当前默认使用 `__reality__`），跨 universe 桥接与多 universe 产品能力未实现；不要将未实现的多 universe 功能当作现行特性承诺。同名不是自动合并的充分条件，向量相似度也不能单独决定身份。
    - **原文与坐标不可变**：抽取的名称、命题、事件时间和引用必须能逐字定位到来源；`documents`、`originals`、`evidence`、`endorsements` 分表存储。同 `(universe, doc, chunk)` 或 `(universe, name, version)` 内容变化必须报错或升版本，不得原地覆盖。

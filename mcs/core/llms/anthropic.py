@@ -22,6 +22,7 @@ from mcs.core.llms.base import (
     AssistantMessage,
     LLMCallTrace,
     MessageSummary,
+    OutputTruncated,
     TokenUsage,
 )
 from mcs.core.request_budget import guard, settle
@@ -103,7 +104,7 @@ class AnthropicAgentLLM(AgentLLMInterface):
         latency_ms = (time.perf_counter() - t0) * 1000
 
         if guarded and getattr(resp, "stop_reason", None) == "max_tokens":
-            raise ValueError("Model output truncated")
+            raise OutputTruncated("Model output truncated")
         content, tool_calls = anthropic_to_openai(resp)
 
         # === trace ===

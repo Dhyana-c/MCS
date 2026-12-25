@@ -292,10 +292,13 @@ class Revisions:
             cur = db.execute("SELECT status FROM revisions WHERE id=?", (key,)).fetchone()
             if not cur or cur[0] != "pending":
                 raise ValueError("Stale proposal")
-            context = self._context(p)
-            if status == "applied" and digest(dump(context)) != row_fingerprint:
-                raise ValueError("Stale proposal")
-            if status == "rejected" and digest(dump(context)) != row_fingerprint:
+            try:
+                context = self._context(p)
+            except (KeyError, ValueError):
+                if status == "applied":
+                    raise
+                context = None
+            if status == "applied" and (context is None or digest(dump(context)) != row_fingerprint):
                 raise ValueError("Stale proposal")
             journal = None
             if status == "applied":
@@ -326,9 +329,10 @@ class Revisions:
         if row["status"] != "pending":
             raise ValueError(f"Revision {key} is already {row['status']}")
         p = json.loads(row["proposal"])
-        context = self._context(p)
-        if digest(dump(context)) != row["fingerprint"]:
-            raise ValueError("Stale proposal")
+        if approved:
+            context = self._context(p)
+            if digest(dump(context)) != row["fingerprint"]:
+                raise ValueError("Stale proposal")
         review = {"approved": approved, "reason": reason.strip(), "reviewer": reviewer}
         return self._finalize_decision(key, p, row["fingerprint"], review)
 

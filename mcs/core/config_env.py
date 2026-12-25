@@ -29,7 +29,7 @@ def load_dotenv(path: str | Path = ".env", *, override: bool = False) -> bool:
     env_path = Path(path)
     if not env_path.is_file():
         return False
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in env_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue

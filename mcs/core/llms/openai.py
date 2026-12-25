@@ -15,6 +15,7 @@ from mcs.core.llms.base import (
     AssistantMessage,
     LLMCallTrace,
     MessageSummary,
+    OutputTruncated,
     TokenUsage,
 )
 from mcs.core.request_budget import guard, settle
@@ -85,7 +86,7 @@ class OpenAIAgentLLM(AgentLLMInterface):
 
         # model_dump 保完整 tool_calls 结构（id / type / function），供多轮回放
         if guarded and getattr(resp.choices[0], "finish_reason", None) == "length":
-            raise ValueError("Model output truncated")
+            raise OutputTruncated("Model output truncated")
         assistant = resp.choices[0].message.model_dump()
         content = assistant.get("content")
         tool_calls = assistant.get("tool_calls") or []

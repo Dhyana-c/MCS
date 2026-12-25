@@ -22,7 +22,7 @@ MCS（Maximum-Context Subgraph）是一个基于原生 `Graph` 内核、带原�
 
 ### 为什么事实是独立节点，而不是带属性的边？
 
-模型需要完整读取关系含义、条件、否定和适用范围，且事件需要引用事实、修订需要留痕。因此 MCS 规定**事实必须作为独立节点（至少连接两个不同实体）**，不使用属性边，也不允许实体直连。
+模型需要完整读取关系含义、条件、否定和适用范围，且事件需要引用事实、修订需要留痕。因此 MCS 规定**事实必须作为独立节点（至少连接一个实体：关系类两个以上，属性/偏好/规则类一个）**，不使用属性边，也不允许实体直连。
 
 ### 压缩裁边会不会丢失事实？
 
@@ -36,7 +36,7 @@ MCS（Maximum-Context Subgraph）是一个基于原生 `Graph` 内核、带原�
 
 ### 需要 API key 吗？
 
-可以先不配 key 运行离线演示（`python -m mcs demo`）和 mock 示例（`MCS_LLM_MODE=mock`），或者使用本地 Ollama 后端。使用 DeepSeek / Claude / OpenAI 等远端模型时需要设置对应的 API key（CLI 不自动读取 `.env`）。
+可以先不配 key 运行离线演示（`python -m mcs demo`）和 mock 示例（`MCS_LLM_MODE=mock`），或者使用本地 Ollama 后端。使用 DeepSeek / Claude / OpenAI 等远端模型时需要设置对应的 API key（CLI 默认读取 `.env`，可设 `MCS_NO_DOTENV=1` 禁用）。
 
 ### 为什么直接 `create_agent(...)` 或 `create_mcs(...)` 调用模型时报错缺少请求计数器？
 

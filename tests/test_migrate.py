@@ -230,6 +230,7 @@ def test_cli_migrate_supports_openai_and_rejects_legacy_db_early(monkeypatch, tm
         return {"status": "completed"}
 
     monkeypatch.setattr(migrate_mod, "migrate", fake_migrate)
+    monkeypatch.delenv("MCS_BASE_URL", raising=False)
     monkeypatch.setenv("MCS_MODEL", "gpt-test")
     monkeypatch.setenv("MCS_API_KEY", "sk-test")
     monkeypatch.setattr(

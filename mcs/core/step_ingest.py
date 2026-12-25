@@ -157,6 +157,7 @@ class _ChunkSession:
     committed: list[dict[str, Any]] = field(default_factory=list)
     completed_steps: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_used: float = 0.0
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @property
     def current_body(self) -> str:
@@ -264,15 +265,16 @@ class IngestSessionManager:
                     "status": "stale",
                     "error": "[error] unknown, expired, or cross-task step_id",
                 }
-            session.last_used = now
-            if step_id in session.completed_steps:
-                return dict(session.completed_steps[step_id])
-            if step_id != session.step_id:
-                return {
-                    "status": "stale",
-                    "error": f"[error] superseded step_id; expected {session.step_id!r}",
-                }
-            return self._advance(session, step_id, response)
+            with session.lock:
+                session.last_used = now
+                if step_id in session.completed_steps:
+                    return dict(session.completed_steps[step_id])
+                if step_id != session.step_id:
+                    return {
+                        "status": "stale",
+                        "error": f"[error] superseded step_id; expected {session.step_id!r}",
+                    }
+                return self._advance(session, step_id, response)
 
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip():

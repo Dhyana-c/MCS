@@ -155,6 +155,34 @@ def test_partition_persists_and_rejects_unfit_neighbor_atomically(tmp_path):
         g.shutdown()
 
 
+def test_bulk_ingest_quarantines_oversized_chunk_and_continues(tmp_path):
+    doc, data = company(1)
+    bad = json.loads(json.dumps(data))
+    bad["facts"][0]["text"] = "x" * 3500
+    calls = []
+
+    def respond(payload):
+        calls.append(1)
+        return {"content": json.dumps(bad if len(calls) == 1 else data)}
+
+    g = Graph(
+        tmp_path / "bulk_cap.db",
+        llm=provider(respond),
+        budget=RequestBudget(window=4500, output=500, margin=500, strict=False),
+    )
+    try:
+        state = g.ingest_documents(
+            [("bad-doc", doc + " A"), ("ok-doc", doc + " B")],
+            checkpoint=tmp_path / "jobs",
+        )
+        assert state["stored"] == 2
+        assert state["rejected"] >= 1
+        assert {r[0] for r in g.store.rows("SELECT doc FROM documents")} == {"bad-doc", "ok-doc"}
+        assert list((tmp_path / "jobs" / "quarantine").glob("*.json"))
+    finally:
+        g.shutdown()
+
+
 def test_precommit_updates_pages_for_undo_and_ambiguous_alias():
     g = Graph(":memory:", budget=RequestBudget(window=4500, output=500, margin=500))
     try:

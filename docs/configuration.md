@@ -6,7 +6,7 @@ MCS 当前支持三类配置入口：环境变量（CLI 与 Web 服务）、`Age
 
 ## 1. CLI 环境变量（`python -m mcs`）
 
-CLI **不自动读取 `.env`**，需在当前进程环境中设置：
+CLI **默认自动读取 `.env`**（可设 `MCS_NO_DOTENV=1` 禁用），也可直接在当前进程环境中设置：
 
 | 变量 | 用途 | 备注 |
 |---|---|---|
@@ -15,7 +15,7 @@ CLI **不自动读取 `.env`**，需在当前进程环境中设置：
 | `MCS_BASE_URL` | OpenAI / Anthropic 兼容端点 | 可选，覆盖 provider 默认地址 |
 | `MCS_AUTH_TOKEN` | Claude Bearer 授权 | 仅 `migrate --provider claude` 读取 |
 
-常用 CLI 标志：`--provider`（`deepseek` / `openai` / `claude` / `ollama`）、`--thinking`（`enabled` / `disabled`，仅 OpenAI 兼容适配器）、`--window` / `--working` / `--output` / `--total`、`--allow-estimate`（启用 UTF-8 字节估算）、`--vectors`、`--auto-split`、`--auto-revise`、`--trace-db`。
+常用 CLI 标志：`--provider`（`deepseek` / `openai` / `claude` / `ollama`）、`--thinking`（`enabled` / `disabled`，仅 OpenAI 兼容适配器）、`--window` / `--working` / `--output` / `--total`、`--allow-estimate`（启用 UTF-8 字节估算）、`--vectors`、`--auto-split`、`--trace-db`。
 
 ## 2. `AgentConfig` YAML（`agent.yaml`）
 

@@ -153,7 +153,7 @@ class MCSConfig:
     def from_file(cls, path: str) -> MCSConfig:
         """从 YAML 文件加载 MCSConfig（纯新增，既有构造路径逐字不变）。
 
-        算法：惰性 ``import yaml``（缺失报 ``pip install mcs[yaml]``）→ 解析 →
+        算法：惰性 ``import yaml``（缺失报 ``pip install mcs-core[yaml]``）→ 解析 →
         ``expand_env`` 展开 ``${VAR}`` → 若有 ``preset`` 键则调对应 preset 工厂铺底、
         否则以 ``MCSConfig()`` 默认为底 → 用其余字段叠加 → 返回。
 
@@ -173,7 +173,7 @@ class MCSConfig:
             与手写形状一致的 MCSConfig。
 
         Raises:
-            ImportError: 缺 PyYAML（信息含 ``pip install mcs[yaml]``）。
+            ImportError: 缺 PyYAML（信息含 ``pip install mcs-core[yaml]``）。
             FileNotFoundError: 配置文件不存在。
             yaml.YAMLError: YAML 解析失败。
             EnvExpansionError: ``${VAR}`` 引用的环境变量未设置。
@@ -199,7 +199,7 @@ class MCSConfig:
         except ImportError as exc:
             raise ImportError(
                 "PyYAML is required to load YAML config. "
-                "Install it with: pip install mcs[yaml]"
+                "Install it with: pip install mcs-core[yaml]"
             ) from exc
         with open(path, encoding="utf-8") as f:
             loaded = yaml.safe_load(f)

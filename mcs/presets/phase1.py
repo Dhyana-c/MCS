@@ -90,7 +90,7 @@ def create_mcs(
     read_llm: str | None = None,
     llm: str | None = None,
     db_path: str = "mcs.db",
-    token_budget: int = 8000,
+    token_budget: int | None = None,
     max_rounds: int = 5,
     max_accumulated_nodes: int = 1000,
     plugin_configs: dict | None = None,
@@ -104,7 +104,8 @@ def create_mcs(
         write_llm = llm
         read_llm = llm
     config = MCSConfig.knowledge_graph(write_llm=write_llm, read_llm=read_llm)
-    config.token_budget = token_budget
+    if token_budget is not None:
+        config.token_budget = token_budget
     config.max_rounds = max_rounds
     config.max_accumulated_nodes = max_accumulated_nodes
     config.plugin_configs.setdefault("sqlite_storage", {})["path"] = db_path

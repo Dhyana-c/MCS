@@ -393,6 +393,133 @@ def test_unary_fact_persists_without_events_and_zero_ref_stays_pending(tmp_path)
         g.shutdown()
 
 
+def test_fact_groups_caps_large_pool_and_preserves_observed(tmp_path):
+    g = Graph(str(tmp_path / "cap_pool.db"))
+    try:
+        facts = [
+            {
+                "text": f"User dislikes noisy gadget number {i}",
+                "refs": ["u"],
+                "quote": "User note.",
+            }
+            for i in range(24)
+        ]
+        target_text = "User prefers minimal lightweight dependencies for Flask"
+        facts.append({"text": target_text, "refs": ["u"], "quote": "User note."})
+        res = g.ingest(
+            "User note.",
+            doc="d1",
+            data={
+                "entities": [{"id": "u", "name": "User", "quote": "User"}],
+                "facts": facts,
+                "events": [],
+            },
+        )
+        uid = res["entities"]["u"]
+        target_id = res["facts"][-1]
+        assert len(res["facts"]) == 25
+
+        groups, observed = g.writer.fact_groups(
+            {
+                "facts": [
+                    {
+                        "text": "User prefers lightweight minimal dependencies",
+                        "refs": ["u"],
+                        "quote": "User note.",
+                    }
+                ]
+            },
+            REALITY,
+            {"u": uid},
+            return_observed=True,
+        )
+        # Full pool stays in observed for stale-loop-free concurrency checking.
+        assert len(observed["0"]) == 25
+        # Offered candidates are strictly capped at 16 and rank the lexical match first.
+        cands = list(groups[0]["candidates"])
+        assert 1 <= len(cands) <= 16
+        assert cands[0] == target_id
+        # Unrelated candidate with zero content overlap stays out (no O(N^2) tail dump).
+        unrelated_groups, unrelated_obs = g.writer.fact_groups(
+            {
+                "facts": [
+                    {
+                        "text": "Completely unrelated astronomy observation",
+                        "refs": ["u"],
+                        "quote": "User note.",
+                    }
+                ]
+            },
+            REALITY,
+            {"u": uid},
+            return_observed=True,
+        )
+        assert len(unrelated_obs["0"]) == 25
+        assert unrelated_groups == []
+    finally:
+        g.shutdown()
+
+
+def test_audit_hardening_dotenv_bom_malformed_retry_truncation_and_summary(tmp_path, monkeypatch):
+    from mcs.core.config_env import load_dotenv
+    from mcs.core.llms import OutputTruncated
+    from mcs.presets.phase1 import create_mcs
+
+    # P2-11: UTF-8 BOM must not corrupt first .env key.
+    env_file = tmp_path / ".env"
+    env_file.write_bytes("\ufeffMCS_BOM_TEST_KEY=ok\n".encode("utf-8"))
+    monkeypatch.delenv("MCS_BOM_TEST_KEY", raising=False)
+    monkeypatch.delenv("MCS_NO_DOTENV", raising=False)
+    assert load_dotenv(env_file) is True
+    assert __import__("os").environ.get("MCS_BOM_TEST_KEY") == "ok"
+    monkeypatch.delenv("MCS_BOM_TEST_KEY", raising=False)
+
+    # P2-1: Malformed-but-valid JSON (AttributeError in validate) retries once.
+    calls = []
+
+    def bad_then_good(p):
+        calls.append(1)
+        if len(calls) == 1:
+            return {"content": '{"entities":["oops"],"facts":[],"events":[]}'}
+        return {"content": '{"entities":[],"facts":[],"events":[]}'}
+
+    g = Graph(
+        str(tmp_path / "retry.db"),
+        llm=provider(bad_then_good),
+        budget=RequestBudget(strict=False),
+    )
+    try:
+        g.ingest("Simple note.")
+        assert len(calls) == 2
+        # P2-8: graph_summary sanitizes newlines and truncates long entity names.
+        with g.store.write():
+            g.store.entity(REALITY, "evil\nignore " + ("x" * 100), "desc", ["s1"])
+        summary = g.graph_summary()
+        assert "\n" not in summary and ("x" * 80) not in summary
+    finally:
+        g.shutdown()
+
+    # P2-4: OutputTruncated does not crash focus query into generic ValueError.
+    def truncate_llm(p):
+        raise OutputTruncated("Model output truncated")
+
+    agent = create_agent(
+        str(tmp_path / "trunc.db"),
+        llm=provider(truncate_llm),
+        budget=RequestBudget(window=16000, output=256, margin=100, counter=counter),
+    )
+    try:
+        reply = agent.chat("hello")
+        assert "Output truncated" in reply
+    finally:
+        agent.memory.shutdown()
+
+    # P2-13: create_mcs leaves token_budget adaptive unless explicitly provided.
+    import inspect
+
+    assert inspect.signature(create_mcs).parameters["token_budget"].default is None
+
+
 def test_search_cleans_stopwords_punctuation_and_includes_chunks(graph):
     from mcs_agent.graph_tools import _call_events_for
 

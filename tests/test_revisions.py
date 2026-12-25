@@ -280,3 +280,16 @@ def test_trace_export_escapes_and_redacts(tmp_path):
     html = timeline(key, replay(path, key))
     assert "<script>attack()" not in html and "private" not in html and "secret" not in html
     assert "redacted" in html
+
+
+def test_reject_stale_pending_revision_succeeds(g):
+    text, data = company(1)
+    res = g.ingest(text, data=data)
+    fact_id = res["facts"][0]
+    p1 = g.revisions.propose(fact_id, "correct", {"text": "v1"}, [res["source"]], "first")
+    p2 = g.revisions.propose(fact_id, "correct", {"text": "v2"}, [res["source"]], "second")
+    assert g.revisions.decide(p1, approved=True, reason="apply first") == "applied"
+    # p2 is now stale, yet explicit rejection must still clear it from pending.
+    assert g.revisions.decide(p2, approved=False, reason="superseded") == "rejected"
+    assert g.revisions.history(fact_id)[0]["status"] in ("applied", "rejected")
+    assert not g.store.rows("SELECT 1 FROM revisions WHERE status='pending'")

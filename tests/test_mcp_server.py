@@ -350,7 +350,7 @@ def test_build_fastmcp_missing_mcp_reports_hint(monkeypatch):
             monkeypatch.delitem(sys.modules, mod, raising=False)
 
     server = object()  # build_fastmcp 在 import mcp 处即失败，不触碰 server
-    with pytest.raises(ImportError, match=r"pip install mcs\[mcp\]"):
+    with pytest.raises(ImportError, match=r"pip install mcs-core\[mcp\]"):
         build_fastmcp(server)  # type: ignore[arg-type]
 
 

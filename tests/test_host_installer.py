@@ -153,3 +153,38 @@ def test_pyproject_packages_skill():
     pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
     assert 'mcs_mcp = ["skills/**"]' in pyproject
     assert Path("mcs_mcp/skills/mcs-memory/SKILL.md").is_file()
+
+
+def test_installer_protects_modified_skill_on_uninstall_and_backs_up_on_install(tmp_path):
+    project = tmp_path / "proj"
+    home = tmp_path / "home"
+    db_file = tmp_path / "memory.db"
+    project.mkdir()
+    home.mkdir()
+    entry = {"command": "mcs-mcp", "args": ["--host-native", "--db", str(db_file.resolve())]}
+    skill_file = home / ".claude" / "skills" / SKILL_NAME / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    skill_file.write_text("# custom user skill\n", encoding="utf-8")
+
+    # Uninstall refuses to delete a modified SKILL.md.
+    with pytest.raises(ValueError, match="Conflict"):
+        install_host(
+            host="claude",
+            project_dir=project,
+            home_dir=home,
+            db_path=db_file,
+            uninstall=True,
+            entry_override=entry,
+        )
+    assert skill_file.read_text(encoding="utf-8") == "# custom user skill\n"
+
+    # Install backs up the custom Skill before replacing it.
+    install_host(
+        host="claude",
+        project_dir=project,
+        home_dir=home,
+        db_path=db_file,
+        entry_override=entry,
+    )
+    assert skill_file.with_suffix(".md.bak").read_text(encoding="utf-8") == "# custom user skill\n"
+    assert skill_file.read_text(encoding="utf-8") == load_skill_text()
