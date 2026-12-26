@@ -247,5 +247,21 @@ def test_live_import_and_same_origin():
         assert graph.store.rows("SELECT count(*) FROM documents")[0][0] == 2
         assert client.post("/ingest", json={"title": "x", "text": "a"}).status_code == 200
         assert client.post("/ingest", json={"title": "x", "text": "b"}).status_code == 409
+
+        # A model extraction that cannot be grounded is reported to the page, not a bare 500.
+        graph.writer.ask = lambda *_: {
+            "entities": [{"id": "a", "name": "Zebra", "quote": "third"}],
+            "facts": [],
+            "events": [],
+        }
+        rejected = client.post("/ingest", json={"text": "third"})
+        assert rejected.status_code == 400
+        assert rejected.json()["detail"] == "Entity name does not match source"
+        graph.writer.ask = lambda *_: {"entities": "not-a-list", "facts": [], "events": []}
+        assert client.post("/ingest", json={"text": "fourth"}).json()["detail"] == "Incomplete extraction"
+        graph.writer.ask = lambda *_: {"entities": [1], "facts": [], "events": []}
+        malformed = client.post("/ingest", json={"text": "fifth"})
+        assert malformed.status_code == 400
+        assert "unexpected structure" in malformed.json()["detail"]
     finally:
         graph.shutdown()

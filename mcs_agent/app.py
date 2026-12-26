@@ -192,7 +192,11 @@ def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
                 raise HTTPException(
                     status_code=409, detail="Document name already in use. Choose another name."
                 ) from exc
-            raise
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (TypeError, KeyError, AttributeError, OverflowError) as exc:
+            raise HTTPException(
+                status_code=400, detail="Extraction returned an unexpected structure; try again."
+            ) from exc
         return {
             "ok": True,
             "title": title,
