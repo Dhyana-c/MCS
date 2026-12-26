@@ -213,6 +213,23 @@ class Store:
                     member TEXT NOT NULL,
                     PRIMARY KEY(summary, member)
                 );
+                CREATE TABLE IF NOT EXISTS chunk_frames(
+                    source TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                    universe TEXT NOT NULL,
+                    doc TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    time_value TEXT,
+                    time_mode TEXT NOT NULL DEFAULT 'unknown',
+                    time_source TEXT,
+                    place_value TEXT,
+                    place_mode TEXT NOT NULL DEFAULT 'unknown',
+                    place_source TEXT,
+                    place_ttl INTEGER NOT NULL DEFAULT 0,
+                    depth INTEGER NOT NULL DEFAULT 0,
+                    parent_source TEXT,
+                    updated TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS chunk_frames_by_doc ON chunk_frames(universe, doc, seq);
                 CREATE VIEW IF NOT EXISTS active_events AS
                     SELECT * FROM events WHERE id NOT IN (SELECT old FROM redirects);
             """)

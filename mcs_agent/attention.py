@@ -44,6 +44,25 @@ def excerpt(text, keywords, limit=140):
     )
 
 
+def compact_frame(frame: dict | None) -> str:
+    """Compact display string for a context frame inside Attention/projection."""
+    if not frame:
+        return ""
+    t_mode = frame.get("time_mode") or "unknown"
+    t_val = frame.get("time_value")
+    p_mode = frame.get("place_mode") or "unknown"
+    p_val = frame.get("place_value")
+    depth = int(frame.get("depth") or 0)
+    if t_mode == "unknown" and p_mode == "unknown" and depth == 0:
+        return ""
+    parts = []
+    if depth > 0:
+        parts.append(f"d={depth}")
+    parts.append(f"time={t_mode}({t_val})" if t_val and t_mode != "unknown" else "time=unknown")
+    parts.append(f"place={p_mode}({p_val})" if p_val and p_mode != "unknown" else "place=unknown")
+    return " ".join(parts)
+
+
 @dataclass
 class Attention:
     question: str = ""
@@ -56,6 +75,9 @@ class Attention:
     pending: dict[str, None] = field(default_factory=dict)
     reviewed: set[str] = field(default_factory=set)
     pages: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    frame_stack: list[dict] = field(default_factory=list)
+    focus_frames: dict[str, list[dict]] = field(default_factory=dict)
+    source_frames: dict[str, dict] = field(default_factory=dict)
 
     def __post_init__(self):
         self.keywords = terms(self.question)
@@ -119,6 +141,62 @@ class Attention:
                 self.anchors.pop(record.focus, None)
                 self.anchors[record.focus] = ref
         return fresh
+
+    def switch_focus(self, focus: str, previous: str | None = None) -> None:
+        """Save current coordinate frame stack under ``previous`` and restore ``focus``."""
+        if previous is not None:
+            self.focus_frames[previous] = [dict(f) for f in self.frame_stack]
+        restored = self.focus_frames.get(focus)
+        self.frame_stack = [dict(f) for f in restored] if restored else []
+
+    def apply_frame(self, focus: str, ref: str, frame: dict, *, activate: bool = True) -> None:
+        """Attach a source frame to ``ref`` and optionally push/switch it on the stack."""
+        tag = compact_frame(frame)
+        if not tag:
+            return
+        entry = dict(frame)
+        self.source_frames[ref] = entry
+        if not activate:
+            return
+        depth = int(entry.get("depth") or 0)
+        if depth > 0:
+            if self.frame_stack and self.frame_stack[-1].get("source") == entry.get("source"):
+                self.frame_stack[-1] = entry
+            else:
+                self.frame_stack.append(entry)
+                if len(self.frame_stack) > 4:
+                    self.frame_stack = self.frame_stack[-4:]
+        else:
+            # Returning to a mainline chunk pops any nested flashback frames.
+            while self.frame_stack and int(self.frame_stack[-1].get("depth") or 0) > 0:
+                self.frame_stack.pop()
+            if not self.frame_stack:
+                self.frame_stack.append(entry)
+            elif self.frame_stack[-1].get("doc") == entry.get("doc"):
+                self.frame_stack[-1] = entry
+            else:
+                self.frame_stack = [*self.frame_stack[-2:], entry]
+        self.focus_frames[focus] = [dict(f) for f in self.frame_stack]
+
+    def pop_frame(self, focus: str) -> dict | None:
+        """Pop the top coordinate frame for ``focus`` and return it."""
+        if not self.frame_stack:
+            return None
+        popped = self.frame_stack.pop()
+        self.focus_frames[focus] = [dict(f) for f in self.frame_stack]
+        return popped
+
+    def frame_summary(self) -> dict | None:
+        """Compact active coordinate frame + enclosing stack for ``project()``."""
+        if not self.frame_stack:
+            return None
+        summary: dict = {
+            "active": compact_frame(self.frame_stack[-1]),
+            "depth": len(self.frame_stack),
+        }
+        if len(self.frame_stack) > 1:
+            summary["stack"] = [compact_frame(f) for f in self.frame_stack[:-1]]
+        return summary
 
     def priority(self, ref, focus, keep):
         snippet = self.highlights.get(ref, "")

@@ -17,6 +17,7 @@ from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
 from . import activation, audit, capacity, provenance
 from .errors import MemoryShuttingDown
+from .frames import build_document_frames, format_frame_tag, frame_for_source, frames_for_sources
 from .index import Index, resolve_embedding
 from .ingest import InvalidObject, Writer, ranges
 from .ranking import STOPWORDS
@@ -748,8 +749,10 @@ class Graph:
             if key.startswith("S"):
                 row = self.store.rows("SELECT body,doc FROM documents WHERE id=?", key)[0]
                 preview = self._chunk_preview(key, row[0], query_terms, ranked_objs)
+                tag = format_frame_tag(frame_for_source(self.store, key))
+                prefix = f"{tag} " if tag else ""
                 lines.append(
-                    f"[id:{key}] {row[1][:64]} source preview (read with read_source) {preview}"
+                    f"[id:{key}] {row[1][:64]} {prefix}source preview (read with read_source) {preview}"
                 )
             elif key.startswith("T"):
                 row = self.store.rows("SELECT content,raw FROM events WHERE id=?", key)[0]
@@ -761,6 +764,22 @@ class Graph:
         return ("[partial index unavailable; supplemented with keyword search]\n" if degraded else "") + page(
             lines, offset, limit
         )
+
+    def build_frames(self, docs=None, *, place_ttl=2):
+        """Compute and persist multi-axis context frames (time + expirable place)."""
+        return build_document_frames(self, docs, place_ttl=place_ttl)
+
+    def frame_for(self, source_id):
+        """Return persisted context frame dict for one chunk, or None."""
+        frame = frame_for_source(self.store, source_id)
+        return None if frame is None or frame.is_empty() else frame.to_dict()
+
+    def frames_for(self, source_ids):
+        """Batch-load non-empty context frame dicts keyed by source ID."""
+        loaded = frames_for_sources(self.store, source_ids)
+        return {
+            sid: frame.to_dict() for sid, frame in loaded.items() if not frame.is_empty()
+        }
 
     def summarize_hubs(
         self,
@@ -968,7 +987,13 @@ class Graph:
             bounds(limit, 0)[0],
         )
         provenance.observed(r[0] for r in rows)
-        return "\n".join(f"[id:{r[0]}] {r[1]} {r[2][:300]}" for r in rows) or "(none)"
+        frames = frames_for_sources(self.store, [r[0] for r in rows])
+        lines = []
+        for source_id, recorded, body in rows:
+            tag = format_frame_tag(frames.get(source_id))
+            prefix = f"{tag} " if tag else ""
+            lines.append(f"[id:{source_id}] {recorded} {prefix}{body[:300]}")
+        return "\n".join(lines) or "(none)"
 
     def evidence(self, node_id, offset=0, limit=5):
         limit, offset = bounds(limit, offset)
@@ -1004,7 +1029,8 @@ class Graph:
             )
         lines = []
         for source, doc, chunk, text, start_at in rows:
-            header = f"[id:{source}] {doc}/{chunk} "
+            tag = format_frame_tag(frame_for_source(self.store, source))
+            header = f"[id:{source}] {doc}/{chunk} {tag + ' ' if tag else ''}"
             if len(lines) < limit:
                 provenance.record_span(
                     source,

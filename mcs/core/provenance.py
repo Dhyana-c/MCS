@@ -9,6 +9,8 @@ from typing import NamedTuple
 
 from mcs.stores.graph_store import digest
 
+from .frames import format_frame_tag, frame_for_source
+
 
 @dataclass
 class Observation:
@@ -293,6 +295,10 @@ def render(store, node_id, scope, limit, offset, before, after, start):
         )
         if end < b:
             meta["next_start"] = start + end - a
+        frame = frame_for_source(store, item["source"])
+        frame_tag = format_frame_tag(frame)
+        if frame_tag:
+            meta["frame"] = frame_tag
         header = f"[id:{item['source']}] " + json.dumps(meta, ensure_ascii=False) + "\n"
         record_span(
             item["source"],

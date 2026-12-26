@@ -24,7 +24,7 @@ from mcs.core.request_budget import (
     working_scope,
 )
 from mcs_agent.answerer import AnswerInput, build_answer_messages
-from mcs_agent.attention import IDS, Attention, excerpt, terms
+from mcs_agent.attention import IDS, Attention, compact_frame, excerpt, terms
 from mcs_agent.context import SessionContext, has_substantive_answer, strip_toolcall_xml
 from mcs_agent.trace import ChatTrace, ContextEvent, ToolCallTrace
 
@@ -281,6 +281,7 @@ class QueryState:
                 self.events.append(ContextEvent("invalid_conclusion"))
         focus = str(args.pop("focus_id", "") or self.focus)[:80]
         if focus != self.focus:
+            self.attention.switch_focus(focus, self.focus)
             self.events.append(ContextEvent("focus", detail=focus))
             self.focus = focus
         pending = args.pop("pending", [])
@@ -496,6 +497,36 @@ class QueryState:
                 dict(ref=args["ref"], action="restored", via=ref, offset=args.get("offset", 0))
             )
         self.records[ref] = rec
+        if (
+            not result.startswith("[error]")
+            and observation
+            and hasattr(agent.memory, "frames_for")
+        ):
+            s_ids = list(
+                dict.fromkeys(
+                    [
+                        *(sp["source"] for sp in rec.spans() if sp.get("source")),
+                        *(k for k in observation.ids if isinstance(k, str) and k.startswith("S")),
+                    ]
+                )
+            )
+            if s_ids:
+                try:
+                    found_frames = agent.memory.frames_for(s_ids[:12])
+                except Exception as exc:
+                    logger.warning("Context frames unavailable: %s", type(exc).__name__)
+                    found_frames = {}
+                if found_frames:
+                    if name == "read_source":
+                        ordered_ids = [sid for sid in s_ids if sid in found_frames]
+                        self.attention.apply_frame(
+                            self.focus, ref, found_frames[ordered_ids[-1]], activate=True
+                        )
+                    elif name in ("search", "recall") and len(found_frames) == 1:
+                        only_frame = next(iter(found_frames.values()))
+                        self.attention.apply_frame(
+                            self.focus, ref, only_frame, activate=False
+                        )
         audit.emit("tool", ref=ref, focus=self.focus, name=name, arguments=raw, result=result)
         if name == "revise" and name in agent.dispatch and re.fullmatch("M[0-9a-f]{32}", result):
             rows = agent.memory.store.rows("SELECT status FROM revisions WHERE id=?", result)
@@ -732,11 +763,13 @@ class QueryState:
                 self.visible[ref] = len(text) if rec.text.startswith(text) else 0
             if ref in self.reviewing:
                 self.presented[ref] = len(view) - len(text)
+            item_frame = compact_frame(self.attention.source_frames.get(ref))
             items.append(
                 {
                     "ref": ref,
                     "scope": rec.focus,
                     "source": rec.label,
+                    **({"frame": item_frame} if item_frame and limit >= 512 else {}),
                     "text": text,
                     "remaining_chars": len(view) - len(text),
                     **extra,
@@ -745,9 +778,11 @@ class QueryState:
             remaining -= max(128, len(text) + len(rec.label) + 80)
             if len(items) >= 10:
                 break
+        active_frame = self.attention.frame_summary() if limit >= 512 else None
         return json.dumps(
             {
                 "focus": self.focus,
+                **({"frame": active_frame} if active_frame else {}),
                 **node,
                 "progress": self.notes.get(self.focus, ""),
                 **(

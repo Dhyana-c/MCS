@@ -312,9 +312,11 @@ def ingest_documents(
             g.index.encoder.fingerprint,
         )
         g.index.prepare_centers([k for (k,) in missing])
+    touched_docs = set()
     for (part, doc, chunk, original, pos), data, memo, anchored, excluded in prepared(
         g, jobs, folder, workers, width, speaker_map, speaker_ids
     ):
+        touched_docs.add(doc)
         if data.get("rejected"):
             folder.joinpath("quarantine").mkdir(exist_ok=True)
             write(
@@ -371,6 +373,8 @@ def ingest_documents(
         )
         if progress:
             progress(state.copy())
+    if touched_docs and g.store.has_table("chunk_frames"):
+        g.build_frames(sorted(touched_docs))
     if progress:
         progress(dict(state, status="indexing"))
     if width > 1 and g.index.encoder:
