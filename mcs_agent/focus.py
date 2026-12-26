@@ -203,6 +203,104 @@ class QueryState:
     last_visible: set[str] = field(default_factory=set)
     codec: QueryCodec = field(default_factory=QueryCodec)
     covered_spans: dict[str, list[tuple[int, int, str]]] = field(default_factory=dict)
+    stage_ledger: dict[str, dict] = field(default_factory=dict)
+    evidence_version: int = 0
+
+    def _record_stage(
+        self,
+        ref: str,
+        rec: Record,
+        name: str,
+        doc_meta: dict[str, dict],
+        *,
+        duplicate_read: bool = False,
+    ) -> None:
+        """Keep a compact, ordered per-document rollup that survives the 10-item window."""
+        if name not in ("read_source", "recall"):
+            return
+        if name == "read_source" and duplicate_read:
+            return
+        kind = "read" if name == "read_source" else "preview"
+        frame = self.attention.source_frames.get(ref) or {}
+        entries: list[tuple[str, int, str, str | None]] = []
+        if doc_meta:
+            for meta in doc_meta.values():
+                doc_name = str(meta.get("doc") or "")
+                seq = meta.get("doc_seq")
+                if seq is not None:
+                    seq_i = int(seq)
+                    key = f"doc:{seq_i}"
+                elif doc_name:
+                    seq_i = 0
+                    key = doc_name
+                else:
+                    continue
+                t_val = frame.get("time_value") or meta.get("session_time")
+                entries.append((key, seq_i, doc_name or key, t_val))
+        elif name == "read_source" and rec.spans():
+            doc_name = str(rec.spans()[0].get("document") or rec.spans()[0].get("source") or "")
+            if doc_name:
+                entries.append((doc_name, 0, doc_name, frame.get("time_value")))
+        if not entries:
+            return
+        # Deduplicate entries while keeping doc ordering intact.
+        seen_keys: set[str] = set()
+        raw_view = rec.preview()
+        snippet = excerpt(raw_view, self.attention.keywords, 160) if raw_view else ""
+        for key, seq_i, doc_name, t_val in entries:
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            existing = self.stage_ledger.get(key)
+            if existing is None:
+                self.stage_ledger[key] = {
+                    "key": key,
+                    "doc_seq": seq_i,
+                    "doc": doc_name[:48],
+                    "time": t_val,
+                    "kind": kind,
+                    "refs": [ref],
+                    "snippet": snippet,
+                }
+                continue
+            if kind == "read":
+                if existing["kind"] != "read":
+                    existing["kind"] = "read"
+                    existing["snippet"] = snippet
+                    existing["refs"] = [ref, *(r for r in existing["refs"] if r != ref)][:4]
+                elif ref not in existing["refs"]:
+                    existing["refs"] = [*existing["refs"][:3], ref]
+                if t_val and not existing.get("time"):
+                    existing["time"] = t_val
+            elif existing["kind"] != "read" and ref not in existing["refs"]:
+                existing["refs"] = [*existing["refs"][:3], ref]
+                if t_val and not existing.get("time"):
+                    existing["time"] = t_val
+
+    def render_stage_ledger(self, max_chars: int = 1400) -> list[dict]:
+        """Render ordered cross-stage summary entries when 2+ stages were touched."""
+        if len(self.stage_ledger) < 2:
+            return []
+        ordered = sorted(
+            self.stage_ledger.values(),
+            key=lambda e: (0 if e["doc_seq"] > 0 else 1, e["doc_seq"], e["doc"]),
+        )
+        out: list[dict] = []
+        used = 0
+        for e in ordered:
+            item = {
+                "stage": e["key"],
+                "status": e["kind"],
+                "refs": e["refs"],
+                **({"time": e["time"]} if e.get("time") else {}),
+                "excerpt": self.codec.compact_text(e["snippet"][:160]),
+            }
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
+            if out and used + size > max_chars:
+                break
+            out.append(item)
+            used += size
+        return out
 
     def _abs_span(self, memory, span: dict) -> tuple[str, int, int]:
         """Resolve a provenance span to ``(doc_key, abs_start, abs_end)``."""
@@ -382,6 +480,7 @@ class QueryState:
                 self.open_questions.pop(topic, None)
                 for ev_ref in refs:
                     self.attention.mark_ref_state(ev_ref, "consolidated")
+                self.evidence_version += 1
                 self.events.append(ContextEvent("conclude", detail=topic))
             else:
                 self.events.append(ContextEvent("invalid_conclusion"))
@@ -656,6 +755,7 @@ class QueryState:
                 dict(ref=args["ref"], action="restored", via=ref, offset=args.get("offset", 0))
             )
         self.records[ref] = rec
+        doc_meta: dict[str, dict] = {}
         if not result.startswith("[error]") and observation:
             s_ids = list(
                 dict.fromkeys(
@@ -741,6 +841,9 @@ class QueryState:
                     self.events.append(ContextEvent("overlap_dedup", detail=ref))
             if not duplicate_read and self.attention.observe(name, args, ref, rec, self.events):
                 self.stalled = 0
+            if name == "read_source" and not duplicate_read:
+                self.evidence_version += 1
+            self._record_stage(ref, rec, name, doc_meta, duplicate_read=duplicate_read)
         self.recent.append(ref)
 
     def source_refs(self):
@@ -1019,11 +1122,17 @@ class QueryState:
         compact_highlights = {
             k: [v[0], self.codec.compact_text(v[1])] for k, v in highlights.items()
         }
+        stage_ledger = (
+            self.render_stage_ledger()
+            if len(self.stage_ledger) >= 2 and (limit >= 1024 or self.finalizing)
+            else []
+        )
         return self.codec.compact_json(
             {
                 "focus": self.focus,
                 **({"frame": active_frame} if active_frame else {}),
                 **({"coverage": coverage} if coverage else {}),
+                **({"stage_ledger": stage_ledger} if stage_ledger else {}),
                 **({"evidence_lanes": lanes} if lanes else {}),
                 **compact_node,
                 "progress": self.notes.get(self.focus, ""),
@@ -1143,10 +1252,23 @@ def _run_focus(agent, question, budget):
     answer_via_external = False
     prefs: tuple[str, ...] | None = None
     search_streak = 0
+    recall_calls = 0
+    recall_streak = 0
+    no_evidence_turns = 0
     with request_scope(budget) as ledger:
         try:
             for turn in range(agent.max_turns + 1):
-                final = draft is not None or turn == agent.max_turns or state.stalled >= 3
+                evidence_converged = (
+                    no_evidence_turns >= 7
+                    and bool(state.attention.sources)
+                    and not state.attention.pending
+                )
+                final = (
+                    draft is not None
+                    or turn == agent.max_turns
+                    or state.stalled >= 3
+                    or evidence_converged
+                )
                 review = not final and state.ready_to_review()
                 if final or review:
                     state.prepare_review(final=True)
@@ -1159,9 +1281,13 @@ def _run_focus(agent, question, budget):
                     names = {"restore"}
                     cov_now = state.attention.coverage_summary() or {}
                     if state.attention.pending or state.attention.sources or cov_now.get("docs_unseen"):
-                        names.update(
-                            ("search", "read_source", "associate", "events_for", "timeline", "recall")
-                        )
+                        names.update(("search", "read_source", "associate", "events_for", "timeline"))
+                        if recall_calls < 6:
+                            names.add("recall")
+                    tools = [t for t in schemas if t["function"]["name"] in names]
+                elif not final and recall_streak >= 3 and "read_source" in agent.dispatch:
+                    # Break runaway recall pagination so the model reads discovered segments/chunks.
+                    names = {"read_source", "restore", "search", "associate", "timeline"}
                     tools = [t for t in schemas if t["function"]["name"] in names]
                 elif not final and state.chunk_results() and "read_source" in agent.dispatch:
                     # A document preview needs source reads. Restore all tools after that turn.
@@ -1217,7 +1343,20 @@ def _run_focus(agent, question, budget):
                                 content += "\nSearch repeated and no unread leads remain. Use restore only to recheck prior results, or answer now from the reviewed evidence and state clearly what is missing."
                         elif search_streak >= 4 and state.hints():
                             content += "\nYou have searched 4+ turns in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline / recall(view='catalog'|'segments') before searching again."
-                        if state.stalled >= 2 and (cov := state.attention.coverage_summary()) and cov.get("docs_unseen"):
+                        if (recall_streak >= 2 or recall_calls >= 6) and "read_source" in agent.dispatch:
+                            content += "\nStop paginating recall blindly: call read_source on the best seg:DOC.SEG or S... chunks already found (or narrow recall with query='<topic>')."
+                        if (
+                            no_evidence_turns >= 4
+                            and state.attention.sources
+                            and not state.attention.pending
+                        ):
+                            content += "\nRecent turns added no new original evidence. Read a specific unread source only if a concrete gap remains; otherwise deliver the cited final answer now."
+                        if (
+                            state.stalled >= 2
+                            and recall_calls < 6
+                            and (cov := state.attention.coverage_summary())
+                            and cov.get("docs_unseen")
+                        ):
                             content += f"\nUnread document stages remain: {cov['docs_unseen'][:4]}. Check recall(view='catalog') or recall(view='segments', doc=..., order='asc') if the question spans the whole history."
                         messages = [
                             {"role": "system", "content": system},
@@ -1353,17 +1492,25 @@ def _run_focus(agent, question, budget):
                         ContextEvent("tool_calls_truncated", detail=str(len(answer.tool_calls)))
                     )
                 turn_had_search = False
+                turn_had_recall = False
+                turn_had_read = False
                 turn_switched_tool = False
+                ev_before = state.evidence_version
                 for call in answer.tool_calls[:12]:
                     fn_name = (call.get("function") or {}).get("name")
                     if fn_name == "search":
                         turn_had_search = True
+                    elif fn_name == "recall":
+                        turn_had_recall = True
+                        recall_calls += 1
+                        turn_switched_tool = True
+                    elif fn_name == "read_source":
+                        turn_had_read = True
+                        turn_switched_tool = True
                     elif fn_name in (
-                        "read_source",
                         "associate",
                         "timeline",
                         "events_for",
-                        "recall",
                     ):
                         turn_switched_tool = True
                     state.execute(agent, call, traces)
@@ -1378,6 +1525,14 @@ def _run_focus(agent, question, budget):
                     search_streak = 0
                 elif turn_had_search:
                     search_streak += 1
+                if turn_had_read:
+                    recall_streak = 0
+                elif turn_had_recall:
+                    recall_streak += 1
+                if state.evidence_version > ev_before:
+                    no_evidence_turns = 0
+                else:
+                    no_evidence_turns += 1
         except OutputTruncated as exc:
             if draft:
                 reply = fallback_reply(
