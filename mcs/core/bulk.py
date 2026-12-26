@@ -375,6 +375,8 @@ def ingest_documents(
             progress(state.copy())
     if touched_docs and g.store.has_table("chunk_frames"):
         g.build_frames(sorted(touched_docs))
+    if touched_docs and g.store.has_table("source_docs"):
+        g.build_catalog(sorted(touched_docs))
     if progress:
         progress(dict(state, status="indexing"))
     if width > 1 and g.index.encoder:

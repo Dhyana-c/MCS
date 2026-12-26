@@ -230,6 +230,41 @@ class Store:
                     updated TEXT DEFAULT CURRENT_TIMESTAMP
                 );
                 CREATE INDEX IF NOT EXISTS chunk_frames_by_doc ON chunk_frames(universe, doc, seq);
+                CREATE TABLE IF NOT EXISTS source_docs(
+                    doc_key TEXT PRIMARY KEY,
+                    universe TEXT NOT NULL,
+                    doc TEXT NOT NULL,
+                    original TEXT,
+                    doc_seq INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    char_len INTEGER NOT NULL,
+                    seg_count INTEGER NOT NULL,
+                    session_time TEXT,
+                    time_mode TEXT NOT NULL DEFAULT 'unknown',
+                    time_source TEXT,
+                    updated TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS source_docs_by_universe ON source_docs(universe, doc_seq);
+                CREATE TABLE IF NOT EXISTS source_segments(
+                    id TEXT PRIMARY KEY,
+                    universe TEXT NOT NULL,
+                    doc_key TEXT NOT NULL REFERENCES source_docs(doc_key) ON DELETE CASCADE,
+                    doc TEXT NOT NULL,
+                    original TEXT,
+                    doc_seq INTEGER NOT NULL,
+                    seg_seq INTEGER NOT NULL,
+                    speaker TEXT,
+                    turn_id INTEGER,
+                    char_start INTEGER NOT NULL,
+                    char_end INTEGER NOT NULL,
+                    first_source TEXT,
+                    sources_json TEXT NOT NULL,
+                    session_time TEXT,
+                    time_mode TEXT NOT NULL DEFAULT 'unknown',
+                    preview TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS source_segments_by_order ON source_segments(universe, doc_seq, seg_seq);
+                CREATE INDEX IF NOT EXISTS source_segments_by_doc ON source_segments(universe, doc, seg_seq);
                 CREATE VIEW IF NOT EXISTS active_events AS
                     SELECT * FROM events WHERE id NOT IN (SELECT old FROM redirects);
             """)

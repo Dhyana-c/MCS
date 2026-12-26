@@ -40,7 +40,8 @@ def test_frame_stack_time_monotonic_and_flashback_push_pop():
     )
     assert f2.depth == 1
     assert (f2.time_mode, f2.time_value) == ("exact", "2023-06-15")
-    assert f2.parent_source == "S2"
+    # Enclosing mainline chunk before S2 is S1 (never self-referential S2).
+    assert f2.parent_source == "S1"
     # Mainline clock was not rewound.
     assert (stack.stack[0].time_mode, stack.stack[0].time_value) == ("after", "2024-03-03")
 
@@ -72,6 +73,21 @@ def test_place_expires_on_date_jump_departure_ttl_and_doc_boundary():
     assert f4.place_value == "Boston"
     f5 = stack.advance_chunk("S5", "d2", 0, "Unrelated follow-up note.")
     assert (f5.time_mode, f5.place_mode) == ("unknown", "unknown")
+
+
+def test_goal_end_date_and_invalid_calendar_dates_do_not_corrupt_clock():
+    stack = FrameStack()
+    f0 = stack.advance_chunk("S0", "d1", 0, "[Time Anchor: March-01-2024] Budget kickoff.")
+    assert (f0.time_mode, f0.time_value) == ("exact", "2024-03-01")
+    f1 = stack.advance_chunk(
+        "S1",
+        "d1",
+        1,
+        "Set the target amount to $5,000 and the end date to December 31, 2026.",
+    )
+    assert (f1.time_mode, f1.time_value) == ("after", "2024-03-01")
+    f2 = stack.advance_chunk("S2", "d1", 2, "Today is 2024-02-31 and check 2024-04-31.")
+    assert (f2.time_mode, f2.time_value) == ("after", "2024-03-01")
 
 
 def test_graph_build_frames_read_source_and_readonly_legacy(tmp_path):
@@ -182,8 +198,8 @@ def test_attention_frame_stack_switches_with_focus_and_pops():
     att.apply_frame("jan_topic", "R2", aside)
     summary = att.frame_summary()
     assert summary["depth"] == 2
-    assert "d=1 time=exact(2023-05-01) place=unknown" in summary["active"]
-    assert "time=exact(2024-01-01) place=exact(Seattle)" in summary["stack"][0]
+    assert "d=1 batch_1#1 time=exact(2023-05-01) place=unknown" in summary["active"]
+    assert "batch_1#0 time=exact(2024-01-01) place=exact(Seattle)" in summary["stack"][0]
 
     # Switching focus isolates coordinate stacks.
     att.switch_focus("apr_topic", "jan_topic")
@@ -204,6 +220,6 @@ def test_attention_frame_stack_switches_with_focus_and_pops():
     assert att.frame_summary()["depth"] == 2
     att.apply_frame("jan_topic", "R5", apr)
     assert json.dumps(att.frame_summary(), ensure_ascii=False)
-    assert "time=exact(2024-04-01)" in att.frame_summary()["active"]
+    assert "batch_2#0 time=exact(2024-04-01)" in att.frame_summary()["active"]
     assert len(att.frame_summary()["stack"]) == 1
     assert "2024-01-01" in att.frame_summary()["stack"][0]

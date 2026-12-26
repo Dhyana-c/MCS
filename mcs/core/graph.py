@@ -16,6 +16,13 @@ from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
 from . import activation, audit, capacity, provenance
+from .catalog import (
+    build_source_catalog,
+    catalog_summary,
+    doc_seq_for_sources,
+    format_catalog,
+    format_segments,
+)
 from .errors import MemoryShuttingDown
 from .frames import build_document_frames, format_frame_tag, frame_for_source, frames_for_sources
 from .index import Index, resolve_embedding
@@ -744,12 +751,15 @@ class Graph:
         provenance.observed(keys[:limit])
         query_terms = _search_terms(query)
         ranked_objs = [k for k in keys if not k.startswith("S")]
+        chunk_frames = frames_for_sources(
+            self.store, [k for k in keys if k.startswith("S")]
+        )
         lines = []
         for key in keys:
             if key.startswith("S"):
                 row = self.store.rows("SELECT body,doc FROM documents WHERE id=?", key)[0]
                 preview = self._chunk_preview(key, row[0], query_terms, ranked_objs)
-                tag = format_frame_tag(frame_for_source(self.store, key))
+                tag = format_frame_tag(chunk_frames.get(key))
                 prefix = f"{tag} " if tag else ""
                 lines.append(
                     f"[id:{key}] {row[1][:64]} {prefix}source preview (read with read_source) {preview}"
@@ -764,6 +774,18 @@ class Graph:
         return ("[partial index unavailable; supplemented with keyword search]\n" if degraded else "") + page(
             lines, offset, limit
         )
+
+    def build_catalog(self, docs=None, *, universe=REALITY):
+        """Derive ordered source_docs and source_segments from originals without LLM calls."""
+        return build_source_catalog(self, docs, universe=universe)
+
+    def catalog(self, *, universe=REALITY):
+        """Return ordered document/session catalog metadata."""
+        return catalog_summary(self.store, universe)
+
+    def doc_meta_for(self, source_ids):
+        """Batch-map source chunk IDs to catalog doc_seq and total_docs metadata."""
+        return doc_seq_for_sources(self.store, source_ids)
 
     def build_frames(self, docs=None, *, place_ttl=2):
         """Compute and persist multi-axis context frames (time + expirable place)."""
@@ -809,12 +831,14 @@ class Graph:
                 summary, rows = expand_summary_group(self.store, seed_id)
                 rank_goal = goal or focus_query
                 rank_focus = focus_query or focus
-                if rank_goal:
+                if rank_goal and not complete:
                     rows = self.index.order_neighbors(rows, rank_goal, rank_focus)
                 header = (
                     f"[id:{summary['id']}] summary(center={summary['center']}) "
                     f"{summary['label']}: {summary['content']}"
                 )
+                if complete:
+                    header += " [all group members]"
                 lines = (header, *(display(r) + self._identity(r["id"]) for r in rows))
                 provenance.neighborhood([summary["id"], *(r["id"] for r in rows)], lines)
                 return "\n".join(lines)
@@ -844,7 +868,11 @@ class Graph:
                                 )
                             head = display(center) + self._identity(center["id"])
                             g_lines = [
-                                f"[id:{grp['id']}] summary ({grp['count']} facts) {grp['label']}: {grp['content']}"
+                                (
+                                    f"[id:{grp['id']}] summary ({grp['count']} facts)"
+                                    f"{' [stale]' if grp.get('dirty') else ''} "
+                                    f"{grp['label']}: {grp['content']}"
+                                )
                                 for grp in groups
                             ]
                             if focus_query:
@@ -980,20 +1008,65 @@ class Graph:
             limit,
         )
 
-    def recall(self, limit=5, universe=REALITY):
+    def recall(
+        self,
+        limit=5,
+        universe=REALITY,
+        *,
+        offset=0,
+        order=None,
+        doc=None,
+        speaker=None,
+        query=None,
+        view="chunks",
+    ):
+        limit, offset = bounds(limit, offset)
+        if order is None:
+            direction = "asc" if view in ("catalog", "segments") else "desc"
+        else:
+            direction = "asc" if str(order).lower() == "asc" else "desc"
+        if view == "catalog":
+            text, obs_ids = format_catalog(
+                self.store, universe=universe, order=direction, offset=offset, limit=limit
+            )
+            provenance.observed(obs_ids)
+            return text
+        if view == "segments":
+            text, obs_ids = format_segments(
+                self.store,
+                universe=universe,
+                order=direction,
+                offset=offset,
+                limit=limit,
+                doc=doc,
+                speaker=speaker,
+                query=query,
+            )
+            provenance.observed(obs_ids)
+            return text
+        clauses = ["universe=?"]
+        params = [universe]
+        if doc is not None and str(doc).strip():
+            dval = str(doc).strip()
+            clauses.append("(doc=? OR doc LIKE ?)")
+            params.extend([dval, f"%{dval}%"])
+        sql_dir = "ASC" if direction == "asc" else "DESC"
         rows = self.store.rows(
-            "SELECT id,recorded,body FROM documents WHERE universe=? ORDER BY rowid DESC LIMIT ?",
-            universe,
-            bounds(limit, 0)[0],
+            f"SELECT id,recorded,body,doc FROM documents WHERE {' AND '.join(clauses)} "
+            f"ORDER BY rowid {sql_dir} LIMIT ? OFFSET ?",
+            *params,
+            limit + 1,
+            offset,
         )
-        provenance.observed(r[0] for r in rows)
-        frames = frames_for_sources(self.store, [r[0] for r in rows])
+        shown = rows[:limit]
+        provenance.observed(r[0] for r in shown)
+        frames = frames_for_sources(self.store, [r[0] for r in shown])
         lines = []
-        for source_id, recorded, body in rows:
+        for source_id, recorded, body, _doc in shown:
             tag = format_frame_tag(frames.get(source_id))
             prefix = f"{tag} " if tag else ""
             lines.append(f"[id:{source_id}] {recorded} {prefix}{body[:300]}")
-        return "\n".join(lines) or "(none)"
+        return page(lines + ([""] if len(rows) > limit else []), offset, limit)
 
     def evidence(self, node_id, offset=0, limit=5):
         limit, offset = bounds(limit, offset)
@@ -1028,8 +1101,9 @@ class Graph:
                 offset,
             )
         lines = []
+        row_frames = frames_for_sources(self.store, [r[0] for r in rows])
         for source, doc, chunk, text, start_at in rows:
-            tag = format_frame_tag(frame_for_source(self.store, source))
+            tag = format_frame_tag(row_frames.get(source))
             header = f"[id:{source}] {doc}/{chunk} {tag + ' ' if tag else ''}"
             if len(lines) < limit:
                 provenance.record_span(

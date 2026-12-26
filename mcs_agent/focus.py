@@ -23,7 +23,7 @@ from mcs.core.request_budget import (
     request_scope,
     working_scope,
 )
-from mcs_agent.answerer import AnswerInput, build_answer_messages
+from mcs_agent.answerer import ANSWER_SYSTEM_PROMPT, AnswerInput, build_answer_messages
 from mcs_agent.attention import IDS, Attention, compact_frame, excerpt, terms
 from mcs_agent.context import SessionContext, has_substantive_answer, strip_toolcall_xml
 from mcs_agent.trace import ChatTrace, ContextEvent, ToolCallTrace
@@ -497,11 +497,7 @@ class QueryState:
                 dict(ref=args["ref"], action="restored", via=ref, offset=args.get("offset", 0))
             )
         self.records[ref] = rec
-        if (
-            not result.startswith("[error]")
-            and observation
-            and hasattr(agent.memory, "frames_for")
-        ):
+        if not result.startswith("[error]") and observation:
             s_ids = list(
                 dict.fromkeys(
                     [
@@ -510,7 +506,20 @@ class QueryState:
                     ]
                 )
             )
-            if s_ids:
+            if s_ids and hasattr(agent.memory, "doc_meta_for"):
+                try:
+                    doc_meta = agent.memory.doc_meta_for(s_ids[:16])
+                except Exception as exc:
+                    logger.warning("Document catalog metadata unavailable: %s", type(exc).__name__)
+                    doc_meta = {}
+                if doc_meta:
+                    self.attention.record_doc_meta(
+                        ref,
+                        doc_meta,
+                        is_read=(name == "read_source"),
+                        is_scanned=(name == "recall"),
+                    )
+            if s_ids and hasattr(agent.memory, "frames_for"):
                 try:
                     found_frames = agent.memory.frames_for(s_ids[:12])
                 except Exception as exc:
@@ -518,10 +527,12 @@ class QueryState:
                     found_frames = {}
                 if found_frames:
                     if name == "read_source":
-                        ordered_ids = [sid for sid in s_ids if sid in found_frames]
-                        self.attention.apply_frame(
-                            self.focus, ref, found_frames[ordered_ids[-1]], activate=True
+                        # Pick deterministically by document seq (never arbitrary UUID order).
+                        chosen = min(
+                            found_frames.values(),
+                            key=lambda f: (str(f.get("doc") or ""), int(f.get("seq") or 0)),
                         )
+                        self.attention.apply_frame(self.focus, ref, chosen, activate=True)
                     elif name in ("search", "recall") and len(found_frames) == 1:
                         only_frame = next(iter(found_frames.values()))
                         self.attention.apply_frame(
@@ -630,7 +641,12 @@ class QueryState:
             for span in rec.spans():
                 docs.setdefault((span["document"], span["version"]), ref)
         pinned = [r for r in ranked_refs if r in self.keep or r in protected]
-        cover = list(dict.fromkeys([*pinned, *topics.values(), *docs.values()]))
+        stages = {}
+        for ref in ranked_refs:
+            seq = self.attention.source_docs_map.get(ref)
+            if seq is not None and self.records[ref].spans():
+                stages.setdefault(seq, ref)
+        cover = list(dict.fromkeys([*pinned, *topics.values(), *docs.values(), *stages.values()]))
         limit = min(8, max(4, len(cover)))
         self.reviewing = list(dict.fromkeys([*cover, *ranked_refs]))[:limit]
 
@@ -779,10 +795,12 @@ class QueryState:
             if len(items) >= 10:
                 break
         active_frame = self.attention.frame_summary() if limit >= 512 else None
+        coverage = self.attention.coverage_summary() if limit >= 1024 else None
         return json.dumps(
             {
                 "focus": self.focus,
                 **({"frame": active_frame} if active_frame else {}),
+                **({"coverage": coverage} if coverage else {}),
                 **node,
                 "progress": self.notes.get(self.focus, ""),
                 **(
@@ -934,13 +952,19 @@ def _run_focus(agent, question, budget):
                     if final:
                         if prefs is None:
                             prefs = agent._fetch_preferences(question, state.events)
+                        final_sys = (
+                            ANSWER_SYSTEM_PROMPT
+                            if getattr(agent, "_uses_default_prompt", True)
+                            else agent.system_prompt
+                        )
                         messages = build_answer_messages(
                             AnswerInput(
                                 question=question,
                                 context=material,
                                 preferences=prefs,
                                 termination="finalized",
-                            )
+                            ),
+                            system_prompt=final_sys,
                         )
                     else:
                         content = question
@@ -958,7 +982,9 @@ def _run_focus(agent, question, budget):
                             else:
                                 content += "\nSearch repeated and no unread leads remain. Use restore only to recheck prior results, or answer now from the reviewed evidence and state clearly what is missing."
                         elif search_streak >= 4 and state.hints():
-                            content += "\nYou have searched 4+ times in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline to follow graph links before searching again."
+                            content += "\nYou have searched 4+ turns in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline / recall(view='catalog'|'segments') before searching again."
+                        elif state.stalled >= 2 and (cov := state.attention.coverage_summary()) and cov.get("docs_unseen"):
+                            content += f"\nUnread document stages remain: {cov['docs_unseen'][:4]}. Check recall(view='catalog') or recall(view='segments', doc=..., order='asc') if the question spans the whole history."
                         messages = [
                             {"role": "system", "content": system},
                             {"role": "user", "content": content},
@@ -1059,6 +1085,16 @@ def _run_focus(agent, question, budget):
                         reply = clean
                         stop = "finalized" if final else "implicit"
                         if not final and agent.answerer is not None:
+                            state.prepare_review(final=True)
+                            rev_cap = next(
+                                projections(state, [], budget, agent.context_budget),
+                                (0, [], True),
+                            )[0]
+                            final_context = (
+                                state.project(rev_cap, state.ranked_refs())
+                                if state.records
+                                else ""
+                            )
                             draft = clean
                             answer_via_external = True
                     break
@@ -1074,21 +1110,37 @@ def _run_focus(agent, question, budget):
                             else:
                                 state.keep.pop(ref, None)
                             state.events.append(ContextEvent(verb.lower(), stub_no=no))
+                if len(answer.tool_calls) > 12:
+                    state.events.append(
+                        ContextEvent("tool_calls_truncated", detail=str(len(answer.tool_calls)))
+                    )
+                turn_had_search = False
+                turn_switched_tool = False
                 for call in answer.tool_calls[:12]:
                     fn_name = (call.get("function") or {}).get("name")
                     if fn_name == "search":
-                        search_streak += 1
-                    elif fn_name == "read_source":
-                        search_streak = 0
+                        turn_had_search = True
+                    elif fn_name in (
+                        "read_source",
+                        "associate",
+                        "timeline",
+                        "events_for",
+                        "recall",
+                    ):
+                        turn_switched_tool = True
                     state.execute(agent, call, traces)
                     if agent._shutting_down:
                         return "(Memory service is shutting down.)"
+                if turn_switched_tool:
+                    search_streak = 0
+                elif turn_had_search:
+                    search_streak += 1
         except OutputTruncated as exc:
             if draft:
                 reply = f"(Output truncated: {exc}. Preliminary answer before completion:)\n" + draft
             else:
                 reply = f"(Output truncated: {exc}. Could not complete query.)"
-            stop = "budget"
+            stop = "truncated"
         except BudgetError as exc:
             if draft:
                 reply = f"(Budget guard: {exc}. Preliminary answer before review completed:)\n" + draft

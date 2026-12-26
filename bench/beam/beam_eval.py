@@ -488,10 +488,41 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
         graph.shutdown()
 
 
+def _conv_fingerprint(conv: dict[str, Any]) -> str:
+    payload = {
+        "conversation_id": conv.get("conversation_id"),
+        "sessions": conv.get("sessions", []),
+        "questions": [
+            {
+                "id": q.get("id"),
+                "ability": q.get("ability"),
+                "question": q.get("question"),
+                "reference": q.get("reference"),
+                "rubric": q.get("rubric"),
+            }
+            for q in conv.get("questions", [])
+        ],
+    }
+    return _sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def _question_fingerprint(q: dict[str, Any]) -> str:
+    payload = {
+        "ability": q.get("ability"),
+        "question": q.get("question"),
+        "reference": q.get("reference"),
+        "rubric": q.get("rubric"),
+    }
+    return _sha256_text(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
 def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=True)
     build_rep = db_path.parent / "report.json"
     build_fp = _sha256_text(build_rep.read_text(encoding="utf-8")) if build_rep.exists() else ""
+    temperature = getattr(args, "temperature", None)
+    answer_model = getattr(args, "answer_model", None) or args.model
+    answer_thinking = bool(getattr(args, "answer_thinking", False))
     _check_or_write_manifest(
         folder / "manifest.json",
         {
@@ -500,7 +531,12 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
             "base_url": args.base_url,
             "window": args.window,
             "max_turns": args.max_turns,
+            "temperature": temperature,
+            "answer_model": answer_model,
+            "answer_thinking": answer_thinking,
+            "tools": list(DEFAULT_NATIVE_READ_TOOLS),
             "build_report_sha": build_fp,
+            "data_sha": _conv_fingerprint(conv),
             "code": code_fingerprint(),
         },
         resume=args.resume,
@@ -512,7 +548,7 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
         args.qa_cap,
         args.window,
         resume=args.resume,
-        temperature=getattr(args, "temperature", None),
+        temperature=temperature,
     )
     meter = _healthcheck_meter()
     budget = RequestBudget(window=args.window, strict=False, output=4096)
@@ -553,6 +589,7 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
             "termination": tr.termination if tr else "error",
             "tools": tools,
             "used_refs": tr.used_refs if tr else [],
+            "source_flow": tr.source_flow if tr else [],
         }
         write(out_file, rec)
         return rec
@@ -587,6 +624,7 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
 
 def run_rag_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=True)
+    temperature = getattr(args, "temperature", None)
     _check_or_write_manifest(
         folder / "manifest.json",
         {
@@ -596,7 +634,9 @@ def run_rag_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
             "window": args.window,
             "chunk_chars": args.chunk_chars,
             "rag_top_k": args.rag_top_k,
+            "temperature": temperature,
             "prompt_sha": _sha256_text(RAG_SYSTEM),
+            "data_sha": _conv_fingerprint(conv),
             "code": code_fingerprint(),
         },
         resume=args.resume,
@@ -608,7 +648,7 @@ def run_rag_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
         args.qa_cap,
         args.window,
         resume=args.resume,
-        temperature=getattr(args, "temperature", None),
+        temperature=temperature,
     )
     meter = _healthcheck_meter()
     questions = _select_questions(conv, args.max_questions)
@@ -639,7 +679,9 @@ def run_rag_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
     def solve(idx: int, q: dict[str, Any]) -> dict[str, Any]:
         out_file = folder / f"{q['id']}.json"
         if args.resume and out_file.exists():
-            return read(out_file)
+            cached = read(out_file)
+            if not cached.get("error"):
+                return cached
         order = np.argsort(-sims[idx])[: args.rag_top_k]
         # Restore chronological order inside the prompt for coherence.
         chosen = sorted(int(i) for i in order)
@@ -697,6 +739,7 @@ def run_fc_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
         report = {"system": "fc", "conversation_id": conv["conversation_id"], "n": 0, "skipped": True, "reason": "no questions"}
         write(folder / "report.json", report)
         return report
+    temperature = getattr(args, "temperature", None)
     _check_or_write_manifest(
         folder / "manifest.json",
         {
@@ -704,7 +747,9 @@ def run_fc_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
             "model": args.model,
             "base_url": args.base_url,
             "window": args.window,
+            "temperature": temperature,
             "prompt_sha": _sha256_text(FC_SYSTEM),
+            "data_sha": _conv_fingerprint(conv),
             "code": code_fingerprint(),
         },
         resume=args.resume,
@@ -716,7 +761,7 @@ def run_fc_qa(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
         args.fc_cap,
         window=max(args.window, approx_tok + 16384),
         resume=args.resume,
-        temperature=getattr(args, "temperature", None),
+        temperature=temperature,
     )
 
     # Probe one question first so an oversized window aborts cleanly without retrying all 20.
@@ -841,6 +886,7 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
             answer_hashes[lab] = _sha256_text(raw_reply)
         if args.resume and out_file.exists():
             cached = read(out_file)
+            q_sha = _question_fingerprint(q)
             if (
                 set(cached.get("verdicts", {}).keys()) == set(labels)
                 and cached.get("judge_model") == args.model
@@ -848,6 +894,8 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
                 and cached.get("code") == judge_code
                 and cached.get("seed") == args.seed
                 and cached.get("judge_temperature") == judge_temperature
+                and cached.get("question_sha") == q_sha
+                and cached.get("order") == mapping
                 and cached.get("answer_hashes") == answer_hashes
             ):
                 return q["id"], cached
@@ -891,6 +939,8 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
                 item = {
                     "ability": q["ability"],
                     "question": q["question"],
+                    "question_sha": _question_fingerprint(q),
+                    "order": mapping,
                     "judge_model": args.model,
                     "judge_prompt_sha": judge_prompt_sha,
                     "code": judge_code,
@@ -985,6 +1035,8 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--temperature", type=float, default=None)
     p.add_argument("--judge-temperature", type=float, default=0.0)
+    p.add_argument("--answer-model", default=None)
+    p.add_argument("--answer-thinking", action="store_true")
     p.add_argument("--build-cap", type=int, default=5_000_000)
     p.add_argument("--qa-cap", type=int, default=3_500_000)
     p.add_argument("--fc-cap", type=int, default=6_000_000)

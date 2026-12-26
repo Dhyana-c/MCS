@@ -58,6 +58,11 @@ def compact_frame(frame: dict | None) -> str:
     parts = []
     if depth > 0:
         parts.append(f"d={depth}")
+    doc = frame.get("doc")
+    seq = frame.get("seq")
+    if doc:
+        label = f"{doc}#{seq}" if seq is not None else str(doc)
+        parts.append(label[:32])
     parts.append(f"time={t_mode}({t_val})" if t_val and t_mode != "unknown" else "time=unknown")
     parts.append(f"place={p_mode}({p_val})" if p_val and p_mode != "unknown" else "place=unknown")
     return " ".join(parts)
@@ -78,6 +83,12 @@ class Attention:
     frame_stack: list[dict] = field(default_factory=list)
     focus_frames: dict[str, list[dict]] = field(default_factory=dict)
     source_frames: dict[str, dict] = field(default_factory=dict)
+    total_docs: int = 0
+    docs_seen: dict[int, str] = field(default_factory=dict)
+    docs_scanned: dict[int, str] = field(default_factory=dict)
+    read_doc_seqs: dict[int, int] = field(default_factory=dict)
+    source_docs_map: dict[str, int] = field(default_factory=dict)
+    segments_seen: set[str] = field(default_factory=set)
 
     def __post_init__(self):
         self.keywords = terms(self.question)
@@ -185,6 +196,57 @@ class Attention:
         popped = self.frame_stack.pop()
         self.focus_frames[focus] = [dict(f) for f in self.frame_stack]
         return popped
+
+    def record_doc_meta(
+        self,
+        ref: str,
+        meta_by_source: dict[str, dict],
+        *,
+        is_read: bool = False,
+        is_scanned: bool = False,
+    ) -> bool:
+        """Track which ordered document/session stages have been scanned or read."""
+        gained = False
+        for sid, meta in meta_by_source.items():
+            total = int(meta.get("total_docs") or 0)
+            if total > self.total_docs:
+                self.total_docs = total
+            doc_seq = meta.get("doc_seq")
+            if doc_seq is not None:
+                seq_i = int(doc_seq)
+                self.source_docs_map.setdefault(ref, seq_i)
+                doc_name = str(meta.get("doc") or seq_i)
+                if is_read:
+                    if seq_i not in self.docs_seen:
+                        gained = True
+                    self.docs_seen[seq_i] = doc_name
+                    self.docs_scanned[seq_i] = doc_name
+                    self.read_doc_seqs[seq_i] = self.read_doc_seqs.get(seq_i, 0) + 1
+                elif is_scanned:
+                    if seq_i not in self.docs_scanned:
+                        gained = True
+                    self.docs_scanned[seq_i] = doc_name
+            if is_read and sid not in self.segments_seen:
+                self.segments_seen.add(sid)
+                gained = True
+        return gained
+
+    def coverage_summary(self) -> dict | None:
+        """Compact summary of read, scanned, and unseen document stages for ``project()``."""
+        if self.total_docs <= 0:
+            return None
+        read_list = sorted(self.docs_seen)
+        scanned_only = sorted(set(self.docs_scanned) - set(self.docs_seen))
+        touched = set(self.docs_seen) | set(self.docs_scanned)
+        unseen = [i for i in range(1, self.total_docs + 1) if i not in touched]
+        out: dict = {"docs_read": read_list, "docs_total": self.total_docs}
+        if scanned_only:
+            out["docs_scanned"] = scanned_only
+        if unseen:
+            out["docs_unseen"] = unseen[:8]
+        if self.segments_seen:
+            out["read_chunks"] = len(self.segments_seen)
+        return out
 
     def frame_summary(self) -> dict | None:
         """Compact active coordinate frame + enclosing stack for ``project()``."""

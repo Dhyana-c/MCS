@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date
 
 DEFAULT_PLACE_TTL = 2
 
@@ -63,9 +64,14 @@ _PAST_CUE = re.compile(
     re.I,
 )
 _FUTURE_OR_RANGE_CUE = re.compile(
-    r"\b(?:deadline|due|scheduled\s+for|target(?:ed)?\s+for|planned\s+for|"
-    r"interview\s+on|meeting\s+on|starting|until|by|before|since|from)\b|"
-    r"截止|计划|预计|将于|推迟到|安排在",
+    r"\b(?:deadline|due(?:\s+date)?|end\s+date|target\s+date|goal|sav(?:e|ing|ings)|"
+    r"expir(?:e|es|ed|ing)|scheduled\s+for|target(?:ed)?\s+for|planned\s+for|"
+    r"interview\s+on|meeting\s+on|starting|until|by|before|after|since|from|by\s+the\s+end\s+of)\b|"
+    r"截止|目标|到期|计划|预计|将于|推迟到|安排在",
+    re.I,
+)
+_CURRENT_DATE_CUE = re.compile(
+    r"\b(?:today\s+is|it's|it\s+is|date\s+is|current\s+date\s+is)\b|今天是|当前日期",
     re.I,
 )
 
@@ -269,9 +275,11 @@ def _valid_ymd(year: int, month: int, day: int | None) -> str | None:
         return None
     if day is None:
         return f"{year:04d}-{month:02d}"
-    if not (1 <= day <= 31):
+    try:
+        validated = date(year, month, day)
+    except ValueError:
         return None
-    return f"{year:04d}-{month:02d}-{day:02d}"
+    return validated.isoformat()
 
 
 def _parse_date(text: str) -> str | None:
@@ -327,14 +335,22 @@ def _extract_time_signals(body: str) -> tuple[str | None, list[tuple[str, bool]]
                 )
             if not date_val:
                 continue
-            prefix = body[max(0, s - 40) : s]
+            prefix_start = max(0, s - 96)
+            prefix = body[prefix_start:s]
+            sent_break = max(prefix.rfind("."), prefix.rfind("!"), prefix.rfind("?"), prefix.rfind("\n"))
+            if sent_break >= 0:
+                prefix = prefix[sent_break + 1 :]
             # Skip explicit anchor header matches already captured above.
             if anchor and s < 400 and date_val == anchor and re.search(r"anchor|date|日期|时间", prefix, re.I):
                 continue
             if _PAST_CUE.search(prefix):
                 inline.append((date_val, True))
-            elif not _FUTURE_OR_RANGE_CUE.search(prefix):
+            elif _CURRENT_DATE_CUE.search(prefix) and not _FUTURE_OR_RANGE_CUE.search(prefix):
                 inline.append((date_val, False))
+            elif not _FUTURE_OR_RANGE_CUE.search(prefix):
+                # Only allow non-goal inline dates when clearly narrative current-day prose.
+                if re.search(r"\b(?:on|this|updated|as\s+of)\s*$", prefix, re.I) or "日" in m.group(0):
+                    inline.append((date_val, False))
     return anchor, inline
 
 
@@ -397,8 +413,8 @@ class FrameStack:
     def current(self) -> ContextFrame:
         return self.stack[-1] if self.stack else ContextFrame()
 
-    def push(self, frame: ContextFrame) -> ContextFrame:
-        parent = self.current().source or None
+    def push(self, frame: ContextFrame, *, parent_source: str | None = None) -> ContextFrame:
+        parent = (self.current().source or None) if parent_source is None else parent_source
         nested = ContextFrame(
             source=frame.source,
             doc=frame.doc,
@@ -430,6 +446,7 @@ class FrameStack:
         if not self.stack or base.doc != doc:
             base = ContextFrame(source=source, doc=doc, seq=seq)
             self.stack = [base]
+        prev_source = base.source if base.source != source else None
 
         anchor, inline_dates = _extract_time_signals(body)
         place, departed = _extract_place_signal(body)
@@ -496,7 +513,8 @@ class FrameStack:
                     place_mode="exact" if aside_place else "unknown",
                     place_source=source if aside_place else None,
                     place_ttl=0,
-                )
+                ),
+                parent_source=prev_source,
             )
         return mainline
 

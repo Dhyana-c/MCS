@@ -15,7 +15,7 @@ _PROMPT_HINTS = {
     "reason": "- reason: check directed paths between two nodes (leads only; never infer semantics from reachability).",
     "events_for": "- events_for: sample an entity's original events (random sample; never proves absence/completeness).",
     "timeline": "- timeline: filter events by occurrence date and participants.",
-    "recall": "- recall: list recently ingested documents (record order, not event date).",
+    "recall": "- recall: browse docs/catalog/segments.",
     "read_source": "- read_source: leads are not evidence; verify key originals (prefer paragraph/chunk for exact claims, exceptions, numbers).",
 }
 _PROMPT_COMMON = """Use only tool-returned IDs; never invent IDs.
@@ -68,7 +68,13 @@ HOST_PARAM_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "target_id": "Target entity E... or fact F... ID",
     },
     "recall": {
-        "limit": "max documents to return (1-100)",
+        "limit": "max items to return (1-100)",
+        "offset": "pagination offset (default 0)",
+        "order": "asc or desc source order (default desc for chunks)",
+        "doc": "optional document name substring or doc_seq number",
+        "speaker": "optional speaker filter for view='segments'",
+        "query": "optional keyword/subject filter for view='segments'",
+        "view": "chunks (default), catalog (doc/session map), or segments (ordered turns/paragraphs)",
     },
     "timeline": {
         "refs": "optional entity E... or fact F... IDs to filter events",
@@ -234,7 +240,7 @@ def _base_native_specs(
                 "search",
                 "Find entity/fact/event/chunk leads (default hybrid, keyword fallback). Then read originals instead of looping.",
                 {
-                    "query": {"type": "string", "description": "Search query"},
+                    "query": {"type": "string"},
                     "mode": {"type": "string", "enum": ["keyword", "vector", "hybrid"]},
                     "kind": {"type": "string", "enum": ["all", "entity", "fact", "event", "chunk"]},
                     "offset": {"type": "integer", "minimum": 0},
@@ -267,8 +273,8 @@ def _base_native_specs(
                 "reason",
                 "Find a directed path across visible outgoing edges (leads only; not proof of semantics).",
                 {
-                    "source_id": {"type": "string", "description": "Start ID"},
-                    "target_id": {"type": "string", "description": "Target ID"},
+                    "source_id": {"type": "string"},
+                    "target_id": {"type": "string"},
                 },
                 required=("source_id", "target_id"),
             ),
@@ -279,9 +285,15 @@ def _base_native_specs(
             name="recall",
             schema=_schema(
                 "recall",
-                "List recently ingested docs (record order, not event date).",
+                "Browse source order/catalog/segments.",
                 {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "order": {"type": "string", "enum": ["asc", "desc"]},
+                    "doc": {"type": "string"},
+                    "speaker": {"type": "string"},
+                    "query": {"type": "string"},
+                    "view": {"type": "string", "enum": ["chunks", "catalog", "segments"]},
                 },
             ),
             handler=lambda m, a: m.recall(**a),

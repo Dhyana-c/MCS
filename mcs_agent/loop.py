@@ -178,6 +178,7 @@ class MemoryAgent:
             default_prompt = graph_prompt(set(self.dispatch))
         else:
             default_prompt = _default_system_prompt(set(self.dispatch))
+        self._uses_default_prompt = system_prompt is None
         self.system_prompt = default_prompt if system_prompt is None else system_prompt
         self.max_turns = max_turns
         self.summary_budget = summary_budget

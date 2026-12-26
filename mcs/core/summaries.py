@@ -10,8 +10,6 @@ import json
 import logging
 import re
 
-import numpy as np
-
 from mcs.core.request_budget import request_scope
 from mcs.stores.graph_store import uid
 
@@ -29,8 +27,10 @@ SUMMARIZE_GROUP = (
 )
 
 
-def spherical_kmeans(vecs: np.ndarray, k: int, seed: int = 42, iters: int = 30) -> np.ndarray:
+def spherical_kmeans(vecs, k: int, seed: int = 42, iters: int = 30):
     """Deterministic spherical k-means over dense L2 vectors using numpy only."""
+    import numpy as np
+
     rng = np.random.default_rng(seed)
     n = vecs.shape[0]
     k = max(1, min(k, n))
@@ -59,7 +59,7 @@ def spherical_kmeans(vecs: np.ndarray, k: int, seed: int = 42, iters: int = 30) 
     return labels
 
 
-def _split_recursive(vecs: np.ndarray, idxs: list[int], max_group: int, depth: int = 0) -> list[list[int]]:
+def _split_recursive(vecs, idxs: list[int], max_group: int, depth: int = 0) -> list[list[int]]:
     if len(idxs) <= max_group or depth >= 4:
         return [idxs]
     sub_labels = spherical_kmeans(vecs[idxs], 2, seed=7 + depth)
@@ -76,7 +76,7 @@ def _split_recursive(vecs: np.ndarray, idxs: list[int], max_group: int, depth: i
 
 def cluster_facts(
     fact_ids: list[str],
-    vmap: dict[str, np.ndarray],
+    vmap: dict,
     *,
     target_k: int = 14,
     max_group: int = 24,
@@ -86,6 +86,12 @@ def cluster_facts(
     with_vec = [fid for fid in fact_ids if fid in vmap]
     without_vec = [fid for fid in fact_ids if fid not in vmap]
     groups: list[list[str]] = []
+    if with_vec:
+        try:
+            import numpy as np
+        except ImportError:
+            without_vec = [*with_vec, *without_vec]
+            with_vec = []
     if with_vec:
         vecs = np.stack([vmap[fid] for fid in with_vec], axis=0)
         k = max(2, min(target_k, max(2, len(with_vec) // 8)))
@@ -146,33 +152,42 @@ def build_hub_summaries(
     if not graph.store.has_table("summaries"):
         raise RuntimeError("Database is read-only or missing summaries table")
     if centers is None:
-        selected = [row["src"] for row in graph.pressure()]
+        with graph.lock:
+            selected = [row["src"] for row in graph.pressure()]
     else:
         selected = list(dict.fromkeys(centers))
     report: dict[str, dict] = {}
-    with graph.lock, request_scope(graph.budget):
+    with request_scope(graph.budget):
         for center in selected:
-            center = graph.resolve_id(center)
-            node = graph.store.node(center)
-            if node["kind"] != "entity":
-                continue
-            rows = graph.store.outgoing(center, -1)
-            facts = [r for r in rows if r["kind"] == "fact"]
-            if len(facts) < min_facts:
-                continue
-            fact_ids = [r["id"] for r in facts]
-            fact_texts = {r["id"]: r["content"] for r in facts}
-            vmap: dict[str, np.ndarray] = {}
-            for i in range(0, len(fact_ids), 500):
-                batch = fact_ids[i : i + 500]
-                for obj, blob in graph.store.rows(
-                    "SELECT obj, vec FROM vectors WHERE obj IN ("
-                    + ",".join("?" for _ in batch)
-                    + ")",
-                    *batch,
-                ):
-                    if obj not in vmap:
-                        vmap[obj] = np.frombuffer(blob, dtype="<f4").copy()
+            with graph.lock:
+                center = graph.resolve_id(center)
+                node = graph.store.node(center)
+                if node["kind"] != "entity":
+                    continue
+                rows = graph.store.outgoing(center, -1)
+                facts = [r for r in rows if r["kind"] == "fact"]
+                if len(facts) < min_facts:
+                    continue
+                fact_ids = [r["id"] for r in facts]
+                fact_texts = {r["id"]: r["content"] for r in facts}
+                universe = node["universe"]
+                center_name = node["name"]
+                vmap: dict = {}
+                try:
+                    import numpy as np
+                except ImportError:
+                    np = None
+                if np is not None:
+                    for i in range(0, len(fact_ids), 500):
+                        batch = fact_ids[i : i + 500]
+                        for obj, blob in graph.store.rows(
+                            "SELECT obj, vec FROM vectors WHERE obj IN ("
+                            + ",".join("?" for _ in batch)
+                            + ")",
+                            *batch,
+                        ):
+                            if obj not in vmap:
+                                vmap[obj] = np.frombuffer(blob, dtype="<f4").copy()
             clusters = cluster_facts(
                 fact_ids,
                 vmap,
@@ -203,21 +218,21 @@ def build_hub_summaries(
                                 gi,
                                 type(exc).__name__,
                             )
-                built.append((uid("G"), node["universe"], center, 2, label, summary, members))
-            with graph.store.write() as db:
+                built.append((uid("G"), universe, center, 2, label, summary, members))
+            with graph.lock, graph.store.write() as db:
                 db.execute("DELETE FROM summaries WHERE center=?", (center,))
-                for gid, universe, c_id, level, label, summary, members in built:
+                for gid, u, c_id, level, label, summary, members in built:
                     db.execute(
                         "INSERT INTO summaries(id, universe, center, level, label, content, dirty) "
                         "VALUES(?,?,?,?,?,?,0)",
-                        (gid, universe, c_id, level, label, summary),
+                        (gid, u, c_id, level, label, summary),
                     )
                     db.executemany(
                         "INSERT INTO summary_members(summary, member) VALUES(?,?)",
                         ((gid, fid) for fid in members),
                     )
             report[center] = {
-                "name": node["name"],
+                "name": center_name,
                 "facts": len(facts),
                 "groups": len(built),
             }
@@ -279,7 +294,7 @@ def hub_summary_rows(store, center: str) -> list[dict]:
     if not store.has_table("summaries"):
         return []
     rows = store.rows(
-        """SELECT s.id, s.label, s.content, COUNT(m.member) AS n
+        """SELECT s.id, s.label, s.content, s.dirty, COUNT(m.member) AS n
            FROM summaries s
            LEFT JOIN summary_members m ON m.summary=s.id
            WHERE s.center=?
@@ -288,7 +303,13 @@ def hub_summary_rows(store, center: str) -> list[dict]:
         center,
     )
     return [
-        {"id": r[0], "label": r[1], "content": r[2], "count": int(r[3])}
+        {
+            "id": r[0],
+            "label": r[1],
+            "content": r[2],
+            "dirty": bool(r[3]),
+            "count": int(r[4]),
+        }
         for r in rows
     ]
 

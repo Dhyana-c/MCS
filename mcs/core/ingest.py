@@ -870,6 +870,13 @@ class Writer:
             result["structured_event"] = structured_event
         if endorsements:
             result["endorsement_sources"] = endorsement_sources
+        if written and refs and self.store.has_table("summaries"):
+            ent_ids = list(dict.fromkeys(refs.values()))
+            marks = ",".join("?" for _ in ent_ids)
+            db.execute(
+                f"UPDATE summaries SET dirty=1 WHERE center IN ({marks})",
+                ent_ids,
+            )
         return result
 
     def _structured_event(self, db, source, body, universe, timestamp, anchor):

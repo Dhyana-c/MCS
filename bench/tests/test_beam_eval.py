@@ -146,6 +146,12 @@ def test_run_judge_blinding_truncation_and_resume(tmp_path: Path, monkeypatch):
     assert len(seen) == 1
     assert rep3["summary"]["mcs"]["pass_rate"] == 0.0
 
+    # Modifying rubric or reference invalidates the cached Judge verdict even with identical answers.
+    seen.clear()
+    conv["questions"][0]["rubric"] = ["updated rub"]
+    run_judge(conv, {"mcs": mcs_dir, "rag": rag_dir}, judge_dir, args)
+    assert len(seen) == 1
+
 
 def test_load_beam_parquet_without_external_dataset(tmp_path):
     pa = pytest.importorskip("pyarrow")
