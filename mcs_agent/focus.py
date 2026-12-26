@@ -300,7 +300,7 @@ class QueryState:
                 **({"time": e["time"]} if e.get("time") else {}),
                 "excerpt": self.codec.compact_text(e["snippet"][:per_stage]),
             }
-            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
             if out and used + size > max_chars:
                 break
             out.append(item)
@@ -395,7 +395,7 @@ class QueryState:
                 candidates = stratified[:6]
                 per_cp = 95
 
-        # Pack using exact serialized JSON sizes in priority order FIRST, then sort
+        # Pack using exact serialized UTF-8 byte lengths in priority order FIRST, then sort
         # accepted items chronologically so late stages are never dropped by a trailing break.
         packed: list[tuple[tuple[int, int, str, int], dict[str, object]]] = []
         used = 0
@@ -404,12 +404,42 @@ class QueryState:
             meta = self.catalog_map.get(doc) or {}
             stage = f"doc:{seq}" if seq > 0 else (doc[:40] or "doc")
             sources = cp.get("sources") or []
-            src_handle = (
-                self.codec.shorten(str(sources[0]))
-                if sources and isinstance(sources[0], str)
-                else None
-            )
-            content = " ".join(str(cp.get("content") or "").split())[:per_cp] if per_cp > 0 else ""
+            cp_items = cp.get("items") or []
+            src_handle = None
+            content = ""
+            if cp_items:
+                # Rank structured semantic units by query overlap while keeping order,
+                # and link directly to the matched item's exact chunk ID.
+                scored_units = [
+                    (len(terms(str(it.get("text") or "")) & q_terms), ui, it)
+                    for ui, it in enumerate(cp_items)
+                    if isinstance(it, dict) and it.get("text")
+                ]
+                scored_units.sort(key=lambda t: (-t[0], t[1]))
+                best_unit = scored_units[0][2] if scored_units else None
+                if best_unit and best_unit.get("sources"):
+                    src_handle = self.codec.shorten(str(best_unit["sources"][0]))
+                if per_cp > 0:
+                    chosen_units: list[tuple[int, dict]] = []
+                    chars_used = 0
+                    for _sc, ui, it in scored_units:
+                        txt_u = " ".join(str(it["text"]).split())
+                        add_len = len(txt_u) + (2 if chosen_units else 0)
+                        if chosen_units and chars_used + add_len > per_cp:
+                            continue
+                        chosen_units.append((ui, it))
+                        chars_used += add_len
+                    chosen_units.sort(key=lambda pair: pair[0])
+                    content = "; ".join(" ".join(str(it["text"]).split()) for _, it in chosen_units)[:per_cp]
+            if src_handle is None and sources and isinstance(sources[0], str):
+                src_handle = self.codec.shorten(str(sources[0]))
+            if not content and per_cp > 0:
+                raw_content = " ".join(str(cp.get("content") or "").split())
+                content = (
+                    excerpt(raw_content, q_terms, per_cp)
+                    if len(raw_content) > per_cp and q_terms
+                    else raw_content[:per_cp]
+                )
             item: dict[str, object] = {
                 "stage": stage,
                 "label": str(cp.get("label") or "")[:64],
@@ -420,7 +450,7 @@ class QueryState:
                 item["time"] = meta["session_time"]
             if src_handle and (finalizing or per_cp > 0 or mode == "nav_verify"):
                 item["source"] = src_handle
-            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
             if packed and used + size > max_chars:
                 continue
             packed.append(((g, seq, doc, idx), item))
@@ -812,7 +842,26 @@ class QueryState:
                     else nullcontext()
                 ):
                     with provenance.capture() as captured:
-                        result, trace = agent._dispatch(cleaned)
+                        if (
+                            name == "recall"
+                            and args.get("view") == "catalog"
+                            and self.checkpoint_mode in ("off", "final")
+                            and hasattr(agent.memory, "recall")
+                        ):
+                            recall_schema = next(
+                                (s for s in agent.schemas if s["function"]["name"] == "recall"),
+                                None,
+                            )
+                            if recall_schema is not None:
+                                val_err = validate_tool_args("recall", recall_schema, args)
+                                if val_err:
+                                    raise ValueError(val_err.removeprefix("[error] "))
+                            result = agent.memory.recall(
+                                **args, include_checkpoints=False
+                            )
+                            trace = ToolCallTrace(name, json.dumps(args, ensure_ascii=False)[:120], result[:120], 0, None)
+                        else:
+                            result, trace = agent._dispatch(cleaned)
                     if captured.ids or captured.spans:
                         observation = captured
                 if (
@@ -1442,8 +1491,10 @@ def _run_focus(agent, question, budget):
                     or evidence_converged
                 )
                 review = not final and state.ready_to_review()
-                if final or review:
+                if final:
                     state.prepare_review(final=True)
+                elif review:
+                    state.prepare_review(final=False)
                 else:
                     state.reviewing.clear()
                     state.finalizing = False

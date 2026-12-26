@@ -37,7 +37,12 @@ CHECKPOINT_PROMPT = (
     "Decide whether to SAVE a durable checkpoint bookmark covering the current accumulated span.\n"
     "Rules:\n"
     '- Output ONLY a JSON object: {"save": true|false, "label": "3-8 word topic or stage", '
-    '"summary": "concise factual digest of this span", "rolling": "compact updated state to carry forward"}.\n'
+    '"summary": "concise factual digest of this span", '
+    '"items": [{"text": "one self-contained fact/change/rule with party attribution", "sources": ["S..."]}], '
+    '"rolling": "compact updated state to carry forward"}.\n'
+    "- For `items`, copy chunk IDs ONLY from the `[chunk:S...]` headers present in `new_text` "
+    "(never invent IDs); put each distinct topic, decision, update, or durable user requirement "
+    "in its own item linked to the exact chunk(s) where it appears.\n"
     "- Set `save` to true when a clear topic/stage/state transition completes, substantial concrete "
     "information has accumulated, or `must_save` is true. Otherwise set `save` to false and carry "
     "key facts forward in `rolling`.\n"
@@ -340,18 +345,45 @@ def _model_fingerprint(graph, explicit: str | None) -> str | None:
     return str(model)[:120] if isinstance(model, str) and model else None
 
 
+def _parse_checkpoint_items(raw_items, allowed_sources: set[str]) -> list[dict]:
+    """Validate structured checkpoint semantic units against chunk IDs in the span."""
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict] = []
+    for entry in raw_items[:16]:
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("text") or "").strip()[:360]
+        if not text:
+            continue
+        raw_srcs = entry.get("sources")
+        srcs = (
+            [str(s).strip() for s in raw_srcs if isinstance(s, str) and str(s).strip() in allowed_sources]
+            if isinstance(raw_srcs, list)
+            else []
+        )
+        out.append({"text": text, "sources": list(dict.fromkeys(srcs))[:4]})
+    return out
+
+
 def _parse_checkpoint_reply(
     parsed: dict,
     *,
     fallback_label: str,
     fallback_summary: str,
     prev_rolling: str,
-) -> tuple[bool, str, str, str]:
+    allowed_sources: set[str] | None = None,
+) -> tuple[bool, str, str, str, list[dict]]:
     save = bool(parsed.get("save"))
     label = str(parsed.get("label") or "").strip()[:80] or fallback_label
-    summary = str(parsed.get("summary") or "").strip() or fallback_summary
+    items = _parse_checkpoint_items(parsed.get("items"), allowed_sources or set())
+    summary = str(parsed.get("summary") or "").strip()
+    if not summary and items:
+        summary = "; ".join(it["text"] for it in items)
+    if not summary:
+        summary = fallback_summary
     rolling = str(parsed.get("rolling") or "").strip() or summary or prev_rolling
-    return save, label, summary, rolling[:2000]
+    return save, label, summary, rolling[:2000], items
 
 
 def _doc_chunks(store, universe: str, doc: str) -> list[tuple[str, str]]:
@@ -430,20 +462,23 @@ def build_checkpoints(
         pending_sources: list[str] = []
         pending_chars = 0
         pending_preview = ""
-        saved: list[tuple[str, str, str, list[str]]] = []
+        pending_items: list[dict] = []
+        saved: list[tuple[str, str, str, list[str], list[dict]]] = []
         for bi, batch in enumerate(batches):
             b_sources = [sid for sid, _ in batch]
-            b_text = "\n\n".join(body for _, body in batch)
+            b_text = "\n\n".join(f"[chunk:{sid}]\n{body}" for sid, body in batch)
             pending_sources.extend(b_sources)
-            pending_chars += len(b_text)
+            pending_chars += sum(len(body) for _, body in batch)
             if not pending_preview:
-                pending_preview = " ".join(b_text.split())[:240]
+                pending_preview = " ".join(batch[0][1].split())[:240]
             is_last = bi == len(batches) - 1
             must_save = is_last or pending_chars >= max_span
             fallback_label = f"{doc} part {len(saved) + 1}"[:80]
             fallback_summary = pending_preview or fallback_label
             should_save = must_save
             label, summary = fallback_label, fallback_summary
+            batch_items: list[dict] = []
+            allowed_src_set = set(pending_sources)
             if graph.writer.llm:
                 payload = json.dumps(
                     {
@@ -452,7 +487,7 @@ def build_checkpoints(
                         "span_sources": pending_sources,
                         "span_chars": pending_chars,
                         "must_save": must_save,
-                        "new_text": b_text[:batch_limit],
+                        "new_text": b_text[: batch_limit + len(batch) * 48],
                     },
                     ensure_ascii=False,
                 )
@@ -463,11 +498,12 @@ def build_checkpoints(
                         with request_scope(graph.budget):
                             parsed = graph.writer.ask(CHECKPOINT_PROMPT, payload)
                         if isinstance(parsed, dict):
-                            decided, label, summary, rolling = _parse_checkpoint_reply(
+                            decided, label, summary, rolling, batch_items = _parse_checkpoint_reply(
                                 parsed,
                                 fallback_label=fallback_label,
                                 fallback_summary=fallback_summary,
                                 prev_rolling=rolling,
+                                allowed_sources=allowed_src_set,
                             )
                             should_save = decided or must_save
                             break
@@ -480,9 +516,14 @@ def build_checkpoints(
                         )
             else:
                 rolling = fallback_summary
+            if batch_items:
+                pending_items.extend(batch_items)
             if should_save:
-                saved.append((uid("CK"), label, summary, list(pending_sources)))
+                saved.append(
+                    (uid("CK"), label, summary, list(pending_sources), list(pending_items))
+                )
                 pending_sources.clear()
+                pending_items.clear()
                 pending_chars = 0
                 pending_preview = ""
         with graph.lock, graph.store.write() as db:
@@ -500,10 +541,11 @@ def build_checkpoints(
                     stale_ids.append(cid)
             for cid in stale_ids:
                 db.execute("DELETE FROM summaries WHERE id=?", (cid,))
-            for cid, label, summary, sources in saved:
-                covers_json = json.dumps(
-                    {"doc": doc, "sources": sources}, ensure_ascii=False
-                )
+            for cid, label, summary, sources, cp_items in saved:
+                covers_payload: dict = {"doc": doc, "sources": sources}
+                if cp_items:
+                    covers_payload["items"] = cp_items
+                covers_json = json.dumps(covers_payload, ensure_ascii=False)
                 db.execute(
                     "INSERT INTO summaries("
                     "id, universe, center, scope, level, label, content, covers_json, model_fp, dirty"
@@ -541,11 +583,14 @@ def list_checkpoints(
         if doc is not None and entry_doc != doc:
             continue
         sources = meta.get("sources", []) if isinstance(meta, dict) else []
+        raw_items = meta.get("items", []) if isinstance(meta, dict) else []
+        items = [it for it in raw_items if isinstance(it, dict) and it.get("text")] if isinstance(raw_items, list) else []
         out.append(
             {
                 "id": cid,
                 "doc": entry_doc,
                 "sources": list(sources) if isinstance(sources, list) else [],
+                "items": items,
                 "label": label,
                 "content": content,
                 "model_fp": model_fp,

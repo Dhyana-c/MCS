@@ -31,8 +31,10 @@ def excerpt(text, keywords, limit=140):
     """An extract, never a generated assertion. Prefer qualifications and query terms."""
     if len(text) <= limit:
         return text
-    # Bound ranking work even for large documents.
-    spans = re.split(r"(?<=[。！？\n])", text[:16000])
+    # Bound ranking work even for large documents; split both CJK and Latin sentences.
+    spans = [s for s in re.split(r"(?<=[。！？.!?\n])\s*", text[:16000]) if s]
+    if not spans:
+        return text[:limit] + "…"
     best = max(spans, key=lambda s: (bool(EXCEPTION.search(s)), len(terms(s) & keywords)))
     start = text.find(best)
     if len(best) > limit and (match := EXCEPTION.search(best)):

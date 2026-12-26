@@ -322,6 +322,7 @@ def format_catalog(
     order: str = "asc",
     offset: int = 0,
     limit: int = 20,
+    include_checkpoints: bool = True,
 ) -> tuple[str, list[str]]:
     """Render ordered document overview with optional derived checkpoints."""
     entries = catalog_summary(store, universe)
@@ -338,9 +339,10 @@ def format_catalog(
         "omit doc with query='<topic>' (or speaker='<role>') to scan all docs in order, or pass doc='<doc_seq>']"
     ]
     checkpoints_by_doc: dict[str, list[dict]] = {}
-    for cp in list_checkpoints(store, universe=universe):
-        if cp.get("doc"):
-            checkpoints_by_doc.setdefault(cp["doc"], []).append(cp)
+    if include_checkpoints:
+        for cp in list_checkpoints(store, universe=universe):
+            if cp.get("doc"):
+                checkpoints_by_doc.setdefault(cp["doc"], []).append(cp)
     obs_ids: list[str] = []
     for item in page:
         first = store.rows(

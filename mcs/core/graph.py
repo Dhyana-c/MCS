@@ -39,6 +39,7 @@ from .ranking import (
     rerank_graph_sources,
 )
 from .revisions import Revisions
+from .rules import build_rules, list_rules, match_rules
 from .summaries import (
     build_checkpoints,
     build_hub_summaries,
@@ -833,6 +834,52 @@ class Graph:
         """Return persisted derived ``checkpoint`` summaries."""
         return list_checkpoints(self.store, universe=universe, doc=doc)
 
+    def build_rules(
+        self,
+        *,
+        universe=REALITY,
+        source_filter=None,
+        trusted_sources=None,
+        prefilter=True,
+        max_facts=2000,
+        batch_size=25,
+        model_fp=None,
+    ):
+        """Build derived standing user rules inside ``summaries(scope='rule')``."""
+        return build_rules(
+            self,
+            universe=universe,
+            source_filter=source_filter,
+            trusted_sources=trusted_sources,
+            prefilter=prefilter,
+            max_facts=max_facts,
+            batch_size=batch_size,
+            model_fp=model_fp,
+        )
+
+    def rules(self, *, universe=REALITY, include_inactive=False):
+        """Return persisted verified ``summaries(scope='rule')`` rows."""
+        return list_rules(self.store, universe=universe, include_inactive=include_inactive)
+
+    def match_rules(
+        self,
+        question,
+        *,
+        universe=REALITY,
+        max_items=6,
+        max_bytes=1800,
+        min_cosine=0.42,
+    ):
+        """Retrieve applicable active standing user rules without an extra LLM call."""
+        return match_rules(
+            self,
+            question,
+            universe=universe,
+            max_items=max_items,
+            max_bytes=max_bytes,
+            min_cosine=min_cosine,
+        )
+
     def frame_for(self, source_id):
         """Return persisted context frame dict for one chunk, or None."""
         frame = frame_for_source(self.store, source_id)
@@ -1061,6 +1108,7 @@ class Graph:
         speaker=None,
         query=None,
         view="chunks",
+        include_checkpoints=True,
     ):
         limit, offset = bounds(limit, offset)
         if order is None:
@@ -1069,7 +1117,12 @@ class Graph:
             direction = "asc" if str(order).lower() == "asc" else "desc"
         if view == "catalog":
             text, obs_ids = format_catalog(
-                self.store, universe=universe, order=direction, offset=offset, limit=limit
+                self.store,
+                universe=universe,
+                order=direction,
+                offset=offset,
+                limit=limit,
+                include_checkpoints=include_checkpoints,
             )
             provenance.observed(obs_ids)
             return text

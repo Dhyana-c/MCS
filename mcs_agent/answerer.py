@@ -14,6 +14,7 @@ __all__ = [
     "AnswerInput",
     "AnswerResult",
     "Answerer",
+    "GraphPreferenceProvider",
     "PreferenceProvider",
     "build_answer_messages",
     "format_context_messages",
@@ -81,6 +82,33 @@ class Answerer(Protocol):
 
 
 PreferenceProvider = Callable[[str], Sequence[str]]
+
+
+class GraphPreferenceProvider:
+    """Retrieve active standing user rules from ``summaries(scope='rule')``."""
+
+    def __init__(
+        self,
+        graph,
+        *,
+        max_items: int = 6,
+        max_bytes: int = 1800,
+        min_cosine: float = 0.48,
+    ) -> None:
+        self.graph = graph
+        self.max_items = max_items
+        self.max_bytes = max_bytes
+        self.min_cosine = min_cosine
+
+    def __call__(self, question: str) -> Sequence[str]:
+        if not hasattr(self.graph, "match_rules"):
+            return ()
+        return self.graph.match_rules(
+            question,
+            max_items=self.max_items,
+            max_bytes=self.max_bytes,
+            min_cosine=self.min_cosine,
+        )
 
 
 def build_answer_messages(
