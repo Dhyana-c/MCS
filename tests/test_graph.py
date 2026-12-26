@@ -12,6 +12,7 @@ from mcs.core.ingest import interval
 from mcs.core.request_budget import BudgetError, RequestBudget, TooLarge, guard, request_scope
 from mcs.stores.graph_store import REALITY
 from mcs_agent import create_agent
+from mcs_agent.graph_tools import build_native_tools
 from tests.graph_helpers import action, company, counter, provider
 
 
@@ -710,3 +711,45 @@ def test_compact_round_retries_once_on_malformed_json():
     assert calls == 2
     assert len(plans) == 1
     g.shutdown()
+
+
+def test_associate_accepts_optional_query_ranking():
+    g = Graph(":memory:")
+    try:
+        r = g.ingest(
+            "Alice works on Alpha. Alice loves hiking.",
+            data={
+                "entities": [
+                    {"id": "a", "name": "Alice", "quote": "Alice"},
+                    {"id": "p", "name": "Alpha", "quote": "Alpha"},
+                ],
+                "facts": [
+                    {"text": "Alice works on Alpha.", "refs": ["a", "p"], "quote": "Alice works on Alpha."},
+                    {"text": "Alice loves hiking.", "refs": ["a"], "quote": "Alice loves hiking."},
+                ],
+                "events": [],
+            },
+        )
+        alice = r["entities"]["a"]
+        seen = []
+
+        def fake_order(rows, goal, focus):
+            seen.append((goal, focus, len(rows)))
+            return list(reversed(rows))
+
+        g.index.order_neighbors = fake_order
+        with g.query_scope("original goal", "old focus"):
+            g.associate(alice, query="hiking")
+            g.associate(alice)
+            g.associate(alice, query="hiking", complete=True)
+        assert seen[0][:2] == ("original goal", "hiking")
+        assert seen[1][:2] == ("original goal", "old focus")
+        assert len(seen) == 2
+
+        g.associate(alice, limit=1, offset=0, query="Alpha")
+        assert seen[2][:2] == ("Alpha", "Alpha")
+
+        specs, _, _ = build_native_tools()
+        assert "query" in specs["associate"].schema["function"]["parameters"]["properties"]
+    finally:
+        g.shutdown()

@@ -197,6 +197,22 @@ class Store:
                 CREATE INDEX IF NOT EXISTS revision_by_object ON revision_objects(obj);
                 CREATE INDEX IF NOT EXISTS revision_target ON revisions(target);
                 CREATE TABLE IF NOT EXISTS redirects(old TEXT PRIMARY KEY, current TEXT);
+                CREATE TABLE IF NOT EXISTS summaries(
+                    id TEXT PRIMARY KEY,
+                    universe TEXT NOT NULL,
+                    center TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                    level INTEGER NOT NULL DEFAULT 2,
+                    label TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    dirty INTEGER NOT NULL DEFAULT 0,
+                    updated TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS summaries_by_center ON summaries(center);
+                CREATE TABLE IF NOT EXISTS summary_members(
+                    summary TEXT NOT NULL REFERENCES summaries(id) ON DELETE CASCADE,
+                    member TEXT NOT NULL,
+                    PRIMARY KEY(summary, member)
+                );
                 CREATE VIEW IF NOT EXISTS active_events AS
                     SELECT * FROM events WHERE id NOT IN (SELECT old FROM redirects);
             """)

@@ -33,7 +33,9 @@ ANSWER_SYSTEM_PROMPT = (
     "their sources and ask the user to clarify rather than forcing a definitive choice.\n"
     "- Keep negations, scopes, actors, dates, and exceptions accurate. Stable general knowledge "
     "or calendar arithmetic may be used if clearly labeled as inference; never fabricate "
-    "unrecorded personal facts. If evidence is insufficient, state plainly what is missing.\n"
+    "unrecorded personal facts. If the context lacks evidence for the specific event, date, words, "
+    "or detail asked about, abstain plainly on that requested item first—do not substitute related "
+    "neighbor facts, other topics, or assistant-generated general advice as the answer.\n"
     "- Preserve supported citations such as [R1] from the context, and reply in the language of "
     "the user's question."
 )

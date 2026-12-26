@@ -10,8 +10,8 @@ from mcs_agent.tools import ToolsetConfig, ToolSpec
 
 _PROMPT_BASE = "Investigate rigorously: gather leads, follow graph links, verify original sources, check every part of the question before answering."
 _PROMPT_HINTS = {
-    "search": "- search: find entity/fact/event/chunk leads; then read originals instead of looping searches.",
-    "associate": "- associate: expand one center's direct 1-hop links when relations are missing (complete=true only for raw unfolded links).",
+    "search": "- search: find graph leads (entities/facts/events/chunks; offset/limit).",
+    "associate": "- associate: inspect E/F/G links and context (query ranks hubs; complete=true raw).",
     "reason": "- reason: check directed paths between two nodes (leads only; never infer semantics from reachability).",
     "events_for": "- events_for: sample an entity's original events (random sample; never proves absence/completeness).",
     "timeline": "- timeline: filter events by occurrence date and participants.",
@@ -60,6 +60,7 @@ HOST_PARAM_DESCRIPTIONS: dict[str, dict[str, str]] = {
     },
     "associate": {
         "seed_id": "entity E... or fact F... ID (use read_source for S..., events_for/timeline for T...)",
+        "query": "optional focus text to rank visible neighbors on large hubs",
         "complete": "set true only when raw unfolded participation is explicitly required",
     },
     "reason": {
@@ -249,9 +250,10 @@ def _base_native_specs(
             name="associate",
             schema=_schema(
                 "associate",
-                "Expand 1-hop links of an E.../F... ID (use read_source for S...). complete=true only for raw unfolded links.",
+                "Inspect E/F/G links and context (optional query ranks hubs; complete=true raw).",
                 {
                     "seed_id": {"type": "string"},
+                    "query": {"type": "string"},
                     "complete": {"type": "boolean"},
                 },
                 required=("seed_id",),

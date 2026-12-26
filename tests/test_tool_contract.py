@@ -45,7 +45,7 @@ def test_native_tool_sets_and_defaults():
 def test_associate_keeps_full_one_hop_without_paging_and_hides_universe():
     specs, _, _ = build_native_tools(allow_learn=True, allow_revise=True)
     assoc_props = specs["associate"].schema["function"]["parameters"]["properties"]
-    assert set(assoc_props) == {"seed_id", "complete"}
+    assert set(assoc_props) == {"seed_id", "query", "complete"}
     for name, spec in specs.items():
         props = spec.schema["function"]["parameters"]["properties"]
         assert "universe" not in props, name

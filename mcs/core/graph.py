@@ -21,6 +21,12 @@ from .index import Index, resolve_embedding
 from .ingest import InvalidObject, Writer, ranges
 from .ranking import STOPWORDS
 from .revisions import Revisions
+from .summaries import (
+    build_hub_summaries,
+    expand_summary_group,
+    hub_summary_rows,
+    order_summary_groups,
+)
 
 logger = logging.getLogger(__name__)
 query_context = ContextVar("query_context", default=("", ""))
@@ -756,17 +762,114 @@ class Graph:
             lines, offset, limit
         )
 
-    def associate(self, seed_id, limit=None, offset=0, complete=False):
+    def summarize_hubs(
+        self,
+        centers=None,
+        *,
+        target_k=14,
+        max_group=24,
+        min_group=4,
+        min_facts=12,
+    ):
+        """Build derived L2 G->F summary groups for oversized hub entities."""
+        return build_hub_summaries(
+            self,
+            centers,
+            target_k=target_k,
+            max_group=max_group,
+            min_group=min_group,
+            min_facts=min_facts,
+        )
+
+    def associate(self, seed_id, limit=None, offset=0, complete=False, query=None):
         goal, focus = query_context.get()
         seed_id = self.resolve_id(seed_id)
+        focus_query = query.strip() if isinstance(query, str) and query.strip() else ""
+        if seed_id.startswith("G"):
+            with self.lock:
+                summary, rows = expand_summary_group(self.store, seed_id)
+                rank_goal = goal or focus_query
+                rank_focus = focus_query or focus
+                if rank_goal:
+                    rows = self.index.order_neighbors(rows, rank_goal, rank_focus)
+                header = (
+                    f"[id:{summary['id']}] summary(center={summary['center']}) "
+                    f"{summary['label']}: {summary['content']}"
+                )
+                lines = (header, *(display(r) + self._identity(r["id"]) for r in rows))
+                provenance.neighborhood([summary["id"], *(r["id"] for r in rows)], lines)
+                return "\n".join(lines)
         # The agent always receives a single indivisible center and its whole
         # neighborhood. Explicit paging remains available to non-agent callers.
         if goal or (limit is None and not offset):
             with self.lock:
                 center = self.store.node(seed_id)
                 rows = self.store.outgoing(seed_id, -1, complete=complete)
+                if not complete and center["kind"] == "entity":
+                    groups = hub_summary_rows(self.store, seed_id)
+                    if groups:
+                        threshold = min(int(0.8 * self.view_bytes), self.index.hop_bytes)
+                        cost = (
+                            sum(
+                                len((display(r) + self._identity(r["id"])).encode()) + 1
+                                for r in [center, *rows]
+                            )
+                            - 1
+                        )
+                        if cost > threshold:
+                            rank_goal = goal or focus_query
+                            rank_focus = focus_query or focus
+                            if rank_goal:
+                                groups = order_summary_groups(
+                                    self.index, groups, rank_goal, rank_focus
+                                )
+                            head = display(center) + self._identity(center["id"])
+                            g_lines = [
+                                f"[id:{grp['id']}] summary ({grp['count']} facts) {grp['label']}: {grp['content']}"
+                                for grp in groups
+                            ]
+                            if focus_query:
+                                hint = (
+                                    "[L2 summary groups ranked by query + top matching facts; "
+                                    "call associate('G...') to expand any group, or complete=true for all raw links]"
+                                )
+                                base_bytes = sum(
+                                    len(line.encode()) + 1 for line in (head, *g_lines, hint)
+                                )
+                                remaining = self.view_bytes - base_bytes - 32
+                                top_facts = []
+                                f_lines = []
+                                if remaining > 0:
+                                    ranked = self.index.order_neighbors(rows, rank_goal, rank_focus)
+                                    for r in ranked[:5]:
+                                        line = display(r) + self._identity(r["id"])
+                                        size = len(line.encode()) + 1
+                                        if size > remaining:
+                                            break
+                                        top_facts.append(r)
+                                        f_lines.append(line)
+                                        remaining -= size
+                                extra = ("[top matching facts]", *f_lines) if f_lines else ()
+                                lines = (head, *g_lines, *extra, hint)
+                                ids = [
+                                    seed_id,
+                                    *(grp["id"] for grp in groups),
+                                    *(r["id"] for r in top_facts),
+                                ]
+                            else:
+                                hint = (
+                                    "[L2 summary groups for large hub; call associate('G...') to expand a group, "
+                                    "pass query='...' to focus, or complete=true for all raw links]"
+                                )
+                                lines = (head, *g_lines, hint)
+                                ids = [seed_id, *(grp["id"] for grp in groups)]
+                            provenance.neighborhood(ids, lines)
+                            return "\n".join(lines)
                 if not complete:
-                    rows = self.index.order_neighbors(rows, goal, focus)
+                    rank_goal = goal or focus_query
+                    rank_focus = focus_query or focus
+                    if rank_goal:
+                        rows = self.index.order_neighbors(rows, rank_goal, rank_focus)
                 members = [center, *rows]
                 lines = tuple(display(row) + self._identity(row["id"]) for row in members)
                 pages = {}
@@ -783,7 +886,12 @@ class Graph:
                 provenance.neighborhood((r["id"] for r in members), lines, pages, heat)
                 return "\n".join(lines)
         limit, offset = bounds(20 if limit is None else limit, offset)
-        rows = self.store.outgoing(seed_id, limit + 1, offset, complete)
+        if focus_query and not complete:
+            all_rows = self.store.outgoing(seed_id, -1, complete=False)
+            ranked = self.index.order_neighbors(all_rows, focus_query, focus_query)
+            rows = ranked[offset : offset + limit + 1]
+        else:
+            rows = self.store.outgoing(seed_id, limit + 1, offset, complete)
         lines = []
         remaining = self.view_bytes - 64
         for row in rows:
