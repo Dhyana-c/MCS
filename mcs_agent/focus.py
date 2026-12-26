@@ -29,6 +29,8 @@ from mcs_agent.context import SessionContext, has_substantive_answer, strip_tool
 from mcs_agent.trace import ChatTrace, ContextEvent, ToolCallTrace
 
 logger = logging.getLogger(__name__)
+_SEG_TAG = re.compile(r"^\[seg:(\d+\.\d+)\]", re.M)
+_NEXT_OFFSET = re.compile(r"\[next offset=(\d+)\]")
 
 _POLICY = """
 Working material (JSON) lists executed calls.
@@ -178,6 +180,7 @@ class QueryState:
     attention: Attention = field(default_factory=Attention)
     cache: dict[str, str] = field(default_factory=dict)
     reviewing: list[str] = field(default_factory=list)
+    finalizing: bool = False
     presented: dict[str, int] = field(default_factory=dict)
     stalled: int = 0
     events: list[ContextEvent] = field(default_factory=list)
@@ -276,6 +279,8 @@ class QueryState:
                 }
                 self.attention.pending.pop(topic, None)
                 self.open_questions.pop(topic, None)
+                for ev_ref in refs:
+                    self.attention.mark_ref_state(ev_ref, "consolidated")
                 self.events.append(ContextEvent("conclude", detail=topic))
             else:
                 self.events.append(ContextEvent("invalid_conclusion"))
@@ -459,6 +464,46 @@ class QueryState:
                         result, trace = agent._dispatch(cleaned)
                     if captured.ids or captured.spans:
                         observation = captured
+                if (
+                    name == "recall"
+                    and args.get("view") == "segments"
+                    and not result.startswith("[error]")
+                ):
+                    skipped = 0
+                    seg_keys = _SEG_TAG.findall(result)
+                    hops = 0
+                    while seg_keys and all(k in self.attention.seen_segment_keys for k in seg_keys):
+                        skipped += len(seg_keys)
+                        nxt = _NEXT_OFFSET.search(result)
+                        if not nxt or hops >= 4:
+                            result = (
+                                f"[all matching segments already seen ({skipped} duplicate segments skipped); "
+                                "try another doc, omit doc with query='<topic>', or call read_source('seg:X.Y')]"
+                            )
+                            seg_keys = []
+                            self.events.append(ContextEvent("duplicate_segments", detail=str(skipped)))
+                            break
+                        hops += 1
+                        args["offset"] = int(nxt.group(1))
+                        hop_call = {
+                            **call,
+                            "function": {**fn, "arguments": json.dumps(args, ensure_ascii=False)},
+                        }
+                        with (
+                            scope(self.attention.question, self.queries.get(self.focus, self.focus))
+                            if scope
+                            else nullcontext()
+                        ):
+                            with provenance.capture() as captured:
+                                result, trace = agent._dispatch(hop_call)
+                            if captured.ids or captured.spans:
+                                observation = captured
+                        seg_keys = _SEG_TAG.findall(result)
+                    if seg_keys:
+                        self.attention.seen_segment_keys.update(seg_keys)
+                        if skipped:
+                            result = f"[auto-advanced past {skipped} duplicate segments]\n" + result
+                            self.events.append(ContextEvent("auto_advance", detail=str(skipped)))
             if trace:
                 traces.append(trace)
             label = name + " " + json.dumps(args, ensure_ascii=False, sort_keys=True)[:160]
@@ -517,8 +562,11 @@ class QueryState:
                         ref,
                         doc_meta,
                         is_read=(name == "read_source"),
-                        is_scanned=(name == "recall"),
+                        is_scanned=(name == "recall" and args.get("view") != "catalog"),
+                        is_discovered=(name == "recall" and args.get("view") == "catalog"),
                     )
+                elif name == "read_source":
+                    self.attention.mark_ref_state(ref, "read")
             if s_ids and hasattr(agent.memory, "frames_for"):
                 try:
                     found_frames = agent.memory.frames_for(s_ids[:12])
@@ -603,6 +651,7 @@ class QueryState:
         # Revisit earlier sources before combining distinct documents. Keep their
         # original R handles so that citations still resolve to the entire text.
         self.reviewing.clear()
+        self.finalizing = bool(final)
         refs = list(dict.fromkeys(self.cache.values()))
         if len(refs) < 2:
             return
@@ -796,11 +845,31 @@ class QueryState:
                 break
         active_frame = self.attention.frame_summary() if limit >= 512 else None
         coverage = self.attention.coverage_summary() if limit >= 1024 else None
+        lanes: dict[str, list[str]] = {}
+        if (self.reviewing or self.finalizing) and items:
+            for item in items:
+                iref = item["ref"]
+                src = item["source"]
+                txt = item["text"]
+                if src.startswith("read_source "):
+                    if "User:" in txt or "| User |" in txt:
+                        lanes.setdefault("user_originals", []).append(iref)
+                    elif "Assistant:" in txt or "| Assistant |" in txt:
+                        lanes.setdefault("assistant_originals", []).append(iref)
+                    else:
+                        lanes.setdefault("user_originals", []).append(iref)
+                elif src.startswith("associate ") and "[id:G" in txt:
+                    lanes.setdefault("summaries", []).append(iref)
+                elif src.startswith("recall ") or "source preview" in txt:
+                    lanes.setdefault("previews", []).append(iref)
+                else:
+                    lanes.setdefault("graph_facts", []).append(iref)
         return json.dumps(
             {
                 "focus": self.focus,
                 **({"frame": active_frame} if active_frame else {}),
                 **({"coverage": coverage} if coverage else {}),
+                **({"evidence_lanes": lanes} if lanes else {}),
                 **node,
                 "progress": self.notes.get(self.focus, ""),
                 **(
@@ -927,6 +996,7 @@ def _run_focus(agent, question, budget):
                     state.prepare_review(final=True)
                 else:
                     state.reviewing.clear()
+                    state.finalizing = False
                 tools = [] if final else schemas
                 recovering = not final and state.stalled == 2
                 if recovering:

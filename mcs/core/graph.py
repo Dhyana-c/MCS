@@ -22,6 +22,7 @@ from .catalog import (
     doc_seq_for_sources,
     format_catalog,
     format_segments,
+    read_segment,
 )
 from .errors import MemoryShuttingDown
 from .frames import build_document_frames, format_frame_tag, frame_for_source, frames_for_sources
@@ -1078,6 +1079,14 @@ class Graph:
         self, node_id, offset=0, limit=5, *, scope=None, before=100, after=100, start=0
     ):
         limit, offset = bounds(limit, offset)
+        if node_id.startswith(("seg:", "GSEG")):
+            try:
+                text, first_src = read_segment(self.store, node_id)
+            except KeyError:
+                return f"[error] read_source: segment {node_id!r} not found"
+            if first_src:
+                provenance.observed([first_src])
+            return text
         if scope != "lineage" and node_id.startswith(("E", "F")):
             node_id = self.resolve_id(node_id)
         provenance.source_target(node_id)

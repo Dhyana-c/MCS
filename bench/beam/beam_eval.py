@@ -26,8 +26,10 @@ from mcs.core.bulk import SPEAKER_BIND
 from mcs.core.checkpoint import read, write
 from mcs.core.graph import CHECK, Graph
 from mcs.core.ingest import EXTRACT, RESOLVE, ranges
-from mcs.core.request_budget import BudgetError, TooLarge
+from mcs.core.llms import bounded_chat
+from mcs.core.request_budget import BudgetError, TooLarge, request_scope
 from mcs.core.supplement import REPAIR
+from mcs_agent.answerer import AnswerResult, build_answer_messages
 from mcs_agent.graph_tools import DEFAULT_NATIVE_READ_TOOLS
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.tools import ToolsetConfig
@@ -323,6 +325,7 @@ def _make_model(
     *,
     resume: bool = False,
     temperature: float | None = None,
+    thinking: str = "disabled",
 ) -> BeamCappedModel:
     return BeamCappedModel(
         SimpleNamespace(
@@ -332,6 +335,7 @@ def _make_model(
             cap=cap,
             window=window,
             temperature=temperature,
+            thinking=thinking,
         ),
         resume=resume,
     )
@@ -554,6 +558,31 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
     budget = RequestBudget(window=args.window, strict=False, output=4096)
     questions = _select_questions(conv, args.max_questions)
     read_tools = ToolsetConfig(enabled=list(DEFAULT_NATIVE_READ_TOOLS))
+    answerer_fn = None
+    ans_model = None
+    if answer_model != args.model or answer_thinking:
+        ans_window = max(args.window, 60000 if answer_thinking else args.window)
+        ans_output = 16384 if answer_thinking else 4096
+        ans_budget = RequestBudget(window=ans_window, strict=False, output=ans_output)
+        ans_temp = None if answer_thinking and temperature is None else temperature
+        ans_model = _make_model(
+            folder / "answerer_usage",
+            answer_model,
+            args.base_url,
+            getattr(args, "answer_cap", 2_000_000),
+            ans_window,
+            resume=args.resume,
+            temperature=ans_temp,
+            thinking="enabled" if answer_thinking else "disabled",
+        )
+
+        def answerer_fn(payload):
+            msgs = build_answer_messages(payload)
+            with request_scope(ans_budget):
+                res = bounded_chat(ans_model, msgs, [], ans_budget)
+            return AnswerResult(text=(res.content or "").strip(), trace=res.trace)
+
+        answerer_fn.manages_budget = True
 
     def solve(q: dict[str, Any]) -> dict[str, Any]:
         out_file = folder / f"{q['id']}.json"
@@ -571,6 +600,7 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
                 tools=read_tools,
                 request_budget=budget,
                 max_turns=args.max_turns,
+                answerer=answerer_fn,
                 on_trace=traces.append,
             )
             reply = agent.chat(q["question"])
@@ -578,6 +608,10 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
             g.shutdown()
         tr = traces[0] if traces else None
         tok = sum(_usage_tokens(c.token_usage) for c in (tr.llm_calls if tr else []))
+        reason_tok = sum(
+            int(getattr(c.token_usage, "reasoning_tokens", 0) or 0)
+            for c in (tr.llm_calls if tr else [])
+        )
         tools = [t.tool_name for t in (tr.tool_calls if tr else [])]
         rec = {
             "id": q["id"],
@@ -585,6 +619,7 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
             "question": q["question"],
             "reply": reply,
             "tokens": tok,
+            "reasoning_tokens": reason_tok,
             "seconds": round(time.monotonic() - t0, 2),
             "termination": tr.termination if tr else "error",
             "tools": tools,
@@ -614,6 +649,7 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
         "avg_seconds": round(sum(r["seconds"] for r in rows) / max(1, len(rows)), 2),
         "wall_seconds": round(time.monotonic() - t_start, 2),
         "usage": dict(model.counts),
+        **({"answerer_usage": dict(ans_model.counts)} if ans_model is not None else {}),
         "tool_counts": dict(tool_counts),
         "terminations": dict(Counter(r["termination"] for r in rows)),
         "vector_errors": meter.errors,
@@ -1037,6 +1073,7 @@ def main():
     p.add_argument("--judge-temperature", type=float, default=0.0)
     p.add_argument("--answer-model", default=None)
     p.add_argument("--answer-thinking", action="store_true")
+    p.add_argument("--answer-cap", type=int, default=2_000_000)
     p.add_argument("--build-cap", type=int, default=5_000_000)
     p.add_argument("--qa-cap", type=int, default=3_500_000)
     p.add_argument("--fc-cap", type=int, default=6_000_000)

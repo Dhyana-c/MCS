@@ -17,8 +17,11 @@ from bench.beam.beam_eval import (
     format_turn_line,
     load_conversation,
     run_judge,
+    run_mcs_qa,
 )
+from mcs import Graph, RequestBudget
 from mcs.core.checkpoint import write
+from mcs.core.llms import AgentLLMInterface, AssistantMessage, LLMCallTrace, TokenUsage
 
 
 def test_format_turn_and_all_ten_references():
@@ -151,6 +154,83 @@ def test_run_judge_blinding_truncation_and_resume(tmp_path: Path, monkeypatch):
     conv["questions"][0]["rubric"] = ["updated rub"]
     run_judge(conv, {"mcs": mcs_dir, "rag": rag_dir}, judge_dir, args)
     assert len(seen) == 1
+
+
+def test_run_mcs_qa_wires_answer_thinking_flag(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "g.db"
+    g = Graph(db_path, budget=RequestBudget(strict=False))
+    g.shutdown()
+    created_models = []
+
+    class FakeModel(AgentLLMInterface):
+        def __init__(self, kw):
+            self.kw = kw
+            self.counts = {"charged": 0, "query_calls": 0}
+            self.manages_budget = True
+            self.calls = 0
+
+        def prepare_payload(self, messages, tools):
+            return {"messages": messages, **({"tools": tools} if tools else {})}
+
+        def chat(self, messages, tools):
+            self.calls += 1
+            return AssistantMessage(
+                content="final answer",
+                tool_calls=[],
+                trace=LLMCallTrace(
+                    model="m",
+                    latency_ms=1.0,
+                    token_usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+                    timestamp=0.0,
+                    request_summary=[],
+                    response_summary="final answer",
+                    tool_call_names=[],
+                ),
+            )
+
+    def fake_make_model(*a, **kw):
+        m = FakeModel(kw)
+        created_models.append(m)
+        return m
+
+    monkeypatch.setattr("bench.beam.beam_eval._make_model", fake_make_model)
+    monkeypatch.setattr(
+        "bench.beam.beam_eval._healthcheck_meter",
+        lambda: SimpleNamespace(errors=0, fingerprint="fake:v1:4"),
+    )
+    conv = {
+        "conversation_id": "c1",
+        "sessions": [("s1", "hello")],
+        "questions": [
+            {
+                "id": "q-00",
+                "ability": "information_extraction",
+                "question": "Q?",
+                "reference": "r",
+                "rubric": ["rub"],
+            }
+        ],
+    }
+    args = SimpleNamespace(
+        model="flash",
+        base_url="http://localhost",
+        window=50000,
+        max_turns=2,
+        qa_cap=100000,
+        answer_cap=100000,
+        answer_model="flash",
+        answer_thinking=True,
+        temperature=0.0,
+        max_questions=None,
+        qa_workers=1,
+        resume=False,
+    )
+    run_mcs_qa(conv, db_path, tmp_path / "mcs_qa", args)
+    # Two distinct model instances: searcher (disabled) and answerer (enabled, actually invoked).
+    assert len(created_models) == 2
+    assert created_models[0].kw.get("thinking", "disabled") == "disabled"
+    assert created_models[1].kw["thinking"] == "enabled"
+    assert created_models[1].calls == 1
 
 
 def test_load_beam_parquet_without_external_dataset(tmp_path):

@@ -522,6 +522,51 @@ def format_catalog(
     return "\n".join(lines), obs_ids
 
 
+def read_segment(store, seg_ref: str, *, universe: str = REALITY) -> tuple[str, str | None]:
+    """Return full unbroken utterance/paragraph text for ``seg:DOC.SEG`` or ``GSEG...``."""
+    if not store.has_table("source_segments"):
+        raise KeyError(seg_ref)
+    ref = str(seg_ref).strip()
+    if ref.startswith("seg:"):
+        ref = ref[4:]
+    if "." in ref:
+        left, right = ref.split(".", 1)
+        if left.isdigit() and right.isdigit():
+            found = store.rows(
+                """SELECT doc, doc_seq, seg_seq, speaker, turn_id, char_start, char_end,
+                          first_source, session_time, time_mode
+                   FROM source_segments
+                   WHERE universe=? AND doc_seq=? AND seg_seq=?""",
+                universe,
+                int(left),
+                int(right),
+            )
+        else:
+            found = []
+    else:
+        found = store.rows(
+            """SELECT doc, doc_seq, seg_seq, speaker, turn_id, char_start, char_end,
+                      first_source, session_time, time_mode
+               FROM source_segments WHERE id=?""",
+            ref,
+        )
+    if not found:
+        raise KeyError(seg_ref)
+    doc, doc_seq, seg_seq, spk, turn_id, cs, ce, first_src, s_time, t_mode = found[0]
+    _oid, _title, full_text, _spans = _reconstruct_doc(store, universe, doc)
+    text = full_text[int(cs) : int(ce)].strip()
+    tags = []
+    if turn_id is not None:
+        tags.append(f"Turn {turn_id}")
+    if spk:
+        tags.append(spk)
+    if s_time and t_mode != "unknown":
+        tags.append(f"{t_mode}({s_time})")
+    tag_str = ("[" + " | ".join(tags) + "] ") if tags else ""
+    header = f"[seg:{doc_seq}.{seg_seq}] [id:{first_src}] {doc} {tag_str}\n"
+    return header + text, first_src
+
+
 def format_segments(
     store,
     *,

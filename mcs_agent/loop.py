@@ -433,7 +433,9 @@ class MemoryAgent:
             termination=termination,
         )
         try:
-            if self.request_budget is not None:
+            if self.request_budget is not None and not getattr(
+                self.answerer, "manages_budget", False
+            ):
                 with request_scope(self.request_budget) as ans_budget:
                     ans_budget.spent = max(ans_budget.spent, prior_spent)
                     out = self.answerer(payload)

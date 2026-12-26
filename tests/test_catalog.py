@@ -7,7 +7,11 @@ import json
 from mcs import Graph, RequestBudget
 from mcs.core.catalog import segment_document
 from mcs.core.provenance import capture
+from mcs_agent import MemoryAgent
 from mcs_agent.attention import Attention, compact_frame
+from mcs_agent.focus import QueryState
+from mcs_agent.graph_tools import DEFAULT_NATIVE_READ_TOOLS
+from mcs_agent.tools import ToolsetConfig
 from tests.graph_helpers import provider
 
 
@@ -151,15 +155,92 @@ def test_attention_coverage_ledger_and_compact_frame_doc_seq():
         {"S3": {"doc": "batch_2", "doc_seq": 2, "total_docs": 4}},
         is_scanned=True,
     )
+    att.record_doc_meta(
+        "R5",
+        {"S4": {"doc": "batch_4", "doc_seq": 4, "total_docs": 4}},
+        is_discovered=True,
+    )
     cov = att.coverage_summary()
+    # catalog discovery must NOT clear docs_unseen (no body text read/scanned yet).
     assert cov == {
         "docs_read": [1, 3],
         "docs_total": 4,
         "docs_scanned": [2],
+        "docs_discovered": [4],
         "docs_unseen": [4],
         "read_chunks": 2,
     }
+    att.mark_ref_state("R1", "consolidated")
+    assert att.coverage_summary()["consolidated_refs"] == 1
     assert json.dumps(cov)
+
+
+def test_read_source_seg_reads_full_cross_chunk_utterance_and_auto_advances(tmp_path):
+    db_path = tmp_path / "seg_auto.db"
+    g = Graph(
+        db_path,
+        llm=provider(lambda _p: {"content": json.dumps({"entities": [], "facts": [], "events": []})}),
+        budget=RequestBudget(strict=False),
+    )
+    try:
+        long_turn = (
+            "[Time Anchor: March-01-2024] [Turn 0] User: First utterance start "
+            + ("details " * 25)
+            + "END_MARKER_ONE.\n"
+            "[Turn 1] Assistant: Reply one.\n"
+            "[Turn 2] User: Second utterance about Patrick.\n"
+            "[Turn 3] Assistant: Reply two.\n"
+        )
+        g.ingest_document(long_turn, "chat_batch_1", chunk_chars=140)
+        g.build_catalog()
+
+        full = g.read_source("seg:1.1")
+        assert "First utterance start" in full and "END_MARKER_ONE." in full
+
+        agent = MemoryAgent(
+            g,
+            llm=provider(lambda _p: {"content": "ok"}),
+            tools=ToolsetConfig(enabled=list(DEFAULT_NATIVE_READ_TOOLS)),
+            request_budget=RequestBudget(window=50000, strict=False, output=4096),
+        )
+        state = QueryState()
+        traces = []
+        call1 = {
+            "id": "c1",
+            "function": {
+                "name": "recall",
+                "arguments": json.dumps({"view": "segments", "limit": 2, "offset": 0}),
+            },
+        }
+        state.execute(agent, call1, traces)
+        assert "[seg:1.1]" in state.records["R1"].text
+        assert "[seg:1.2]" in state.records["R1"].text
+
+        # Repeating the exact same offset=0 request auto-advances past seen segments.
+        state.execute(agent, call1, traces)
+        assert "[auto-advanced past 2 duplicate segments]" in state.records["R2"].text
+        assert "[seg:1.3]" in state.records["R2"].text
+        # Catalog discovery does not mark docs_scanned.
+        call_cat = {
+            "id": "c2",
+            "function": {"name": "recall", "arguments": json.dumps({"view": "catalog"})},
+        }
+        state.execute(agent, call_cat, traces)
+        assert "docs_unseen" not in (state.attention.coverage_summary() or {})
+        state2 = QueryState()
+        state2.execute(agent, call_cat, traces)
+        cov_only_cat = state2.attention.coverage_summary()
+        assert cov_only_cat["docs_discovered"] == [1]
+        assert cov_only_cat["docs_unseen"] == [1]
+        assert "docs_scanned" not in cov_only_cat
+
+        # Review projection exposes structured evidence_lanes.
+        state.prepare_review(final=True)
+        proj = json.loads(state.project(8000))
+        assert "evidence_lanes" in proj
+        assert "previews" in proj["evidence_lanes"]
+    finally:
+        g.shutdown()
     tag = compact_frame(
         {
             "doc": "batch_3",

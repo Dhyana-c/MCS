@@ -86,9 +86,12 @@ class Attention:
     total_docs: int = 0
     docs_seen: dict[int, str] = field(default_factory=dict)
     docs_scanned: dict[int, str] = field(default_factory=dict)
+    docs_discovered: dict[int, str] = field(default_factory=dict)
     read_doc_seqs: dict[int, int] = field(default_factory=dict)
     source_docs_map: dict[str, int] = field(default_factory=dict)
     segments_seen: set[str] = field(default_factory=set)
+    seen_segment_keys: set[str] = field(default_factory=set)
+    ref_states: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         self.keywords = terms(self.question)
@@ -204,8 +207,9 @@ class Attention:
         *,
         is_read: bool = False,
         is_scanned: bool = False,
+        is_discovered: bool = False,
     ) -> bool:
-        """Track which ordered document/session stages have been scanned or read."""
+        """Track document/session stage progression: discovered < scanned < read."""
         gained = False
         for sid, meta in meta_by_source.items():
             total = int(meta.get("total_docs") or 0)
@@ -221,31 +225,56 @@ class Attention:
                         gained = True
                     self.docs_seen[seq_i] = doc_name
                     self.docs_scanned[seq_i] = doc_name
+                    self.docs_discovered[seq_i] = doc_name
                     self.read_doc_seqs[seq_i] = self.read_doc_seqs.get(seq_i, 0) + 1
                 elif is_scanned:
                     if seq_i not in self.docs_scanned:
                         gained = True
                     self.docs_scanned[seq_i] = doc_name
+                    self.docs_discovered[seq_i] = doc_name
+                elif is_discovered:
+                    self.docs_discovered.setdefault(seq_i, doc_name)
             if is_read and sid not in self.segments_seen:
                 self.segments_seen.add(sid)
                 gained = True
+        if is_read:
+            self.mark_ref_state(ref, "read")
+        elif is_scanned:
+            self.mark_ref_state(ref, "scanned")
+        elif is_discovered:
+            self.mark_ref_state(ref, "discovered")
         return gained
 
+    def mark_ref_state(self, ref: str, state: str) -> None:
+        """Monotonically promote a reference's knowledge state."""
+        order = {"discovered": 1, "scanned": 2, "read": 3, "verified": 4, "consolidated": 5}
+        cur = self.ref_states.get(ref)
+        if cur is None or order.get(state, 0) >= order.get(cur, 0):
+            self.ref_states[ref] = state
+
     def coverage_summary(self) -> dict | None:
-        """Compact summary of read, scanned, and unseen document stages for ``project()``."""
+        """Compact summary of discovered, scanned, read, and unseen document stages."""
         if self.total_docs <= 0:
             return None
         read_list = sorted(self.docs_seen)
         scanned_only = sorted(set(self.docs_scanned) - set(self.docs_seen))
+        discovered_only = sorted(
+            set(self.docs_discovered) - set(self.docs_scanned) - set(self.docs_seen)
+        )
         touched = set(self.docs_seen) | set(self.docs_scanned)
         unseen = [i for i in range(1, self.total_docs + 1) if i not in touched]
         out: dict = {"docs_read": read_list, "docs_total": self.total_docs}
         if scanned_only:
             out["docs_scanned"] = scanned_only
+        if discovered_only:
+            out["docs_discovered"] = discovered_only
         if unseen:
             out["docs_unseen"] = unseen[:8]
         if self.segments_seen:
             out["read_chunks"] = len(self.segments_seen)
+        consolidated = sum(1 for v in self.ref_states.values() if v == "consolidated")
+        if consolidated:
+            out["consolidated_refs"] = consolidated
         return out
 
     def frame_summary(self) -> dict | None:
