@@ -1,10 +1,10 @@
-"""Derived source catalog (docs + utterance/paragraph segments) over immutable originals.
+"""Derived source catalog (docs + structural segments) over immutable originals.
 
 Never modifies ``originals``, ``documents``, or the entity-fact bipartite graph.
-Reconstructs exact document/turn/paragraph boundaries from ``originals.body`` and
-``source_locations`` so cross-chunk utterances stay whole, multi-turn chunks split
-cleanly, and ``recall()`` supports ordered pagination, speaker/subject filtering,
-and explicit coverage tracking with zero LLM calls.
+Delegates document segmentation to a pluggable ``SourceAdapter`` (default:
+``GenericTextAdapter``), keeping ``mcs.core`` free of dataset-specific dialogue
+syntax while giving ``recall()`` ordered pagination, role/keyword filtering,
+derived checkpoint visibility, and explicit coverage tracking.
 """
 
 from __future__ import annotations
@@ -16,20 +16,9 @@ from dataclasses import dataclass
 
 from mcs.stores.graph_store import REALITY, digest
 
-from .frames import _ANCHOR_BRACKET, _ANCHOR_LINE, _parse_date
+from .adapters import GenericTextAdapter, SourceAdapter, make_preview, reconstruct_document
+from .summaries import list_checkpoints
 
-_TURN_LINE = re.compile(
-    r"^(?:\[(?:Time\s+Anchor|Date|Timestamp|日期|时间)\s*[:：][^\]]{1,48}\]\s*)?"
-    r"\[Turn\s+(\d+)\]\s*([A-Za-z\u4e00-\u9fff][\w .-]{0,24}?)\s*[:：]\s*",
-    re.M | re.I,
-)
-_ROLE_LINE = re.compile(
-    r"^(?:\[(?:Time\s+Anchor|Date|Timestamp|日期|时间)\s*[:：][^\]]{1,48}\]\s*)?"
-    r"(User|Assistant|System|Human|AI|Speaker\s*\d+|用户|助手)\s*[:：]\s*",
-    re.M | re.I,
-)
-_HEADING_SPLIT = re.compile(r"(?m)(?=^#{1,4}\s+\S)")
-_PARA_SPLIT = re.compile(r"\n\s*\n+")
 _TERMS = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+", re.I)
 _STOP = frozenset(
     {
@@ -89,7 +78,7 @@ _STOP = frozenset(
 
 @dataclass(frozen=True)
 class RawSegment:
-    """One unbroken utterance or prose paragraph in a document's character space."""
+    """One unbroken structural segment in a document's character space."""
 
     start: int
     end: int
@@ -105,22 +94,6 @@ def _natural_key(name: str) -> tuple:
     return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
 
 
-def _preview(text: str, limit: int = 240) -> str:
-    compact = re.sub(r"\s+", " ", text).strip()
-    if len(compact) <= limit:
-        return compact
-    return compact[: limit - 1].rstrip() + "…"
-
-
-def _explicit_anchor(snippet: str) -> str | None:
-    for pat in (_ANCHOR_BRACKET, _ANCHOR_LINE):
-        if m := pat.search(snippet[:240]):
-            parsed = _parse_date(m.group(1))
-            if parsed:
-                return parsed
-    return None
-
-
 def _terms(text: str) -> set[str]:
     out: set[str] = set()
     for word in _TERMS.findall(text.lower()):
@@ -132,159 +105,33 @@ def _terms(text: str) -> set[str]:
     return out
 
 
-def segment_document(text: str) -> list[RawSegment]:
-    """Segment dialogue into whole speaker turns or prose into bounded paragraphs."""
-    if not text or not text.strip():
-        return []
-    matches = list(_TURN_LINE.finditer(text))
-    turn_mode = True
-    if len(matches) < 2:
-        role_matches = list(_ROLE_LINE.finditer(text))
-        if len(role_matches) >= 2:
-            matches = role_matches
-            turn_mode = False
-    if len(matches) >= 2:
-        segments: list[RawSegment] = []
-        cur_time: str | None = None
-        cur_mode = "unknown"
-        for i, match in enumerate(matches):
-            start = match.start()
-            end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-            chunk = text[start:end]
-            anchor = _explicit_anchor(chunk)
-            if anchor:
-                cur_time, cur_mode = anchor, "exact"
-            elif cur_time:
-                cur_mode = "after"
-            if turn_mode:
-                turn_id: int | None = int(match.group(1))
-                speaker: str | None = match.group(2).strip()
-            else:
-                turn_id = None
-                speaker = match.group(1).strip()
-            segments.append(
-                RawSegment(
-                    start=start,
-                    end=end,
-                    speaker=speaker,
-                    turn_id=turn_id,
-                    session_time=cur_time,
-                    time_mode=cur_mode,
-                    preview=_preview(chunk[match.end() - start :] or chunk),
-                )
-            )
-        return segments
-
-    # Prose / article fallback: split on headings first, then blank-line paragraphs.
-    spans: list[tuple[int, int]] = []
-    pos = 0
-    blocks = _HEADING_SPLIT.split(text) if "\n#" in text or text.startswith("#") else [text]
-    for block in blocks:
-        if not block:
-            continue
-        b_start = pos
-        pos += len(block)
-        sub_start = 0
-        for sep in _PARA_SPLIT.finditer(block):
-            seg_end = sep.start()
-            if block[sub_start:seg_end].strip():
-                spans.append((b_start + sub_start, b_start + seg_end))
-            sub_start = sep.end()
-        if block[sub_start:].strip():
-            spans.append((b_start + sub_start, pos))
-    if not spans:
-        spans = [(0, len(text))]
-
-    merged: list[tuple[int, int]] = []
-    for s, e in spans:
-        if merged and (e - s) < 80 and (e - merged[-1][0]) <= 1600:
-            merged[-1] = (merged[-1][0], e)
-        else:
-            merged.append((s, e))
-
-    final_spans: list[tuple[int, int]] = []
-    for s, e in merged:
-        cur = s
-        while e - cur > 2000:
-            cut = text.rfind("\n", cur + 800, cur + 2000)
-            if cut < 0:
-                cut = max(
-                    text.rfind(". ", cur + 800, cur + 2000),
-                    text.rfind("。", cur + 800, cur + 2000),
-                )
-                cut = cut + 1 if cut >= 0 else cur + 2000
-            final_spans.append((cur, cut))
-            cur = cut
-        if e > cur and text[cur:e].strip():
-            final_spans.append((cur, e))
-
-    segments = []
-    cur_time = None
+def segment_document(
+    text: str,
+    adapter: SourceAdapter | None = None,
+) -> list[RawSegment]:
+    """Segment a document via ``adapter`` (default: ``GenericTextAdapter``)."""
+    active_adapter = adapter or GenericTextAdapter()
+    units = active_adapter.segment(text)
+    segments: list[RawSegment] = []
+    cur_time: str | None = None
     cur_mode = "unknown"
-    for s, e in final_spans:
-        chunk = text[s:e]
-        anchor = _explicit_anchor(chunk)
-        if anchor:
-            cur_time, cur_mode = anchor, "exact"
+    for unit in units:
+        if unit.anchor_time:
+            cur_time, cur_mode = unit.anchor_time, "exact"
         elif cur_time:
             cur_mode = "after"
         segments.append(
             RawSegment(
-                start=s,
-                end=e,
-                speaker=None,
-                turn_id=None,
+                start=unit.start,
+                end=unit.end,
+                speaker=unit.role,
+                turn_id=unit.seq_id,
                 session_time=cur_time,
                 time_mode=cur_mode,
-                preview=_preview(chunk),
+                preview=unit.preview or make_preview(text[unit.start : unit.end]),
             )
         )
     return segments
-
-
-def _reconstruct_doc(store, universe: str, doc: str) -> tuple[str | None, str, str, list[tuple[str, int, int]]]:
-    """Return (original_id, title, full_text, [(source_id, start, end), ...])."""
-    orig = store.rows(
-        "SELECT id, name, body FROM originals WHERE universe=? AND doc=?",
-        universe,
-        doc,
-    )
-    chunks = store.rows(
-        """SELECT d.id, d.chunk, d.body, l.pos
-           FROM documents d
-           LEFT JOIN source_locations l ON l.source=d.id
-           WHERE d.universe=? AND d.doc=?""",
-        universe,
-        doc,
-    )
-    chunks.sort(
-        key=lambda r: (
-            0 if r[3] is not None else 1,
-            r[3] if r[3] is not None else 0,
-            int(r[1]) if str(r[1]).isdigit() else 10**9,
-            str(r[1]),
-            r[0],
-        )
-    )
-    if orig:
-        oid, name, body = orig[0]
-        spans: list[tuple[str, int, int]] = []
-        cursor = 0
-        for sid, _chunk, cbody, pos in chunks:
-            start = int(pos) if pos is not None else cursor
-            end = start + len(cbody)
-            spans.append((sid, start, end))
-            cursor = max(cursor, end)
-        return oid, (name or doc), body, spans
-    parts: list[str] = []
-    spans = []
-    cursor = 0
-    for sid, _chunk, cbody, _pos in chunks:
-        start = cursor
-        parts.append(cbody)
-        cursor += len(cbody)
-        spans.append((sid, start, cursor))
-    return None, doc, "".join(parts), spans
 
 
 def build_source_catalog(
@@ -292,55 +139,39 @@ def build_source_catalog(
     docs: Sequence[str] | None = None,
     *,
     universe: str = REALITY,
+    adapter: SourceAdapter | None = None,
 ) -> dict[str, int]:
     """Derive ``source_docs`` and ``source_segments`` from stored originals/chunks."""
     if not graph.store.has_table("source_docs") or not graph.store.has_table("source_segments"):
         raise RuntimeError("Database is read-only or missing source catalog tables")
+    active_adapter = adapter or GenericTextAdapter()
     with graph.lock:
+        all_docs = sorted(
+            (
+                r[0]
+                for r in graph.store.rows(
+                    "SELECT DISTINCT doc FROM documents WHERE universe=?", universe
+                )
+            ),
+            key=_natural_key,
+        )
+        seq_map = {d: i + 1 for i, d in enumerate(all_docs)}
         if docs is None:
-            doc_names = [
-                r[0]
-                for r in graph.store.rows(
-                    "SELECT DISTINCT doc FROM documents WHERE universe=?", universe
-                )
-            ]
-            doc_names.sort(key=_natural_key)
+            doc_names = all_docs
         else:
-            existing = {
-                r[0]
-                for r in graph.store.rows(
-                    "SELECT DISTINCT doc FROM documents WHERE universe=?", universe
-                )
-            }
-            # Preserve global natural order across the universe.
-            all_docs = sorted(existing, key=_natural_key)
             wanted = set(docs)
             doc_names = [d for d in all_docs if d in wanted]
-        seq_map = {
-            d: i + 1
-            for i, d in enumerate(
-                sorted(
-                    (
-                        r[0]
-                        for r in graph.store.rows(
-                            "SELECT DISTINCT doc FROM documents WHERE universe=?", universe
-                        )
-                    ),
-                    key=_natural_key,
-                )
-            )
-        }
         doc_rows = []
         seg_rows = []
         doc_keys = []
         counts: dict[str, int] = {}
         for doc in doc_names:
-            oid, title, full_text, chunk_spans = _reconstruct_doc(graph.store, universe, doc)
+            oid, title, full_text, chunk_spans = reconstruct_document(graph.store, universe, doc)
             if not chunk_spans:
                 continue
             doc_key = digest("doc", universe, doc)
             doc_seq = seq_map[doc]
-            segments = segment_document(full_text)
+            segments = segment_document(full_text, adapter=active_adapter)
             first_time = next((s.session_time for s in segments if s.session_time), None)
             first_mode = next((s.time_mode for s in segments if s.session_time), "unknown")
             first_src = chunk_spans[0][0] if first_time else None
@@ -415,7 +246,7 @@ def _load_doc_bodies(store, universe: str, docs: set[str]) -> dict[str, str]:
     for doc in docs:
         if doc in out:
             continue
-        _oid, _title, full_text, _spans = _reconstruct_doc(store, universe, doc)
+        _oid, _title, full_text, _spans = reconstruct_document(store, universe, doc)
         out[doc] = full_text
     return out
 
@@ -483,7 +314,7 @@ def format_catalog(
     offset: int = 0,
     limit: int = 20,
 ) -> tuple[str, list[str]]:
-    """Render ordered document/session overview with coverage metadata."""
+    """Render ordered document overview with optional derived checkpoints."""
     entries = catalog_summary(store, universe)
     if not entries:
         return "(source catalog not built; call build_catalog() or use view='chunks')", []
@@ -495,8 +326,12 @@ def format_catalog(
         return f"(no catalog entries at offset={offset}; total={total})", []
     lines = [
         f"[catalog {offset + 1}-{offset + len(page)}/{total} | order={order} | "
-        "omit doc with query='<topic>' speaker='User' to scan all docs in order, or pass doc='<doc_seq>']"
+        "omit doc with query='<topic>' (or speaker='<role>') to scan all docs in order, or pass doc='<doc_seq>']"
     ]
+    checkpoints_by_doc: dict[str, list[dict]] = {}
+    for cp in list_checkpoints(store, universe=universe):
+        if cp.get("doc"):
+            checkpoints_by_doc.setdefault(cp["doc"], []).append(cp)
     obs_ids: list[str] = []
     for item in page:
         first = store.rows(
@@ -513,17 +348,25 @@ def format_catalog(
             else "time=unknown"
         )
         src_tag = f" [id:{sid}]" if sid else ""
+        doc_cps = checkpoints_by_doc.get(item["doc"], [])
+        cp_tag = f" | {len(doc_cps)} checkpoints" if doc_cps else ""
         lines.append(
             f"[doc:{item['doc_seq']}]{src_tag} {item['title']} | {t_tag} | "
-            f"{item['seg_count']} segments | {item['char_len']} chars"
+            f"{item['seg_count']} segments | {item['char_len']} chars{cp_tag}"
         )
+        for cp in doc_cps[:2]:
+            cover = f" ({len(cp['sources'])} chunks)" if cp["sources"] else ""
+            lines.append(
+                f"  [derived checkpoint {cp['id']}]{cover} {cp['label']}: "
+                f"{make_preview(cp['content'], 120)}"
+            )
     if offset + len(page) < total:
         lines.append(f"[next offset={offset + len(page)}]")
     return "\n".join(lines), obs_ids
 
 
 def read_segment(store, seg_ref: str, *, universe: str = REALITY) -> tuple[str, str | None]:
-    """Return full unbroken utterance/paragraph text for ``seg:DOC.SEG`` or ``GSEG...``."""
+    """Return full unbroken segment text for ``seg:DOC.SEG`` or ``GSEG...``."""
     if not store.has_table("source_segments"):
         raise KeyError(seg_ref)
     ref = str(seg_ref).strip()
@@ -553,11 +396,11 @@ def read_segment(store, seg_ref: str, *, universe: str = REALITY) -> tuple[str, 
     if not found:
         raise KeyError(seg_ref)
     doc, doc_seq, seg_seq, spk, turn_id, cs, ce, first_src, s_time, t_mode = found[0]
-    _oid, _title, full_text, _spans = _reconstruct_doc(store, universe, doc)
+    _oid, _title, full_text, _spans = reconstruct_document(store, universe, doc)
     text = full_text[int(cs) : int(ce)].strip()
     tags = []
     if turn_id is not None:
-        tags.append(f"Turn {turn_id}")
+        tags.append(f"#{turn_id}")
     if spk:
         tags.append(spk)
     if s_time and t_mode != "unknown":
@@ -577,8 +420,9 @@ def format_segments(
     doc: str | None = None,
     speaker: str | None = None,
     query: str | None = None,
+    page_chars: int = 2750,
 ) -> tuple[str, list[str]]:
-    """Query ordered utterances/paragraphs with speaker, doc, and keyword filters."""
+    """Query ordered segments with role, doc, and keyword filters within ``page_chars``."""
     if not store.has_table("source_segments"):
         return "(source catalog not built; call build_catalog() or use view='chunks')", []
     clauses = ["universe=?"]
@@ -637,9 +481,7 @@ def format_segments(
     total_docs = int(
         store.rows("SELECT COUNT(*) FROM source_docs WHERE universe=?", universe)[0][0]
     )
-    # Keep each rendered page comfortably inside Focus projection's 3,000-char
-    # non-read_source display cap so pagination offsets always stay visible and accurate.
-    char_budget = 2750
+    char_budget = max(256, int(page_chars))
     prev_limit = 120 if limit > 10 else 220
     header_placeholder = (
         f"[segments {offset + 1}-{offset + min(limit, total - offset)}/{total} | "
@@ -654,13 +496,13 @@ def format_segments(
         _doc, doc_seq, seg_seq, spk, turn_id, _cs, _ce, first_src, s_time, t_mode, prev = r
         tags = []
         if turn_id is not None:
-            tags.append(f"T{turn_id}")
+            tags.append(f"#{turn_id}")
         if spk:
             tags.append(spk)
         if s_time and t_mode != "unknown":
             tags.append(f"{t_mode}({s_time})")
         tag_str = ("[" + "|".join(tags) + "] ") if tags else ""
-        snippet = _preview(prev, prev_limit)
+        snippet = make_preview(prev, prev_limit)
         line = f"[seg:{doc_seq}.{seg_seq}] [id:{first_src}] {tag_str}{snippet}"
         if page_rows and used + len(line) + 1 > char_budget:
             break

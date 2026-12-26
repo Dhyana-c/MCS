@@ -137,6 +137,134 @@ def test_readonly_legacy_db_without_summaries_table_works(tmp_path):
         ro.shutdown()
 
 
+def test_model_decided_checkpoints_stay_in_summaries_table(tmp_path):
+    db_path = tmp_path / "ckpt.db"
+    calls = []
+
+    def complete(payload):
+        calls.append(json.loads(payload["messages"][1]["content"]))
+        idx = len(calls)
+        if idx == 1:
+            return {
+                "content": json.dumps(
+                    {
+                        "save": False,
+                        "label": "Early draft",
+                        "summary": "Initial context.",
+                        "rolling": "Carried Alice budget kickoff.",
+                    }
+                )
+            }
+        return {
+            "content": json.dumps(
+                {
+                    "save": True,
+                    "label": "Budget Milestone",
+                    "summary": "Alice set $5,000 goal and approved Q2 launch.",
+                    "rolling": "Budget finalized.",
+                }
+            )
+        }
+
+    g = Graph(
+        db_path,
+        llm=provider(complete),
+        budget=RequestBudget(counter=counter),
+    )
+    try:
+        empty = {"entities": [], "facts": [], "events": []}
+        s0 = g.ingest("Alice kicked off budget planning " + ("x " * 350), doc="d1", chunk="0", data=empty)["source"]
+        s1 = g.ingest("Alice set $5,000 goal and approved Q2 launch " + ("y " * 350), doc="d1", chunk="1", data=empty)["source"]
+        docs_before = g.store.rows("SELECT id, body FROM documents ORDER BY id")
+        nodes_before = g.store.rows("SELECT COUNT(*) FROM nodes")[0][0]
+        ev_before = g.store.rows("SELECT COUNT(*) FROM evidence")[0][0]
+
+        rep = g.build_checkpoints(chunk_batch_chars=600, max_span_chars=5000, model_fp="stub-model")
+        assert rep["d1"] == {"chunks": 2, "batches": 2, "saved": 1}
+        assert len(calls) == 2
+        assert calls[1]["previous_rolling"] == "Carried Alice budget kickoff."
+
+        cps = g.checkpoints(doc="d1")
+        assert len(cps) == 1
+        assert cps[0]["label"] == "Budget Milestone"
+        assert cps[0]["sources"] == [s0, s1]
+        assert cps[0]["model_fp"] == "stub-model"
+
+        # Hard redline: originals/documents/nodes/evidence remain untouched.
+        assert g.store.rows("SELECT id, body FROM documents ORDER BY id") == docs_before
+        assert g.store.rows("SELECT COUNT(*) FROM nodes")[0][0] == nodes_before
+        assert g.store.rows("SELECT COUNT(*) FROM evidence")[0][0] == ev_before
+
+        # Catalog surfaces checkpoint as derived navigation lead.
+        g.build_catalog()
+        cat = g.recall(view="catalog")
+        assert "[derived checkpoint " in cat and "Budget Milestone" in cat
+    finally:
+        g.shutdown()
+
+
+def test_legacy_summaries_table_migrates_preserving_hub_rows(tmp_path):
+    db_path = tmp_path / "legacy_sum.db"
+    g = Graph(db_path, view_bytes=1200)
+    try:
+        r = g.ingest(
+            "Alice works.",
+            data={
+                "entities": [{"id": "a", "name": "Alice", "quote": "Alice"}],
+                "facts": [{"text": "Alice works.", "refs": ["a"], "quote": "Alice works."}],
+                "events": [],
+            },
+        )
+        alice = r["entities"]["a"]
+        fact = r["facts"][0]
+        with g.store.write() as db:
+            db.execute("DROP TABLE summary_members")
+            db.execute("DROP TABLE summaries")
+            db.execute("""
+                CREATE TABLE summaries(
+                    id TEXT PRIMARY KEY,
+                    universe TEXT NOT NULL,
+                    center TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                    level INTEGER NOT NULL DEFAULT 2,
+                    label TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    dirty INTEGER NOT NULL DEFAULT 0,
+                    updated TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            db.execute("CREATE INDEX summaries_by_center ON summaries(center)")
+            db.execute("""
+                CREATE TABLE summary_members(
+                    summary TEXT NOT NULL REFERENCES summaries(id) ON DELETE CASCADE,
+                    member TEXT NOT NULL,
+                    PRIMARY KEY(summary, member)
+                )
+            """)
+            db.execute(
+                "INSERT INTO summaries(id, universe, center, level, label, content, dirty) "
+                "VALUES('G_old', '__reality__', ?, 2, 'Old Hub', 'Legacy summary.', 0)",
+                (alice,),
+            )
+            db.execute("INSERT INTO summary_members VALUES('G_old', ?)", (fact,))
+    finally:
+        g.shutdown()
+
+    # Reopen rw -> migrates atomically preserving hub rows and summary_members.
+    g2 = Graph(db_path, budget=RequestBudget(strict=False))
+    try:
+        cols = {r[1]: r for r in g2.store.rows("PRAGMA table_info(summaries)")}
+        assert "scope" in cols and "covers_json" in cols and "model_fp" in cols
+        assert cols["center"][3] == 0  # nullable
+        rows = g2.store.rows("SELECT id, scope, label FROM summaries")
+        assert [tuple(x) for x in rows] == [("G_old", "hub", "Old Hub")]
+        mem = g2.store.rows("SELECT summary, member FROM summary_members")
+        assert [tuple(x) for x in mem] == [("G_old", fact)]
+        # Verify FK integrity after migration.
+        assert g2.store.rows("PRAGMA foreign_key_check") == []
+    finally:
+        g2.shutdown()
+
+
 def test_answerer_prompt_abstains_instead_of_substituting_neighbors():
     assert "abstain plainly on that requested item first" in ANSWER_SYSTEM_PROMPT
     assert "do not substitute related neighbor facts" in ANSWER_SYSTEM_PROMPT

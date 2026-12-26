@@ -342,7 +342,7 @@ class MemoryAgent:
                     send = ctx.assemble(messages, self.max_turns, self.max_turns, finalize=True)
                     final_send = list(send)
                     # 收尾轮不传工具 schema——强制作答。传 schemas 时 deepseek 仍可调工具、
-                    # 输出 "Let me search..." 前言，被当 finalized 答案返回（locomo v7 18+ 题失分根因）。
+                    # 输出 "Let me search..." 前言，被当 finalized 答案返回。
                     # openai.py 对空 tools 省略不传（deepseek 空 tools 报 400 已规避）。
                     assistant = self.llm.chat(send, [])
                     if isinstance(assistant.trace, LLMCallTrace):

@@ -200,10 +200,13 @@ class Store:
                 CREATE TABLE IF NOT EXISTS summaries(
                     id TEXT PRIMARY KEY,
                     universe TEXT NOT NULL,
-                    center TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                    center TEXT REFERENCES nodes(id) ON DELETE CASCADE,
+                    scope TEXT NOT NULL DEFAULT 'hub',
                     level INTEGER NOT NULL DEFAULT 2,
                     label TEXT NOT NULL,
                     content TEXT NOT NULL,
+                    covers_json TEXT,
+                    model_fp TEXT,
                     dirty INTEGER NOT NULL DEFAULT 0,
                     updated TEXT DEFAULT CURRENT_TIMESTAMP
                 );
@@ -280,6 +283,74 @@ class Store:
                     db.execute("""INSERT INTO unextracted
                         SELECT DISTINCT source FROM endorsements EXCEPT SELECT source FROM evidence""")
             self.db.execute("CREATE INDEX IF NOT EXISTS aliases_by_entity ON aliases(entity)")
+            summary_cols = {
+                r[1]: r for r in self.db.execute("PRAGMA table_info(summaries)")
+            }
+            if summary_cols and ("scope" not in summary_cols or summary_cols["center"][3] == 1):
+                # Toggle foreign_keys outside the transaction and rebuild summary_members
+                # alongside summaries so SQLite never rewrites FKs to a dropped temp table.
+                self.db.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    with self.write() as db:
+                        old_summaries = [
+                            tuple(r)
+                            for r in db.execute(
+                                "SELECT id, universe, center, level, label, content, dirty, updated "
+                                "FROM summaries"
+                            )
+                        ]
+                        old_members = [
+                            tuple(r)
+                            for r in db.execute("SELECT summary, member FROM summary_members")
+                        ]
+                        db.execute("DROP TABLE summary_members")
+                        db.execute("DROP TABLE summaries")
+                        db.execute("""
+                            CREATE TABLE summaries(
+                                id TEXT PRIMARY KEY,
+                                universe TEXT NOT NULL,
+                                center TEXT REFERENCES nodes(id) ON DELETE CASCADE,
+                                scope TEXT NOT NULL DEFAULT 'hub',
+                                level INTEGER NOT NULL DEFAULT 2,
+                                label TEXT NOT NULL,
+                                content TEXT NOT NULL,
+                                covers_json TEXT,
+                                model_fp TEXT,
+                                dirty INTEGER NOT NULL DEFAULT 0,
+                                updated TEXT DEFAULT CURRENT_TIMESTAMP
+                            )
+                        """)
+                        db.execute(
+                            "CREATE INDEX IF NOT EXISTS summaries_by_center ON summaries(center)"
+                        )
+                        db.execute(
+                            "CREATE INDEX IF NOT EXISTS summaries_by_scope "
+                            "ON summaries(universe, scope)"
+                        )
+                        db.execute("""
+                            CREATE TABLE summary_members(
+                                summary TEXT NOT NULL REFERENCES summaries(id) ON DELETE CASCADE,
+                                member TEXT NOT NULL,
+                                PRIMARY KEY(summary, member)
+                            )
+                        """)
+                        db.executemany(
+                            """INSERT INTO summaries(
+                                   id, universe, center, scope, level, label, content,
+                                   covers_json, model_fp, dirty, updated
+                               ) VALUES(?,?,?,'hub',?,?,?,NULL,NULL,?,?)""",
+                            old_summaries,
+                        )
+                        db.executemany(
+                            "INSERT INTO summary_members(summary, member) VALUES(?,?)",
+                            old_members,
+                        )
+                finally:
+                    self.db.execute("PRAGMA foreign_keys=ON")
+            elif summary_cols:
+                self.db.execute(
+                    "CREATE INDEX IF NOT EXISTS summaries_by_scope ON summaries(universe, scope)"
+                )
             if "hop" not in {r[1] for r in self.db.execute("PRAGMA table_info(vectors)")}:
                 with self.write() as db:
                     if "hop" not in {r[1] for r in db.execute("PRAGMA table_info(vectors)")}:

@@ -31,9 +31,11 @@ from .ingest import InvalidObject, Writer, ranges
 from .ranking import STOPWORDS
 from .revisions import Revisions
 from .summaries import (
+    build_checkpoints,
     build_hub_summaries,
     expand_summary_group,
     hub_summary_rows,
+    list_checkpoints,
     order_summary_groups,
 )
 
@@ -776,21 +778,44 @@ class Graph:
             lines, offset, limit
         )
 
-    def build_catalog(self, docs=None, *, universe=REALITY):
-        """Derive ordered source_docs and source_segments from originals without LLM calls."""
-        return build_source_catalog(self, docs, universe=universe)
+    def build_catalog(self, docs=None, *, universe=REALITY, adapter=None):
+        """Derive ordered source_docs and source_segments via ``adapter`` without LLM calls."""
+        return build_source_catalog(self, docs, universe=universe, adapter=adapter)
 
     def catalog(self, *, universe=REALITY):
-        """Return ordered document/session catalog metadata."""
+        """Return ordered document metadata."""
         return catalog_summary(self.store, universe)
 
     def doc_meta_for(self, source_ids):
         """Batch-map source chunk IDs to catalog doc_seq and total_docs metadata."""
         return doc_seq_for_sources(self.store, source_ids)
 
-    def build_frames(self, docs=None, *, place_ttl=2):
-        """Compute and persist multi-axis context frames (time + expirable place)."""
-        return build_document_frames(self, docs, place_ttl=place_ttl)
+    def build_frames(self, docs=None, *, place_ttl=2, adapter=None):
+        """Compute and persist multi-axis context frames from structured adapter signals."""
+        return build_document_frames(self, docs, place_ttl=place_ttl, adapter=adapter)
+
+    def build_checkpoints(
+        self,
+        docs=None,
+        *,
+        max_span_chars=16000,
+        chunk_batch_chars=6000,
+        universe=REALITY,
+        model_fp=None,
+    ):
+        """Build model-decided incremental ``checkpoint`` summaries in ``summaries``."""
+        return build_checkpoints(
+            self,
+            docs,
+            max_span_chars=max_span_chars,
+            chunk_batch_chars=chunk_batch_chars,
+            universe=universe,
+            model_fp=model_fp,
+        )
+
+    def checkpoints(self, *, universe=REALITY, doc=None):
+        """Return persisted derived ``checkpoint`` summaries."""
+        return list_checkpoints(self.store, universe=universe, doc=doc)
 
     def frame_for(self, source_id):
         """Return persisted context frame dict for one chunk, or None."""

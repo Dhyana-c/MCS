@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 
 from mcs import Graph, RequestBudget
+from mcs.core.adapters import SourceUnit, make_preview
 from mcs.core.catalog import segment_document
 from mcs.core.provenance import capture
 from mcs_agent import MemoryAgent
@@ -15,33 +17,62 @@ from mcs_agent.tools import ToolsetConfig
 from tests.graph_helpers import provider
 
 
-def test_segment_document_dialogue_and_prose_modes():
-    dialogue = (
-        "[Time Anchor: March-03-2024] [Turn 0] User: Hello, I am starting a project.\n"
-        "[Turn 1] Assistant: Great! What is the goal?\n"
-        "[Turn 2] User: Launching by May 1, 2026 with Patrick advising me.\n"
-    )
-    segs = segment_document(dialogue)
-    assert len(segs) == 3
-    assert (segs[0].turn_id, segs[0].speaker, segs[0].time_mode, segs[0].session_time) == (
-        0,
-        "User",
-        "exact",
-        "2024-03-03",
-    )
-    assert segs[1].turn_id == 1 and segs[1].speaker == "Assistant" and segs[1].time_mode == "after"
-    # Future goal date inside utterance must never corrupt session_time.
-    assert segs[2].session_time == "2024-03-03" and segs[2].time_mode == "after"
-    assert dialogue[segs[2].start : segs[2].end].startswith("[Turn 2] User:")
+class _MarkerAdapter:
+    """Minimal custom adapter proving core catalog stays decoupled from any fixed format."""
 
-    prose = "# Overview\nFirst paragraph with enough detail to stand alone clearly.\n\nSecond section talking about design constraints and timelines."
+    _LINE = re.compile(r"^\[(\d+)\]\s*(?:@(\d{4}-\d{2}-\d{2})\s+)?([A-Za-z]+):\s*", re.M)
+
+    def segment(self, text: str) -> list[SourceUnit]:
+        matches = list(self._LINE.finditer(text))
+        if not matches:
+            return []
+        units: list[SourceUnit] = []
+        for i, m in enumerate(matches):
+            start = m.start()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+            units.append(
+                SourceUnit(
+                    start=start,
+                    end=end,
+                    role=m.group(3),
+                    seq_id=int(m.group(1)),
+                    anchor_time=m.group(2),
+                    preview=make_preview(text[m.end() : end]),
+                )
+            )
+        return units
+
+
+def test_segment_document_generic_and_custom_adapter():
+    prose = (
+        "# Overview\nFirst paragraph with enough detail to stand alone clearly.\n\n"
+        "Second section talking about design constraints and timelines."
+    )
     p_segs = segment_document(prose)
     assert len(p_segs) >= 1
     assert all(s.speaker is None and s.turn_id is None for s in p_segs)
 
+    custom = (
+        "[0] @2024-03-03 Alice: Hello, I am starting a project.\n"
+        "[1] Bob: Great! What is the goal?\n"
+        "[2] Alice: Launching by May 1, 2026 with Patrick advising me.\n"
+    )
+    segs = segment_document(custom, adapter=_MarkerAdapter())
+    assert len(segs) == 3
+    assert (segs[0].turn_id, segs[0].speaker, segs[0].time_mode, segs[0].session_time) == (
+        0,
+        "Alice",
+        "exact",
+        "2024-03-03",
+    )
+    assert segs[1].turn_id == 1 and segs[1].speaker == "Bob" and segs[1].time_mode == "after"
+    # Future date inside body prose never corrupts session_time.
+    assert segs[2].session_time == "2024-03-03" and segs[2].time_mode == "after"
 
-def test_graph_catalog_merges_cross_chunk_turns_and_extends_recall(tmp_path):
+
+def test_graph_catalog_merges_cross_chunk_segments_and_extends_recall(tmp_path):
     db_path = tmp_path / "catalog.db"
+    adapter = _MarkerAdapter()
     g = Graph(
         db_path,
         llm=provider(lambda _p: {"content": json.dumps({"entities": [], "facts": [], "events": []})}),
@@ -49,61 +80,55 @@ def test_graph_catalog_merges_cross_chunk_turns_and_extends_recall(tmp_path):
     )
     try:
         batch1 = (
-            "[Time Anchor: March-01-2024] [Turn 0] User: Talking about Patrick's early advice "
+            "[0] @2024-03-01 Alice: Talking about Patrick's early advice "
             "on interviews and preparing a calm structure.\n"
-            "[Turn 1] Assistant: Sure, start with the STAR framework.\n"
-            "[Turn 2] User: Later I want to revisit Patrick's workshop notes and leadership ideas "
+            "[1] Bob: Sure, start with the STAR framework.\n"
+            "[2] Alice: Later I want to revisit Patrick's workshop notes and leadership ideas "
             + ("with more context " * 10)
             + "after my sprint.\n"
         )
         batch2 = (
-            "[Time Anchor: April-10-2024] [Turn 10] User: Update on sleep and Patrick check-in.\n"
-            "[Turn 11] Assistant: Good progress.\n"
+            "[10] @2024-04-10 Alice: Update on sleep and Patrick check-in.\n"
+            "[11] Bob: Good progress.\n"
         )
-        # Split batch1 tightly so Turn 2 spans multiple chunks while Turns 0 & 1 share chunk 0.
         g.ingest_document(batch1, "conv_batch_1", chunk_chars=140)
         g.ingest_document(batch2, "conv_batch_2", chunk_chars=2400)
-        stats = g.build_catalog()
+        stats = g.build_catalog(adapter=adapter)
         assert stats["conv_batch_1"] == 3
         assert stats["conv_batch_2"] == 2
 
-        # Catalog overview lists stages in natural sequence order (default asc).
         cat = g.recall(limit=10, view="catalog")
         assert "[catalog 1-2/2" in cat
         assert "[doc:1]" in cat and "conv_batch_1" in cat and "2024-03-01" in cat
         assert "[doc:2]" in cat and "conv_batch_2" in cat and "2024-04-10" in cat
+        assert "speaker='User'" not in cat
 
-        # Segments view defaults to chronological asc order when order is omitted.
         seg_page1 = g.recall(
-            limit=2, offset=0, speaker="User", query="Patrick", view="segments"
+            limit=2, offset=0, speaker="Alice", query="Patrick", view="segments"
         )
         assert "[segments 1-2/3" in seg_page1
-        assert "T0|" in seg_page1 and "T2|" in seg_page1
+        assert "#0|" in seg_page1 and "#2|" in seg_page1
         assert "[next offset=2]" in seg_page1
 
         seg_page2 = g.recall(
-            limit=2, offset=2, order="asc", speaker="User", query="Patrick", view="segments"
+            limit=2, offset=2, order="asc", speaker="Alice", query="Patrick", view="segments"
         )
         assert "[segments 3-3/3" in seg_page2
-        assert "T10|" in seg_page2
+        assert "#10|" in seg_page2
 
-        # Passing an S... chunk ID as doc= resolves to its owning document cleanly.
         s0 = g.store.rows("SELECT id FROM documents WHERE doc='conv_batch_1' LIMIT 1")[0][0]
         by_chunk = g.recall(limit=5, order="asc", doc=s0, query="Patrick", view="segments")
         assert "[segments 1-2/2" in by_chunk
-        assert "T0|" in by_chunk and "T2|" in by_chunk
+        assert "#0|" in by_chunk and "#2|" in by_chunk
 
-        # Large limit respects the 2,750-char page cap so Focus projection never truncates offsets.
         capped = g.recall(limit=50, order="asc", view="segments")
         assert len(capped) <= 2800
 
-        # Legacy default chunks view supports offset pagination + asc/desc ordering.
         c_desc = g.recall(limit=1, offset=0, order="desc")
         c_desc_next = g.recall(limit=1, offset=1, order="desc")
         assert "[next offset=1]" in c_desc
         assert c_desc != c_desc_next
 
-        # doc_meta_for maps chunk IDs back to catalog doc_seq/total_docs.
         with capture() as obs:
             s0 = g.store.rows("SELECT id FROM documents WHERE doc='conv_batch_1' LIMIT 1")[0][0]
             g.read_source(s0)
@@ -113,7 +138,6 @@ def test_graph_catalog_merges_cross_chunk_turns_and_extends_recall(tmp_path):
     finally:
         g.shutdown()
 
-    # Legacy DB without source_docs/source_segments still handles recall gracefully.
     rw = Graph(db_path, budget=RequestBudget(strict=False))
     try:
         with rw.store.write() as db:
@@ -140,11 +164,14 @@ def test_attention_coverage_ledger_and_compact_frame_doc_seq():
         is_read=True,
     )
     assert gained is True
-    assert att.record_doc_meta(
-        "R2",
-        {"S1": {"doc": "batch_1", "doc_seq": 1, "total_docs": 4}},
-        is_read=True,
-    ) is False
+    assert (
+        att.record_doc_meta(
+            "R2",
+            {"S1": {"doc": "batch_1", "doc_seq": 1, "total_docs": 4}},
+            is_read=True,
+        )
+        is False
+    )
     att.record_doc_meta(
         "R3",
         {"S2": {"doc": "batch_3", "doc_seq": 3, "total_docs": 4}},
@@ -161,7 +188,6 @@ def test_attention_coverage_ledger_and_compact_frame_doc_seq():
         is_discovered=True,
     )
     cov = att.coverage_summary()
-    # catalog discovery must NOT clear docs_unseen (no body text read/scanned yet).
     assert cov == {
         "docs_read": [1, 3],
         "docs_total": 4,
@@ -175,7 +201,7 @@ def test_attention_coverage_ledger_and_compact_frame_doc_seq():
     assert json.dumps(cov)
 
 
-def test_read_source_seg_reads_full_cross_chunk_utterance_and_auto_advances(tmp_path):
+def test_read_source_seg_auto_advance_and_generic_evidence_lanes(tmp_path):
     db_path = tmp_path / "seg_auto.db"
     g = Graph(
         db_path,
@@ -183,16 +209,16 @@ def test_read_source_seg_reads_full_cross_chunk_utterance_and_auto_advances(tmp_
         budget=RequestBudget(strict=False),
     )
     try:
-        long_turn = (
-            "[Time Anchor: March-01-2024] [Turn 0] User: First utterance start "
+        long_doc = (
+            "[0] @2024-03-01 Alice: First utterance start "
             + ("details " * 25)
             + "END_MARKER_ONE.\n"
-            "[Turn 1] Assistant: Reply one.\n"
-            "[Turn 2] User: Second utterance about Patrick.\n"
-            "[Turn 3] Assistant: Reply two.\n"
+            "[1] Bob: Reply one.\n"
+            "[2] Alice: Second utterance about Patrick.\n"
+            "[3] Bob: Reply two.\n"
         )
-        g.ingest_document(long_turn, "chat_batch_1", chunk_chars=140)
-        g.build_catalog()
+        g.ingest_document(long_doc, "chat_batch_1", chunk_chars=140)
+        g.build_catalog(adapter=_MarkerAdapter())
 
         full = g.read_source("seg:1.1")
         assert "First utterance start" in full and "END_MARKER_ONE." in full
@@ -216,11 +242,16 @@ def test_read_source_seg_reads_full_cross_chunk_utterance_and_auto_advances(tmp_
         assert "[seg:1.1]" in state.records["R1"].text
         assert "[seg:1.2]" in state.records["R1"].text
 
-        # Repeating the exact same offset=0 request auto-advances past seen segments.
         state.execute(agent, call1, traces)
         assert "[auto-advanced past 2 duplicate segments]" in state.records["R2"].text
         assert "[seg:1.3]" in state.records["R2"].text
-        # Catalog discovery does not mark docs_scanned.
+
+        call_read = {
+            "id": "c_read",
+            "function": {"name": "read_source", "arguments": json.dumps({"source_id": "seg:1.1"})},
+        }
+        state.execute(agent, call_read, traces)
+
         call_cat = {
             "id": "c2",
             "function": {"name": "recall", "arguments": json.dumps({"view": "catalog"})},
@@ -234,11 +265,13 @@ def test_read_source_seg_reads_full_cross_chunk_utterance_and_auto_advances(tmp_
         assert cov_only_cat["docs_unseen"] == [1]
         assert "docs_scanned" not in cov_only_cat
 
-        # Review projection exposes structured evidence_lanes.
         state.prepare_review(final=True)
         proj = json.loads(state.project(8000))
         assert "evidence_lanes" in proj
+        assert "originals" in proj["evidence_lanes"]
         assert "previews" in proj["evidence_lanes"]
+        assert "user_originals" not in proj["evidence_lanes"]
+        assert "assistant_originals" not in proj["evidence_lanes"]
     finally:
         g.shutdown()
     tag = compact_frame(

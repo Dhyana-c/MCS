@@ -852,14 +852,12 @@ class QueryState:
                 src = item["source"]
                 txt = item["text"]
                 if src.startswith("read_source "):
-                    if "User:" in txt or "| User |" in txt:
-                        lanes.setdefault("user_originals", []).append(iref)
-                    elif "Assistant:" in txt or "| Assistant |" in txt:
-                        lanes.setdefault("assistant_originals", []).append(iref)
-                    else:
-                        lanes.setdefault("user_originals", []).append(iref)
-                elif src.startswith("associate ") and "[id:G" in txt:
-                    lanes.setdefault("summaries", []).append(iref)
+                    lanes.setdefault("originals", []).append(iref)
+                elif (
+                    (src.startswith("associate ") and "[id:G" in txt)
+                    or "[derived checkpoint " in txt
+                ):
+                    lanes.setdefault("derived_summaries", []).append(iref)
                 elif src.startswith("recall ") or "source preview" in txt:
                     lanes.setdefault("previews", []).append(iref)
                 else:

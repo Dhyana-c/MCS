@@ -388,7 +388,7 @@ def _message_text(msg: dict) -> str:
 # **只在收尾轮调用**（收尾轮语义=纯文字作答，剥离安全）；主循环传 native tools 走原生
 # tool_calling，不经此处理——不默认假设 LLM 会输出此类噪声。开闭用 backreference 同名
 # 配对（消化嵌套、不误配异名内层闭标签）；标签名字符类用 ``[^>\s]``（任意非>非空白）
-# 而非 ``[\w:.-]``——后者漏全角竖线等分隔符（locomo v13 v4-pro 51 题污染根因）。
+# 而非 ``[\w:.-]``——后者漏全角竖线等分隔符（部分推理端点污染根因）。
 # 剥离后若剩空 / 探索前言 → 收尾轮无实质答案，交 loop 收尾兜底重试 / 弃答。
 _TOOLCALL_XML_RE = re.compile(
     r"<([^>\s]*?(?:tool_calls?|function_call|invoke)[^>\s]*)[^>]*>"
@@ -405,7 +405,7 @@ def strip_toolcall_xml(text: str) -> str:
 
 # 收尾轮剥离后判断剩余是否构成实质答案——LLM 收尾轮（tools 不可用）有时整段输出 XML
 # 模拟 tool_call 或纯探索前言（"Let me search..."），strip 后无实质内容。判定为空 →
-# loop 收尾轮重试强制作答，仍空则弃答（locomo v13 v4-pro 全角竖线污染 51 题根因 B）。
+# loop 收尾轮重试强制作答，仍空则弃答。
 _EXPLORATORY_PREFIX_RE = re.compile(
     r"^\s*(let me|i'll|i will|i am going to|let's|i need to|i'd like to|"
     r"please|sure|certainly|okay|ok\b|好的|让我|我来|我将|我需要|我先)",

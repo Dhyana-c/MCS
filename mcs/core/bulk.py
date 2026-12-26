@@ -72,7 +72,7 @@ def bind_speakers(writer, data, speakers, speaker_ids):
 
     Returns ``(anchored, excluded)`` where ``anchored`` maps local entity IDs
     to canonical speaker node IDs and ``excluded`` holds canonical speaker node
-    IDs that non-speaker mentions (e.g. code classes) must NOT merge into.
+    IDs that non-speaker mentions (e.g. non-speaker homonyms) must NOT merge into.
     """
     if not speakers or not speaker_ids:
         return {}, frozenset()
@@ -273,7 +273,7 @@ def _register_speakers(g, speakers):
 
 
 def ingest_documents(
-    g, documents, checkpoint, chunk_chars, workers, width, progress, *, speakers=None
+    g, documents, checkpoint, chunk_chars, workers, width, progress, *, speakers=None, adapter=None
 ):
     if not 1 <= workers <= 64 or not 1 <= width <= 64:
         raise ValueError("Expected 1 to 64 workers")
@@ -374,9 +374,9 @@ def ingest_documents(
         if progress:
             progress(state.copy())
     if touched_docs and g.store.has_table("chunk_frames"):
-        g.build_frames(sorted(touched_docs))
+        g.build_frames(sorted(touched_docs), adapter=adapter)
     if touched_docs and g.store.has_table("source_docs"):
-        g.build_catalog(sorted(touched_docs))
+        g.build_catalog(sorted(touched_docs), adapter=adapter)
     if progress:
         progress(dict(state, status="indexing"))
     if width > 1 and g.index.encoder:
