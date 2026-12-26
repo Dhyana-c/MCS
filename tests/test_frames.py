@@ -39,11 +39,13 @@ def test_frame_stack_time_monotonic_and_nested_push_pop():
     assert f2.parent_source == "S1"
     assert (stack.stack[0].time_mode, stack.stack[0].time_value) == ("after", "2024-03-03")
 
-    # Next mainline chunk pops the nested aside; place TTL expires to unknown.
+    # Next mainline chunk pops the nested aside; the aside spent no mainline place TTL.
     f3 = stack.advance_chunk("S3", "d1", 3)
     assert f3.depth == 0
     assert (f3.time_mode, f3.time_value) == ("after", "2024-03-03")
-    assert (f3.place_mode, f3.place_value) == ("unknown", None)
+    assert (f3.place_mode, f3.place_value, f3.place_ttl) == ("exact", "Seattle", 0)
+    f4 = stack.advance_chunk("S4", "d1", 4)
+    assert (f4.place_mode, f4.place_value) == ("unknown", None)
 
 
 def test_place_expires_on_date_jump_departure_ttl_and_doc_boundary():
@@ -67,6 +69,188 @@ def test_place_expires_on_date_jump_departure_ttl_and_doc_boundary():
     assert f4.place_value == "Boston"
     f5 = stack.advance_chunk("S5", "d2", 0)
     assert (f5.time_mode, f5.place_mode) == ("unknown", "unknown")
+
+
+def test_precision_change_is_not_a_rewind():
+    stack = FrameStack()
+    stack.advance_chunk("S0", "d1", 0, anchor_time="2024-03-03", place="Kyiv")
+    # A coarser restatement of the current point keeps the sharper bound and place.
+    f1 = stack.advance_chunk("S1", "d1", 1, anchor_time="2024-03")
+    assert (f1.depth, f1.time_mode, f1.time_value) == (0, "exact", "2024-03-03")
+    assert (f1.place_mode, f1.place_value) == ("exact", "Kyiv")
+    # A finer restatement sharpens the point without inventing an aside.
+    f2 = stack.advance_chunk("S2", "d1", 2, anchor_time="2024-03-03")
+    assert (f2.depth, f2.time_value) == (0, "2024-03-03")
+    other = FrameStack()
+    other.advance_chunk("S0", "d1", 0, anchor_time="2024-03")
+    f3 = other.advance_chunk("S1", "d1", 1, anchor_time="2024-03-03")
+    assert (f3.depth, f3.time_mode, f3.time_value) == (0, "exact", "2024-03-03")
+
+
+def test_adapter_depth_is_preserved_and_same_level_aside_resumes():
+    stack = FrameStack()
+    outer = stack.advance_chunk("S0", "d1", 0, anchor_time="2024-03-01", depth=1, unit=0)
+    inner = stack.advance_chunk("S1", "d1", 1, anchor_time="2024-03-05", depth=2, unit=1)
+    assert (outer.depth, inner.depth, inner.parent_source) == (1, 2, "S0")
+    assert stack.inside_unit(1) and not stack.inside_unit(0)
+    carried = stack.carry("S2", "d1", 2)
+    assert (carried.depth, carried.time_value, carried.source) == (2, "2024-03-05", "S2")
+    sibling = stack.advance_chunk("S3", "d1", 3, anchor_time="2024-03-09", depth=1, unit=2)
+    assert (sibling.depth, [f.depth for f in stack.stack]) == (1, [0, 1])
+    assert (sibling.time_value, sibling.parent_source) == ("2024-03-09", outer.parent_source)
+    mainline = stack.advance_chunk("S4", "d1", 4)
+    assert mainline.depth == 0 and len(stack.stack) == 1
+
+
+def test_returning_from_a_deeper_aside_resumes_its_parent_without_spending_mainline_ttl():
+    stack = FrameStack(place_ttl=2)
+    stack.advance_chunk("S0", "d1", 0, anchor_time="2024-03-01", place="Seattle")
+    first = stack.advance_chunk("S1", "d1", 1, anchor_time="2023-06-01", depth=1, unit=0)
+    deeper = stack.advance_chunk("S2", "d1", 2, anchor_time="2022-01-01", depth=2, unit=1)
+    assert (first.depth, first.parent_source) == (1, "S0")
+    assert (deeper.depth, deeper.parent_source) == (2, "S1")
+
+    back = stack.advance_chunk("S3", "d1", 3, depth=1, unit=2)
+    assert (back.depth, back.source) == (1, "S3")
+    assert (back.time_mode, back.time_value) == ("after", "2023-06-01")
+    assert back.parent_source == "S0"
+    assert stack.inside_unit(2) and not stack.inside_unit(1)
+    assert (stack.stack[0].source, stack.stack[0].place_ttl) == ("S0", 2)
+
+    mainline = stack.advance_chunk("S4", "d1", 4)
+    assert (mainline.depth, mainline.place_value, mainline.place_ttl) == (0, "Seattle", 1)
+
+
+def _frames_graph():
+    return Graph(":memory:", budget=RequestBudget(strict=False))
+
+
+def _ingest_parts(g, parts, doc="d"):
+    empty = {"entities": [], "facts": [], "events": []}
+    return [
+        g.ingest(part, doc=doc, chunk=str(i), data=empty)["source"] for i, part in enumerate(parts)
+    ]
+
+
+def _by_markers(markers, **signals):
+    """Adapter units split at ``markers`` in order; ``signals`` maps a marker to unit fields."""
+
+    def _segment(text: str) -> list[SourceUnit]:
+        starts = [text.index(m) for m in markers] + [len(text)]
+        return [
+            SourceUnit(starts[i], starts[i + 1], **signals.get(m, {})) for i, m in enumerate(markers)
+        ]
+
+    return _StructuredStubAdapter(_segment)
+
+
+def test_nested_unit_spanning_chunks_keeps_its_time_and_place():
+    g = _frames_graph()
+    try:
+        ids = _ingest_parts(g, ["MAIN-A|", "ASIDE-1|", "ASIDE-2|", "MAIN-B"])
+        g.build_frames(
+            adapter=_by_markers(
+                ("MAIN-A", "ASIDE-1", "MAIN-B"),
+                **{
+                    "MAIN-A": dict(anchor_time="2024-05-01", place="Lima"),
+                    "ASIDE-1": dict(anchor_time="2024-03-01", place="Oslo", depth=1),
+                    "MAIN-B": dict(anchor_time="2024-05-03"),
+                },
+            )
+        )
+        f0, f1, f2, f3 = (g.frame_for(s) for s in ids)
+        assert (f0["depth"], f0["time_value"], f0["place_value"]) == (0, "2024-05-01", "Lima")
+        # Every chunk of the nested unit carries that unit's own time and place.
+        for frame in (f1, f2):
+            assert (frame["depth"], frame["time_value"], frame["place_value"]) == (
+                1,
+                "2024-03-01",
+                "Oslo",
+            )
+            assert frame["parent_source"] == ids[0]
+        assert (f3["depth"], f3["time_mode"], f3["time_value"]) == (0, "exact", "2024-05-03")
+    finally:
+        g.shutdown()
+
+
+def test_chunk_with_several_units_takes_its_last_unit():
+    g = _frames_graph()
+    try:
+        ids = _ingest_parts(g, ["ASIDE|MAIN-A|MAIN-B|", "TAIL"])
+        g.build_frames(
+            adapter=_by_markers(
+                ("ASIDE", "MAIN-A", "MAIN-B", "TAIL"),
+                **{
+                    "ASIDE": dict(anchor_time="2024-03-01", depth=1),
+                    "MAIN-A": dict(anchor_time="2024-05-01"),
+                    "MAIN-B": dict(anchor_time="2024-05-02"),
+                },
+            )
+        )
+        # The aside closes inside the first chunk, which ends on the mainline.
+        f0 = g.frame_for(ids[0])
+        assert (f0["depth"], f0["time_value"]) == (0, "2024-05-02")
+        assert (g.frame_for(ids[1])["time_mode"], g.frame_for(ids[1])["time_value"]) == (
+            "after",
+            "2024-05-02",
+        )
+
+        ids = _ingest_parts(g, ["MAIN-A|ASIDE|", "TAIL"], doc="d2")
+        g.build_frames(
+            docs=["d2"],
+            adapter=_by_markers(
+                ("MAIN-A", "ASIDE", "TAIL"),
+                **{
+                    "MAIN-A": dict(anchor_time="2024-05-01"),
+                    "ASIDE": dict(anchor_time="2024-03-01", depth=1),
+                },
+            ),
+        )
+        # The chunk ends inside the aside; the mainline clock kept its own anchor.
+        f0 = g.frame_for(ids[0])
+        assert (f0["depth"], f0["time_value"]) == (1, "2024-03-01")
+        tail = g.frame_for(ids[1])
+        assert (tail["depth"], tail["time_mode"], tail["time_value"]) == (0, "after", "2024-05-01")
+    finally:
+        g.shutdown()
+
+
+def test_empty_frames_are_not_stored_and_rebuild_clears_stale_rows():
+    g = _frames_graph()
+    try:
+        (sid,) = _ingest_parts(g, ["Dated opening line."])
+        assert g.build_frames()["d"] == 1
+        assert g.store.rows("SELECT COUNT(*) FROM chunk_frames")[0][0] == 0
+        g.build_frames(adapter=_by_markers(("Dated",), **{"Dated": dict(anchor_time="2024-05-01")}))
+        assert g.frame_for(sid)["time_value"] == "2024-05-01"
+        g.build_frames()
+        assert g.frame_for(sid) is None
+        assert g.store.rows("SELECT COUNT(*) FROM chunk_frames")[0][0] == 0
+    finally:
+        g.shutdown()
+
+
+def test_build_frames_only_touches_the_requested_universe():
+    g = _frames_graph()
+    try:
+        _ingest_parts(g, ["Dated opening line."])
+        g.ingest(
+            "Dated opening line.",
+            doc="d",
+            chunk="0",
+            universe="work",
+            data={"entities": [], "facts": [], "events": []},
+        )
+        adapter = _by_markers(("Dated",), **{"Dated": dict(anchor_time="2024-05-01")})
+        assert g.build_frames(adapter=adapter) == {"d": 1}
+        stored = [tuple(r) for r in g.store.rows(
+            "SELECT universe, COUNT(*) FROM chunk_frames GROUP BY universe"
+        )]
+        assert stored == [("__reality__", 1)]
+        assert g.build_frames(universe="work", adapter=adapter) == {"d": 1}
+        assert g.store.rows("SELECT COUNT(*) FROM chunk_frames WHERE universe='work'")[0][0] == 1
+    finally:
+        g.shutdown()
 
 
 def test_default_generic_adapter_does_not_guess_dates_or_places_from_prose():

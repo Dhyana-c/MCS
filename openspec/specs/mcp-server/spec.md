@@ -8,7 +8,7 @@ Expose MCS over Model Context Protocol stdio transport in two explicit, non-over
 ### Requirement: Legacy YAML Mode (`--config` / `MCS_CONFIG`)
 - `mcs_mcp/server.py` (`build_fastmcp`) SHALL register two MCP tools via `FastMCP("mcs-mcp")` from `mcp.server.fastmcp` (requiring `mcp>=1.0,<2.0`):
   - `query(query: str) -> str`: offloads `server.run_query` via `asyncio.to_thread`.
-  - `ingest(text: str, work_id: str | None = None) -> str`: offloads `server.run_ingest` via `asyncio.to_thread`.
+  - `ingest(text: str) -> str`: offloads `server.run_ingest` via `asyncio.to_thread`.
 - Tool exceptions SHALL be caught, logged, and returned as `[error] ...` strings without crashing the stdio server.
 - Missing configuration SHALL fail fast and MUST NOT silently switch to `--host-native`.
 

@@ -70,7 +70,6 @@ class ChatResponse(BaseModel):
 class IngestRequest(BaseModel):
     title: str = ""
     text: str
-    work_id: str | None = None
 
 
 class DemoLoadRequest(BaseModel):
@@ -182,7 +181,8 @@ def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
             raise HTTPException(status_code=503, detail="ingest unavailable")
         title = req.title.strip() or f"note-{hashlib.sha256(text.encode()).hexdigest()[:16]}.txt"
         try:
-            chunks = ingest_doc(text, title, req.work_id or REALITY)
+            # The web UI ingests into the default space only; multi-universe is not a product feature.
+            chunks = ingest_doc(text, title, REALITY)
         except ValueError as exc:
             if str(exc) in {
                 "Changed document or chunk layout requires a new version",

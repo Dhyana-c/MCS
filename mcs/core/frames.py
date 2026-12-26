@@ -11,9 +11,11 @@ boundaries, date jumps, explicit departures, or TTL exhaustion. Nested frames
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from .adapters import GenericTextAdapter, SourceAdapter, SourceUnit, reconstruct_document
+from mcs.stores.graph_store import REALITY
+
+from .adapters import GenericTextAdapter, SourceAdapter, reconstruct_document
 
 DEFAULT_PLACE_TTL = 2
 
@@ -89,55 +91,34 @@ def _compare_dates(a: str, b: str) -> int:
         return -1
     if a[:n] > b[:n]:
         return 1
-    return (len(a) > len(b)) - (len(a) < len(b))
-
-
-def _fold_chunk_signals(starting_units: list[SourceUnit]) -> tuple[str | None, str | None, bool, int, str | None]:
-    """Fold explicit signals from units starting inside one chunk.
-
-    Returns ``(main_anchor, place, departed, depth, nested_time)``.
-    """
-    main_anchor: str | None = None
-    nested_time: str | None = None
-    place: str | None = None
-    departed = False
-    depth = 0
-    for unit in starting_units:
-        if unit.depth > 0:
-            depth = unit.depth
-            if unit.anchor_time:
-                nested_time = unit.anchor_time
-            if unit.place:
-                place = unit.place
-                departed = False
-            elif unit.departed:
-                place = None
-                departed = True
-            continue
-        depth = 0
-        nested_time = None
-        if unit.anchor_time:
-            main_anchor = unit.anchor_time
-        if unit.place:
-            place = unit.place
-            departed = False
-        elif unit.departed:
-            place = None
-            departed = True
-    return main_anchor, place, departed, depth, nested_time
+    return 0
 
 
 class FrameStack:
-    """Switchable stack of multi-axis context frames driven by explicit signals."""
+    """Switchable stack of multi-axis context frames driven by explicit signals.
+
+    Each structural unit of a document advances the stack once. ``owners[i]``
+    records which unit produced the aside at ``stack[i]`` (``None`` for the
+    mainline frame), so a chunk that continues inside a nested unit can carry
+    that unit's frame instead of falling back to the mainline.
+    """
 
     def __init__(self, place_ttl: int = DEFAULT_PLACE_TTL) -> None:
         self.place_ttl = max(0, int(place_ttl))
         self.stack: list[ContextFrame] = []
+        self.owners: list[int | None] = []
 
     def current(self) -> ContextFrame:
         return self.stack[-1] if self.stack else ContextFrame()
 
-    def push(self, frame: ContextFrame, *, parent_source: str | None = None) -> ContextFrame:
+    def push(
+        self,
+        frame: ContextFrame,
+        *,
+        parent_source: str | None = None,
+        depth: int = 1,
+        unit: int | None = None,
+    ) -> ContextFrame:
         parent = (self.current().source or None) if parent_source is None else parent_source
         nested = ContextFrame(
             source=frame.source,
@@ -150,16 +131,28 @@ class FrameStack:
             place_mode=frame.place_mode,
             place_source=frame.place_source,
             place_ttl=frame.place_ttl,
-            depth=len(self.stack),
+            depth=max(1, int(depth)),
             parent_source=parent,
         )
         self.stack.append(nested)
+        self.owners.append(unit)
         return nested
 
     def pop(self) -> ContextFrame | None:
         if len(self.stack) > 1:
+            self.owners.pop()
             return self.stack.pop()
         return None
+
+    def inside_unit(self, unit: int) -> bool:
+        """Whether the active frame is the aside of the nested ``unit``."""
+        return len(self.stack) > 1 and self.owners[-1] == unit
+
+    def carry(self, source: str, doc: str, seq: int) -> ContextFrame:
+        """Re-label the active frame for a chunk that continues the same unit."""
+        moved = replace(self.stack[-1], source=source, doc=doc, seq=seq)
+        self.stack[-1] = moved
+        return moved
 
     def advance_chunk(
         self,
@@ -171,27 +164,74 @@ class FrameStack:
         place: str | None = None,
         departed: bool = False,
         depth: int = 0,
-        nested_time: str | None = None,
+        unit: int | None = None,
     ) -> ContextFrame:
-        """Advance the frame stack across one ordered chunk using explicit signals."""
-        # Pop any prior nested aside before evaluating the next mainline chunk.
-        while len(self.stack) > 1:
-            self.stack.pop()
-        base = self.current()
-        if not self.stack or base.doc != doc:
-            base = ContextFrame(source=source, doc=doc, seq=seq)
-            self.stack = [base]
-        prev_source = base.source if base.source != source else None
+        """Advance the frame stack across one unit (or one chunk carrying no new signal)."""
+        # Leave any aside nested deeper than this unit; a mainline unit leaves all of them.
+        level = max(1, depth)
+        while len(self.stack) > 1 and (depth == 0 or self.stack[-1].depth > level):
+            self.pop()
+        if not self.stack or self.stack[0].doc != doc:
+            self.stack = [ContextFrame(source=source, doc=doc, seq=seq)]
+            self.owners = [None]
+        base = self.stack[0]
+        top = self.current()
+        prev_source = top.source if top.source != source else None
+        if depth > 0:
+            # A nested unit never advances the mainline; an aside already open at its
+            # level is resumed instead of being replaced.
+            aside_time = anchor_time or top.time_value
+            aside_mode = "exact" if anchor_time else ("after" if aside_time else top.time_mode)
+            aside_source = source if anchor_time else top.time_source
+            if len(self.stack) > 1 and top.depth == level:
+                aside = replace(
+                    top,
+                    source=source,
+                    doc=doc,
+                    seq=seq,
+                    time_value=aside_time,
+                    time_mode=aside_mode,
+                    time_source=aside_source,
+                )
+                if place or departed:
+                    aside = replace(
+                        aside,
+                        place_value=place or None,
+                        place_mode="exact" if place else "unknown",
+                        place_source=source if place else None,
+                    )
+                self.stack[-1] = aside
+                self.owners[-1] = unit
+                return aside
+            aside_place = place if place else None
+            return self.push(
+                ContextFrame(
+                    source=source,
+                    doc=doc,
+                    seq=seq,
+                    time_value=aside_time,
+                    time_mode=aside_mode,
+                    time_source=aside_source,
+                    place_value=aside_place,
+                    place_mode="exact" if aside_place else "unknown",
+                    place_source=source if aside_place else None,
+                    place_ttl=0,
+                ),
+                parent_source=prev_source,
+                depth=depth,
+                unit=unit,
+            )
 
         t_val, t_mode, t_src = base.time_value, base.time_mode, base.time_source
         date_changed = False
+        nested_time = None
         if anchor_time:
-            if depth > 0 and nested_time is None:
-                nested_time = anchor_time
-            elif not t_val or _compare_dates(anchor_time, t_val) >= 0:
-                date_changed = bool(t_val and anchor_time != t_val)
-                t_val, t_mode, t_src = anchor_time, "exact", source
-            elif nested_time is None and depth == 0:
+            if not t_val or _compare_dates(anchor_time, t_val) >= 0:
+                date_changed = bool(t_val and _compare_dates(anchor_time, t_val) > 0)
+                # A coarser restatement of the current point never weakens the bound.
+                if not t_val or len(anchor_time) >= len(t_val) or date_changed:
+                    t_val, t_mode, t_src = anchor_time, "exact", source
+            else:
                 # Backward explicit timestamp treated as a non-rewinding nested aside.
                 nested_time = anchor_time
                 depth = 1
@@ -230,8 +270,9 @@ class FrameStack:
             parent_source=None,
         )
         self.stack[0] = mainline
+        self.owners[0] = None
 
-        if depth > 0 or nested_time:
+        if nested_time:
             aside_time = nested_time or t_val
             aside_mode = "exact" if nested_time else t_mode
             aside_place = place if place else None
@@ -249,61 +290,80 @@ class FrameStack:
                     place_ttl=0,
                 ),
                 parent_source=prev_source,
+                depth=depth,
+                unit=unit,
             )
         return mainline
+
+
+def _chunk_frame(stack, units, source_id, doc, seq, cs, ce):
+    """Frame of the chunk ``[cs, ce)``: every unit starting inside it advances the
+    stack in order; a chunk with no starting unit continues the unit it sits in."""
+    frame = None
+    for index, unit in enumerate(units):
+        if cs <= unit.start < ce:
+            frame = stack.advance_chunk(
+                source_id,
+                doc,
+                seq,
+                anchor_time=unit.anchor_time,
+                place=unit.place,
+                departed=unit.departed,
+                depth=unit.depth,
+                unit=index,
+            )
+    if frame is not None:
+        return frame
+    enclosing = next(
+        (i for i in range(len(units) - 1, -1, -1) if units[i].start < cs < units[i].end),
+        None,
+    )
+    if enclosing is not None and stack.inside_unit(enclosing):
+        return stack.carry(source_id, doc, seq)
+    return stack.advance_chunk(source_id, doc, seq)
 
 
 def build_document_frames(
     graph,
     docs=None,
     *,
+    universe: str = REALITY,
     place_ttl: int = DEFAULT_PLACE_TTL,
     adapter: SourceAdapter | None = None,
 ) -> dict[str, int]:
-    """Compute and persist ``chunk_frames`` from structured adapter signals."""
+    """Compute and persist ``chunk_frames`` for ``universe`` from structured adapter signals."""
+    if graph.store.readonly:
+        raise PermissionError("Database is opened in read-only mode")
     if not graph.store.has_table("chunk_frames"):
-        raise RuntimeError("Database is read-only or missing chunk_frames table")
+        raise RuntimeError("Database is missing the chunk_frames table")
     active_adapter = adapter or GenericTextAdapter()
     with graph.lock:
         if docs is None:
-            targets = graph.store.rows("SELECT DISTINCT universe, doc FROM documents")
+            targets = graph.store.rows(
+                "SELECT DISTINCT doc FROM documents WHERE universe=? ORDER BY doc", universe
+            )
         else:
             doc_list = list(dict.fromkeys(docs))
             if not doc_list:
                 return {}
             marks = ",".join("?" for _ in doc_list)
             targets = graph.store.rows(
-                f"SELECT DISTINCT universe, doc FROM documents WHERE doc IN ({marks})",
+                f"SELECT DISTINCT doc FROM documents WHERE universe=? AND doc IN ({marks}) ORDER BY doc",
+                universe,
                 *doc_list,
             )
         stats: dict[str, int] = {}
         rows_to_write: list[tuple] = []
-        for universe, doc in targets:
-            _oid, _title, full_text, chunk_spans = reconstruct_document(
-                graph.store, universe, doc
-            )
+        for (doc,) in targets:
+            _oid, _title, full_text, chunk_spans = reconstruct_document(graph.store, universe, doc)
             if not chunk_spans:
                 continue
             units = active_adapter.segment(full_text)
             stack = FrameStack(place_ttl=place_ttl)
             for seq, (source_id, cs, ce) in enumerate(chunk_spans):
-                starting = [u for u in units if cs <= u.start < ce]
-                main_anchor, place, departed, depth, nested_time = _fold_chunk_signals(starting)
-                if not starting:
-                    # Continuation chunk inside a nested unit retains its depth without re-anchoring.
-                    enclosing = [u for u in units if u.start < ce and u.end > cs]
-                    if enclosing and enclosing[-1].depth > 0:
-                        depth = enclosing[-1].depth
-                frame = stack.advance_chunk(
-                    source_id,
-                    doc,
-                    seq,
-                    anchor_time=main_anchor,
-                    place=place,
-                    departed=departed,
-                    depth=depth,
-                    nested_time=nested_time,
-                )
+                frame = _chunk_frame(stack, units, source_id, doc, seq, cs, ce)
+                if frame.is_empty():
+                    continue
                 rows_to_write.append(
                     (
                         frame.source,
@@ -324,7 +384,11 @@ def build_document_frames(
             stats[doc] = len(chunk_spans)
         with graph.store.write() as db:
             db.executemany(
-                """INSERT OR REPLACE INTO chunk_frames(
+                "DELETE FROM chunk_frames WHERE universe=? AND doc=?",
+                [(universe, doc) for (doc,) in targets],
+            )
+            db.executemany(
+                """INSERT INTO chunk_frames(
                        source, universe, doc, seq,
                        time_value, time_mode, time_source,
                        place_value, place_mode, place_source, place_ttl,

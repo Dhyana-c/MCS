@@ -169,8 +169,10 @@ def build_hub_summaries(
     min_facts: int = 12,
 ) -> dict[str, dict]:
     """Build or refresh derived L2 summary groups for oversized hub entities."""
+    if graph.store.readonly:
+        raise PermissionError("Database is opened in read-only mode")
     if not graph.store.has_table("summaries"):
-        raise RuntimeError("Database is read-only or missing summaries table")
+        raise RuntimeError("Database is missing the summaries table")
     if centers is None:
         with graph.lock:
             selected = [row["src"] for row in graph.pressure()]
@@ -381,9 +383,11 @@ def build_checkpoints(
 
     Never modifies ``originals``, ``documents``, ``nodes``, or ``evidence``.
     """
+    if graph.store.readonly:
+        raise PermissionError("Database is opened in read-only mode")
     cols = _summary_columns(graph.store)
     if not cols or "scope" not in cols:
-        raise RuntimeError("Database is read-only or missing upgraded summaries table")
+        raise RuntimeError("Database is missing the upgraded summaries table")
     max_span = max(1000, int(max_span_chars))
     batch_limit = max(500, min(int(chunk_batch_chars), max_span))
     fp = _model_fingerprint(graph, model_fp)

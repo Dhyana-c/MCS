@@ -10,6 +10,7 @@ import time
 import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass
+from itertools import islice
 
 from mcs.stores.graph_store import digest
 
@@ -312,7 +313,6 @@ class Index:
             return []
         focus, original = vectors
         ranked = []
-        from itertools import islice
 
         import numpy as np
 

@@ -8,7 +8,6 @@ import numpy as np
 
 from mcs import Graph, RequestBudget
 from mcs.core.summaries import cluster_facts
-from mcs_agent.answerer import ANSWER_SYSTEM_PROMPT
 from tests.graph_helpers import counter, provider
 
 
@@ -57,8 +56,12 @@ def test_hub_summaries_preserve_bipartite_graph_and_support_drilldown(tmp_path):
             for i in range(18)
         ]
         res = g.ingest(
-            " ".join(f"Fact {i}." for i in range(18)),
-            data={"entities": [{"id": "u", "name": "User", "quote": "Fact 0."}], "facts": facts, "events": []},
+            "User log. " + " ".join(f"Fact {i}." for i in range(18)),
+            data={
+                "entities": [{"id": "u", "name": "User", "quote": "User log."}],
+                "facts": facts,
+                "events": [],
+            },
         )
         user_id = res["entities"]["u"]
         nodes_before = g.store.rows("SELECT COUNT(*) FROM nodes")[0][0]
@@ -263,9 +266,3 @@ def test_legacy_summaries_table_migrates_preserving_hub_rows(tmp_path):
         assert g2.store.rows("PRAGMA foreign_key_check") == []
     finally:
         g2.shutdown()
-
-
-def test_answerer_prompt_abstains_instead_of_substituting_neighbors():
-    assert "abstain plainly on that requested item first" in ANSWER_SYSTEM_PROMPT
-    assert "do not substitute related neighbor facts" in ANSWER_SYSTEM_PROMPT
-    assert "give the best-supported ordered answer or summary directly first" in ANSWER_SYSTEM_PROMPT

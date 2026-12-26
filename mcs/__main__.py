@@ -7,9 +7,12 @@ import json
 import os
 from pathlib import Path
 
+from mcs.core.audit import replay
 from mcs.core.config_env import resolve_settings
 from mcs.core.index import configured_embedding
+from mcs.core.inspection import lineage, timeline
 from mcs.core.llms import build_llm
+from mcs.core.migrate import migrate
 from mcs.core.quickstart import get_quickstart_story, load_quickstart_demo
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import REALITY, storage_layout
@@ -132,8 +135,6 @@ def main():
             p.error("reindex requires an enabled embedding backend")
         encoder = configured_embedding(vectors=True)
     if args.action == "migrate":
-        from .core.migrate import migrate
-
         if not args.source or not args.target:
             p.error("migrate requires --source and --target")
         if not args.allow_estimate:
@@ -166,13 +167,9 @@ def main():
         print(json.dumps(report, ensure_ascii=False))
         return
     if args.action == "replay":
-        from .core.audit import replay
-
         if not args.trace_db or not Path(args.trace_db).is_file() or not args.value:
             p.error("Specify a trace database and run ID")
         if args.html:
-            from .core.inspection import timeline
-
             html = timeline(args.value, replay(args.trace_db, args.value))
             with args.html.open("x", encoding="utf-8") as out:
                 out.write(html)
@@ -218,8 +215,6 @@ def main():
         try:
             if args.action == "history":
                 if args.html:
-                    from .core.inspection import lineage
-
                     with args.html.open("x", encoding="utf-8") as out:
                         out.write(lineage(graph, args.value))
                 else:

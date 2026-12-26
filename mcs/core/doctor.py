@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 from mcs.core.config_env import resolve_settings, supported_providers
+from mcs.core.index import configured_embedding
 from mcs.core.llms import build_llm
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs.stores.graph_store import storage_layout
@@ -113,8 +114,6 @@ def run_doctor(*, db_path: str | None = None, live: bool = False) -> dict:
         )
         emb_detail = f"{settings.embedding_url} — {detail}"
     else:
-        from .index import configured_embedding
-
         try:
             encoder = configured_embedding()
             emb_detail = f"local {encoder.root}" if encoder else "keyword only"

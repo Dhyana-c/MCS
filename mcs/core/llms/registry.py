@@ -36,6 +36,7 @@ def build_llm(
     base_url: str | None = None,
     auth_token: str | None = None,
     thinking: str | None = None,
+    timeout: float | None = None,
 ) -> AgentLLMInterface:
     """Instantiate a built-in LLM backend shared by ``Graph``, CLI, and ``mcs_agent``."""
     if provider not in AGENT_LLM_REGISTRY and provider != "openai":
@@ -52,11 +53,13 @@ def build_llm(
             api_key=api_key,
             base_url=endpoint,
             auth_token=auth_token,
+            timeout=timeout,
         )
     return adapter(
         model,
         api_key=api_key or ("local" if provider == "ollama" else ""),
         base_url=endpoint,
         auth_token=auth_token,
+        timeout=timeout,
         **({"thinking": thinking} if thinking else {}),
     )

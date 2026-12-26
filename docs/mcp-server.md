@@ -117,7 +117,7 @@ Claude Desktop 示例（`claude_desktop_config.json`）：
 | 工具 | 参数 | 返回 |
 |---|---|---|
 | `query` | `query: str` | `agent.chat(query)` 返回的自然语言答复 |
-| `ingest` | `text: str, work_id: str \| None = None` | `agent.memory.learn(text, work_id=work_id)` 返回的状态摘要 |
+| `ingest` | `text: str` | `agent.memory.learn(text)` 返回的状态摘要 |
 
 ## 4. 线程模型与退出清理
 

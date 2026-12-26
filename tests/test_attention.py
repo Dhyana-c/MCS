@@ -210,7 +210,7 @@ def test_optional_review_cannot_overrun_task_budget():
     agent.memory.read_source = lambda node_id: f"[id:{node_id}] 记录"
     try:
         reply = agent.chat("比较")
-        assert "before review completed" in reply and "初步 [R1]" in reply
+        assert "复核完成前的初步回答" in reply and "初步 [R1]" in reply
     finally:
         agent.memory.shutdown()
 

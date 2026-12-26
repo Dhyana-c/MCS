@@ -15,7 +15,12 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["format_ingest_status"]
+__all__ = ["display", "format_ingest_status"]
+
+
+def display(row: Any) -> str:
+    """One-line rendering of a node row: ``[id:...] kind name content``."""
+    return f"[id:{row['id']}] {row['kind']} {row['name']} {row['content']}"
 
 
 def format_ingest_status(wctx: Any) -> str:

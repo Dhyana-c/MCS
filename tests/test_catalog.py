@@ -6,9 +6,10 @@ import json
 import re
 
 from mcs import Graph, RequestBudget
-from mcs.core.adapters import SourceUnit, make_preview
+from mcs.core.adapters import SourceUnit, make_preview, reconstruct_document
 from mcs.core.catalog import segment_document
 from mcs.core.provenance import capture
+from mcs.stores.graph_store import REALITY
 from mcs_agent import MemoryAgent
 from mcs_agent.attention import Attention, compact_frame
 from mcs_agent.focus import QueryState
@@ -55,7 +56,7 @@ def test_segment_document_generic_and_custom_adapter():
     custom = (
         "[0] @2024-03-03 Alice: Hello, I am starting a project.\n"
         "[1] Bob: Great! What is the goal?\n"
-        "[2] Alice: Launching by May 1, 2026 with Patrick advising me.\n"
+        "[2] Alice: Launching by May 1, 2026 with Priya advising me.\n"
     )
     segs = segment_document(custom, adapter=_MarkerAdapter())
     assert len(segs) == 3
@@ -70,6 +71,50 @@ def test_segment_document_generic_and_custom_adapter():
     assert segs[2].session_time == "2024-03-03" and segs[2].time_mode == "after"
 
 
+def test_segment_document_derives_time_like_the_frame_stack():
+    class _Units:
+        def segment(self, text: str) -> list[SourceUnit]:
+            return [
+                SourceUnit(0, 5, anchor_time="2024-05-01"),
+                SourceUnit(5, 10, anchor_time="2024-03-01"),
+                SourceUnit(10, 15),
+                SourceUnit(15, 20, anchor_time="2024-06-01", depth=1),
+                SourceUnit(20, 25),
+            ]
+
+    segs = segment_document("x" * 25, adapter=_Units())
+    # A backward or nested anchor labels only its own unit; the mainline never rewinds.
+    assert [(s.time_mode, s.session_time) for s in segs] == [
+        ("exact", "2024-05-01"),
+        ("exact", "2024-03-01"),
+        ("after", "2024-05-01"),
+        ("exact", "2024-06-01"),
+        ("after", "2024-05-01"),
+    ]
+
+
+def test_reconstruct_document_orders_chunks_and_keeps_one_coordinate_space(tmp_path):
+    g = Graph(str(tmp_path / "order.db"), budget=RequestBudget(strict=False))
+    try:
+        empty = {"entities": [], "facts": [], "events": []}
+        for name, body in (("part_10", "late "), ("part_2", "early "), ("part_1", "first ")):
+            g.ingest(body, doc="loose", chunk=name, data=empty)
+        _oid, _title, text, spans = reconstruct_document(g.store, REALITY, "loose")
+        # Chunk names order numerically and positions count over the rebuilt text.
+        assert text == "first early late "
+        assert [(start, end) for _sid, start, end in spans] == [(0, 6), (6, 12), (12, 17)]
+
+        g.writer.ask = lambda *args: dict(entities=[], facts=[], events=[])
+        g.ingest_document("abcdefgh", "versioned", chunk_chars=4)
+        g.ingest("tail", doc="versioned", chunk=" loose", data=empty)
+        _oid, _title, text, spans = reconstruct_document(g.store, REALITY, "versioned")
+        # One chunk without a position sends the whole document to concatenation coordinates.
+        assert text == "abcd" + "efgh" + "tail"
+        assert [(start, end) for _sid, start, end in spans] == [(0, 4), (4, 8), (8, 12)]
+    finally:
+        g.shutdown()
+
+
 def test_graph_catalog_merges_cross_chunk_segments_and_extends_recall(tmp_path):
     db_path = tmp_path / "catalog.db"
     adapter = _MarkerAdapter()
@@ -80,15 +125,15 @@ def test_graph_catalog_merges_cross_chunk_segments_and_extends_recall(tmp_path):
     )
     try:
         batch1 = (
-            "[0] @2024-03-01 Alice: Talking about Patrick's early advice "
+            "[0] @2024-03-01 Alice: Talking about Priya's early advice "
             "on interviews and preparing a calm structure.\n"
             "[1] Bob: Sure, start with the STAR framework.\n"
-            "[2] Alice: Later I want to revisit Patrick's workshop notes and leadership ideas "
+            "[2] Alice: Later I want to revisit Priya's workshop notes and leadership ideas "
             + ("with more context " * 10)
             + "after my sprint.\n"
         )
         batch2 = (
-            "[10] @2024-04-10 Alice: Update on sleep and Patrick check-in.\n"
+            "[10] @2024-04-10 Alice: Update on sleep and Priya check-in.\n"
             "[11] Bob: Good progress.\n"
         )
         g.ingest_document(batch1, "conv_batch_1", chunk_chars=140)
@@ -104,20 +149,20 @@ def test_graph_catalog_merges_cross_chunk_segments_and_extends_recall(tmp_path):
         assert "speaker='User'" not in cat
 
         seg_page1 = g.recall(
-            limit=2, offset=0, speaker="Alice", query="Patrick", view="segments"
+            limit=2, offset=0, speaker="Alice", query="Priya", view="segments"
         )
         assert "[segments 1-2/3" in seg_page1
         assert "#0|" in seg_page1 and "#2|" in seg_page1
         assert "[next offset=2]" in seg_page1
 
         seg_page2 = g.recall(
-            limit=2, offset=2, order="asc", speaker="Alice", query="Patrick", view="segments"
+            limit=2, offset=2, order="asc", speaker="Alice", query="Priya", view="segments"
         )
         assert "[segments 3-3/3" in seg_page2
         assert "#10|" in seg_page2
 
         s0 = g.store.rows("SELECT id FROM documents WHERE doc='conv_batch_1' LIMIT 1")[0][0]
-        by_chunk = g.recall(limit=5, order="asc", doc=s0, query="Patrick", view="segments")
+        by_chunk = g.recall(limit=5, order="asc", doc=s0, query="Priya", view="segments")
         assert "[segments 1-2/2" in by_chunk
         assert "#0|" in by_chunk and "#2|" in by_chunk
 
@@ -214,7 +259,7 @@ def test_read_source_seg_auto_advance_and_generic_evidence_lanes(tmp_path):
             + ("details " * 25)
             + "END_MARKER_ONE.\n"
             "[1] Bob: Reply one.\n"
-            "[2] Alice: Second utterance about Patrick.\n"
+            "[2] Alice: Second utterance about Priya.\n"
             "[3] Bob: Reply two.\n"
         )
         g.ingest_document(long_doc, "chat_batch_1", chunk_chars=140)
@@ -245,6 +290,10 @@ def test_read_source_seg_auto_advance_and_generic_evidence_lanes(tmp_path):
         state.execute(agent, call1, traces)
         assert "[auto-advanced past 2 duplicate segments]" in state.records["R2"].text
         assert "[seg:1.3]" in state.records["R2"].text
+        # The record keeps the offset the model asked for; the hop is noted and traced on its own.
+        assert '"offset": 0' in state.records["R2"].label
+        assert "[auto-advanced 1 page(s)]" in state.records["R2"].label
+        assert [t.tool_name for t in traces] == ["recall", "recall", "recall"]
 
         call_read = {
             "id": "c_read",

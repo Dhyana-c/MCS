@@ -16,7 +16,14 @@ from dataclasses import dataclass
 
 from mcs.stores.graph_store import REALITY, digest
 
-from .adapters import GenericTextAdapter, SourceAdapter, make_preview, reconstruct_document
+from .adapters import (
+    GenericTextAdapter,
+    SourceAdapter,
+    make_preview,
+    natural_key,
+    reconstruct_document,
+)
+from .frames import FrameStack
 from .summaries import list_checkpoints
 
 _TERMS = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+", re.I)
@@ -89,11 +96,6 @@ class RawSegment:
     preview: str
 
 
-def _natural_key(name: str) -> tuple:
-    parts = re.split(r"(\d+)", name.lower())
-    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
-
-
 def _terms(text: str) -> set[str]:
     out: set[str] = set()
     for word in _TERMS.findall(text.lower()):
@@ -112,22 +114,27 @@ def segment_document(
     """Segment a document via ``adapter`` (default: ``GenericTextAdapter``)."""
     active_adapter = adapter or GenericTextAdapter()
     units = active_adapter.segment(text)
+    stack = FrameStack()
     segments: list[RawSegment] = []
-    cur_time: str | None = None
-    cur_mode = "unknown"
-    for unit in units:
-        if unit.anchor_time:
-            cur_time, cur_mode = unit.anchor_time, "exact"
-        elif cur_time:
-            cur_mode = "after"
+    for index, unit in enumerate(units):
+        frame = stack.advance_chunk(
+            "",
+            "",
+            index,
+            anchor_time=unit.anchor_time,
+            place=unit.place,
+            departed=unit.departed,
+            depth=unit.depth,
+            unit=index,
+        )
         segments.append(
             RawSegment(
                 start=unit.start,
                 end=unit.end,
                 speaker=unit.role,
                 turn_id=unit.seq_id,
-                session_time=cur_time,
-                time_mode=cur_mode,
+                session_time=frame.time_value,
+                time_mode=frame.time_mode,
                 preview=unit.preview or make_preview(text[unit.start : unit.end]),
             )
         )
@@ -142,8 +149,10 @@ def build_source_catalog(
     adapter: SourceAdapter | None = None,
 ) -> dict[str, int]:
     """Derive ``source_docs`` and ``source_segments`` from stored originals/chunks."""
+    if graph.store.readonly:
+        raise PermissionError("Database is opened in read-only mode")
     if not graph.store.has_table("source_docs") or not graph.store.has_table("source_segments"):
-        raise RuntimeError("Database is read-only or missing source catalog tables")
+        raise RuntimeError("Database is missing the source catalog tables")
     active_adapter = adapter or GenericTextAdapter()
     with graph.lock:
         all_docs = sorted(
@@ -153,7 +162,7 @@ def build_source_catalog(
                     "SELECT DISTINCT doc FROM documents WHERE universe=?", universe
                 )
             ),
-            key=_natural_key,
+            key=natural_key,
         )
         seq_map = {d: i + 1 for i, d in enumerate(all_docs)}
         if docs is None:

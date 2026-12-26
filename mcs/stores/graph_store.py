@@ -160,6 +160,9 @@ class Store:
                 raise
             return
         if path and str(path) != ":memory:":
+            # Pin a relative path to the working directory at open time, so a later
+            # change of directory cannot redirect the same database elsewhere.
+            path = str(Path(path).expanduser().resolve())
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=10)
         self.db.row_factory = sqlite3.Row

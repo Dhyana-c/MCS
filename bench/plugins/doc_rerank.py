@@ -14,14 +14,85 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from mcs.core.ranking import aggregate_docs as aggregate_docs
-from mcs.core.ranking import doc_rerank as doc_rerank
+from mcs.core.ranking import STOPWORDS, rank_documents
+from mcs.utils.tokenizer import ChineseTokenizer
 
 if TYPE_CHECKING:
     from mcs.entities.graph import Node
 logger = logging.getLogger(__name__)
+
+# 标题（doc_id）加权，与核心词法打分的标题权重一致
+TITLE_WEIGHT = 2.0
+
+
+def _tokenize(text: str | None, tokenizer: ChineseTokenizer) -> set[str]:
+    """小写、去停用词后的 token 集合。"""
+    if not text:
+        return set()
+    return {
+        tok.lower()
+        for tok in tokenizer.tokenize(text)
+        if tok and not tok.isspace() and tok.lower() not in STOPWORDS
+    }
+
+
+def _source_doc_ids(node: Any) -> list[str]:
+    """取一个节点的来源文档 id 列表（兼容 Source 对象与 dict）。"""
+    sources = (getattr(node, "extensions", {}) or {}).get("source_tracking", {}).get("sources", [])
+    out: list[str] = []
+    for s in sources:
+        if hasattr(s, "doc_id"):
+            doc = s.doc_id
+        elif isinstance(s, dict):
+            doc = s.get("doc_id")
+        else:
+            doc = None
+        if doc:
+            out.append(doc)
+    return out
+
+
+def _node_text(node: Any) -> str:
+    """节点的可打分文本：name + content + statements。"""
+    parts = [getattr(node, "name", "") or "", getattr(node, "content", "") or ""]
+    stmts = (getattr(node, "extensions", {}) or {}).get("statements", {}).get("items", [])
+    parts.extend(s for s in stmts if isinstance(s, str))
+    return " ".join(p for p in parts if p)
+
+
+def aggregate_docs(nodes: list[Node]) -> dict[str, dict]:
+    """把召回节点按 `doc_id` 反向聚合。
+
+    返回 ``doc_id -> {"title": doc_id, "texts": [节点文本...], "rank": 首次出现序}``。
+    ``rank`` 用于同分时保持原 ``retrieved_docs`` 的稳定顺序。
+    """
+    docs: dict[str, dict] = {}
+    for i, node in enumerate(nodes):
+        text = _node_text(node)
+        for doc in _source_doc_ids(node):
+            slot = docs.setdefault(doc, {"title": doc, "texts": [], "rank": i})
+            if text:
+                slot["texts"].append(text)
+    return docs
+
+
+def doc_rerank(
+    nodes: list[Node],
+    query: str,
+    top_n: int | None = None,
+    min_score: float = 0.0,
+) -> list[str]:
+    """对召回节点映射的候选文档按 query 文档级相关性重排，返回**文档 id 列表**。
+
+    - 空召回 / 无 `doc_id` → 返回 ``[]``（不报错）。
+    - ``min_score`` 过滤低相关（默认 0.0 不误杀）；``top_n`` 截断（默认 None 不截断）。
+    - 同分按首次出现序稳定排序（退化为原 `retrieved_docs` 顺序）。
+    """
+    if not nodes:
+        return []
+    return rank_documents(aggregate_docs(nodes), query, top_n, min_score)
 
 # ---------------------------------------------------------------------------
 # LLM 语义文档重排

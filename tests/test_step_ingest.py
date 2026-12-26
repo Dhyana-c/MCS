@@ -628,20 +628,20 @@ def test_entity_vector_threshold_keeps_all_qualifying_candidates(tmp_path):
 def test_ingest_alias_guards_block_substrings_pronouns_and_conflicts(tmp_path: Path):
     graph = Graph(tmp_path / "aliases.db", llm=None, budget=RequestBudget(strict=False))
     try:
-        # 1. Seed Caroline and Melanie; same-chunk duplicate 'Mel' must not attach to either,
-        # 'Car' (substring of Caroline) and 'they' (pronoun) must be dropped.
+        # 1. Seed Rosalind and Beverly; same-chunk duplicate 'Bev' must not attach to either,
+        # 'Ros' (substring of Rosalind) and 'they' (pronoun) must be dropped.
         r1 = graph.ingest(
-            "Caroline: Thanks, Mel! They are great.",
+            "Rosalind: Thanks, Beverly! They are great.",
             doc="s1",
             data={
                 "entities": [
                     {
                         "id": "c",
-                        "name": "Caroline",
-                        "quote": "Caroline",
-                        "aliases": ["Car", "They", "Mel"],
+                        "name": "Rosalind",
+                        "quote": "Rosalind",
+                        "aliases": ["Ros", "They", "Bev"],
                     },
-                    {"id": "m", "name": "Melanie", "quote": "Mel", "aliases": ["Mel"]},
+                    {"id": "m", "name": "Beverly", "quote": "Beverly", "aliases": ["Bev"]},
                 ],
                 "facts": [],
                 "events": [],
@@ -651,17 +651,17 @@ def test_ingest_alias_guards_block_substrings_pronouns_and_conflicts(tmp_path: P
         car, mel = r1["entities"]["c"], r1["entities"]["m"]
         assert sorted(
             r[0] for r in graph.store.rows("SELECT name FROM aliases WHERE entity=?", car)
-        ) == ["caroline"]
+        ) == ["rosalind"]
         assert sorted(
             r[0] for r in graph.store.rows("SELECT name FROM aliases WHERE entity=?", mel)
-        ) == ["melanie"]
+        ) == ["beverly"]
 
-        # 2. Register legitimate nickname 'Mel' on Melanie cleanly.
+        # 2. Register legitimate nickname 'Bev' on Beverly cleanly.
         graph.ingest(
-            "Caroline greeted Mel again.",
+            "Rosalind greeted Beverly, known as Bev, again.",
             doc="s2",
             data={
-                "entities": [{"id": "m", "name": "Melanie", "quote": "Mel", "aliases": ["Mel"]}],
+                "entities": [{"id": "m", "name": "Beverly", "quote": "Bev", "aliases": ["Bev"]}],
                 "facts": [],
                 "events": [],
             },
@@ -669,15 +669,15 @@ def test_ingest_alias_guards_block_substrings_pronouns_and_conflicts(tmp_path: P
         )
         assert sorted(
             r[0] for r in graph.store.rows("SELECT name FROM aliases WHERE entity=?", mel)
-        ) == ["mel", "melanie"]
+        ) == ["bev", "beverly"]
 
-        # 3. Cross-chunk conflict: merging into Caroline with differing name='Mel' or alias='Mel'
-        # must NOT copy 'Mel' onto Caroline.
+        # 3. Cross-chunk conflict: merging into Rosalind with differing name='Bev' or alias='Bev'
+        # must NOT copy 'Bev' onto Rosalind.
         graph.ingest(
-            "Mel visited Caroline.",
+            "Bev visited Rosalind.",
             doc="s3",
             data={
-                "entities": [{"id": "c", "name": "Mel", "quote": "Mel", "aliases": ["Mel"]}],
+                "entities": [{"id": "c", "name": "Bev", "quote": "Bev", "aliases": ["Bev"]}],
                 "facts": [],
                 "events": [],
             },
@@ -685,14 +685,14 @@ def test_ingest_alias_guards_block_substrings_pronouns_and_conflicts(tmp_path: P
         )
         assert sorted(
             r[0] for r in graph.store.rows("SELECT name FROM aliases WHERE entity=?", car)
-        ) == ["caroline"]
+        ) == ["rosalind"]
 
-        # 4. Non-conflicting abbreviation merge into Caroline still registers cleanly.
+        # 4. Non-conflicting abbreviation merge into Rosalind still registers cleanly.
         graph.ingest(
-            "Caro arrived.",
+            "Rosa arrived.",
             doc="s4",
             data={
-                "entities": [{"id": "c", "name": "Caro", "quote": "Caro", "aliases": []}],
+                "entities": [{"id": "c", "name": "Rosa", "quote": "Rosa", "aliases": []}],
                 "facts": [],
                 "events": [],
             },
@@ -700,14 +700,14 @@ def test_ingest_alias_guards_block_substrings_pronouns_and_conflicts(tmp_path: P
         )
         assert sorted(
             r[0] for r in graph.store.rows("SELECT name FROM aliases WHERE entity=?", car)
-        ) == ["caro", "caroline"]
+        ) == ["rosa", "rosalind"]
 
         # 5. Distinct new entities sharing the same canonical name both keep it for disambiguation.
         r5 = graph.ingest(
-            "Another Caroline joined.",
+            "Another Rosalind joined.",
             doc="s5",
             data={
-                "entities": [{"id": "c2", "name": "Caroline", "quote": "Caroline"}],
+                "entities": [{"id": "c2", "name": "Rosalind", "quote": "Rosalind"}],
                 "facts": [],
                 "events": [],
             },
@@ -717,7 +717,7 @@ def test_ingest_alias_guards_block_substrings_pronouns_and_conflicts(tmp_path: P
         assert c2 != car
         assert sorted(
             r[0] for r in graph.store.rows("SELECT name FROM aliases WHERE entity=?", c2)
-        ) == ["caroline"]
+        ) == ["rosalind"]
     finally:
         graph.shutdown()
 

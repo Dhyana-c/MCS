@@ -13,6 +13,9 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+from mcs.core.graph import Graph
+from mcs.core.request_budget import RequestBudget
+
 SKILL_NAME = "mcs-memory"
 SERVER_NAME = "mcs"
 _TOML_HEADER = f"[mcp_servers.{SERVER_NAME}]"
@@ -289,9 +292,6 @@ def install_host(
 
     if not dry_run:
         if init_db:
-            from mcs.core.graph import Graph
-            from mcs.core.request_budget import RequestBudget
-
             Graph(db, llm=None, readonly=False, budget=RequestBudget(strict=False)).shutdown()
         for op, path, content in writes:
             if op == "write" and content is not None:

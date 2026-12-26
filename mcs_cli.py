@@ -13,6 +13,15 @@ import argparse
 import json
 import sys
 
+from mcs.__main__ import main as mcs_main
+from mcs.core.config_env import resolve_settings
+from mcs.core.doctor import format_doctor_report, run_doctor
+from mcs.core.graph import Graph
+from mcs.core.models import main as models_main
+from mcs.core.request_budget import RequestBudget
+from mcs_agent.__main__ import main as agent_main
+from mcs_mcp.installer import install_host
+
 
 def _run_serve(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
@@ -50,8 +59,6 @@ def _run_serve(argv: list[str]) -> None:
 
 
 def _run_doctor(argv: list[str]) -> int:
-    from mcs.core.doctor import format_doctor_report, run_doctor
-
     parser = argparse.ArgumentParser(
         prog="mcs doctor",
         description="Check Python, dependencies, config, database, and optional services.",
@@ -71,9 +78,6 @@ def _run_doctor(argv: list[str]) -> int:
 
 
 def _run_revisions(argv: list[str]) -> int:
-    from mcs.core.graph import Graph
-    from mcs.core.request_budget import RequestBudget
-
     parser = argparse.ArgumentParser(
         prog="mcs revisions",
         description="Inspect, approve, reject, or undo pending graph revision proposals without an API key.",
@@ -107,8 +111,6 @@ def _run_revisions(argv: list[str]) -> int:
     p_undo = sub.add_parser("undo", help="Undo an applied revision proposal.")
     p_undo.add_argument("id")
     _add_db(p_undo)
-
-    from mcs.core.config_env import resolve_settings
 
     args = parser.parse_args(argv)
     db_path = args.db or resolve_settings(default_db="").db_path
@@ -155,8 +157,6 @@ def _run_revisions(argv: list[str]) -> int:
 
 
 def _run_install_host(argv: list[str]) -> int:
-    from mcs_mcp.installer import install_host
-
     parser = argparse.ArgumentParser(
         prog="mcs install-host",
         description="Install, preview, or uninstall MCS host-native MCP config and Skill.",
@@ -215,8 +215,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     cmd, rest = args[0], args[1:]
     if cmd == "models":
-        from mcs.core.models import main as models_main
-
         return models_main(rest)
     if cmd == "serve":
         _run_serve(rest)
@@ -228,11 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "install-host":
         return _run_install_host(rest)
     if cmd in ("query", "evaluate"):
-        from mcs_agent.__main__ import main as agent_main
-
         agent_main(args)
         return 0
-    from mcs.__main__ import main as mcs_main
 
     old_argv = sys.argv
     sys.argv = ["mcs", *args]

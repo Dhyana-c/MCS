@@ -261,31 +261,26 @@ def test_bulk_ingest_speakers_bind_and_protect_non_speakers(tmp_path):
     def complete(p):
         sys_msg = p["messages"][0]["content"]
         usr_msg = p["messages"][1]["content"]
-        if "Classify whether each extracted entity refers to the persistent dialogue speaker" in sys_msg:
-            items = _json.loads(usr_msg)
-            return {
-                "content": _json.dumps(
-                    {"speakers": [it["id"] for it in items if "model" not in it["description"]]}
-                )
-            }
         if "Compare" in sys_msg or "matches" in sys_msg:
             resolve_candidates.append(_json.loads(usr_msg))
             return {"content": '{"matches":{}}'}
-        if "Turn 1" in usr_msg:
+        if "class Robin" not in usr_msg:
             return {
                 "content": _json.dumps(
                     {
                         "entities": [
                             {
                                 "id": "u",
-                                "name": "User",
+                                "name": "Robin",
                                 "description": "person asking about Flask",
-                                "quote": "User",
+                                "quote": "Robin",
                                 "aliases": ["buddy"],
                             },
                             {"id": "f", "name": "Flask", "description": "framework", "quote": "Flask"},
                         ],
-                        "facts": [{"text": "User uses Flask", "refs": ["u", "f"], "quote": "User: I use Flask, buddy."}],
+                        "facts": [
+                            {"text": "Robin uses Flask", "refs": ["u", "f"], "quote": "Robin: I use Flask, buddy."}
+                        ],
                         "events": [],
                     }
                 )
@@ -296,49 +291,111 @@ def test_bulk_ingest_speakers_bind_and_protect_non_speakers(tmp_path):
                     "entities": [
                         {
                             "id": "u_spk",
-                            "name": "User",
+                            "name": "Robin",
                             "description": "person adding SQLAlchemy",
-                            "quote": "User",
+                            "quote": "Robin",
                             "aliases": [],
                         },
                         {
                             "id": "u_cls",
-                            "name": "User",
+                            "name": "Robin",
                             "description": "SQLAlchemy model class",
-                            "quote": "class User",
+                            "quote": "class Robin",
                             "aliases": [],
                         },
                         {"id": "s", "name": "SQLAlchemy", "description": "ORM", "quote": "SQLAlchemy"},
                     ],
-                    "facts": [{"text": "User uses SQLAlchemy", "refs": ["u_spk", "s"], "quote": "User: I use SQLAlchemy."}],
+                    "facts": [
+                        {
+                            "text": "Robin uses SQLAlchemy",
+                            "refs": ["u_spk", "s"],
+                            "quote": "Robin: I use SQLAlchemy.",
+                        }
+                    ],
                     "events": [],
                 }
             )
         }
 
-    speakers = {"User": "Human speaker across all turns of this conversation."}
+    def classify(writer, data, speaker_map, speaker_ids):
+        # A real classifier asks the model; the descriptions are enough here.
+        anchored = {
+            item["id"]: speaker_ids["robin"]
+            for item in data["entities"]
+            if item["name"] == "Robin" and "model class" not in item["description"]
+        }
+        return anchored, frozenset(speaker_ids.values())
+
+    speakers = {"Robin": "Human speaker across all turns of this conversation."}
     g = Graph(str(tmp_path / "spk.db"), llm=provider(complete), budget=RequestBudget(strict=False))
     try:
         g.ingest_documents(
             [
-                ("d1", "[Turn 1] User: I use Flask, buddy."),
-                ("d2", "[Turn 2] User: I use SQLAlchemy. class User: pass"),
+                ("d1", "Robin: I use Flask, buddy."),
+                ("d2", "Robin: I use SQLAlchemy. class Robin: pass"),
             ],
             checkpoint=tmp_path / "ckpt",
             speakers=speakers,
+            classify=classify,
         )
-        users = g.store.rows("SELECT id, name, content FROM nodes WHERE kind='entity' AND lower(name)='user' ORDER BY content")
+        users = g.store.rows(
+            "SELECT id, name, content FROM nodes WHERE kind='entity' AND lower(name)='robin' "
+            "ORDER BY content"
+        )
         assert len(users) == 2
         canon_id = next(r[0] for r in users if "Human speaker" in r[2])
         assert any("SQLAlchemy model class" in r[2] for r in users)
         # Secondary aliases must not pollute canonical speaker nodes.
         als = [r[0] for r in g.store.rows("SELECT name FROM aliases WHERE entity=?", canon_id)]
-        assert als == ["user"]
+        assert als == ["robin"]
         # Non-speaker mentions must never be offered the canonical speaker as a RESOLVE candidate.
         assert all(canon_id not in grp["candidates"] for batch in resolve_candidates for grp in batch)
-        # EXTRACT cache stays pure (no speaker prompt baked in).
+        # The extraction cache records only the extraction model and prompt.
         meta = _json.loads(next((tmp_path / "ckpt" / "cache").glob("*.meta.json")).read_text())
         assert set(meta.keys()) == {"model", "prompt_sha"}
+    finally:
+        g.shutdown()
+
+
+def test_bulk_ingest_speakers_without_classifier_stay_separate(tmp_path):
+    import json as _json
+
+    def complete(p):
+        sys_msg = p["messages"][0]["content"]
+        if "Compare" in sys_msg or "matches" in sys_msg:
+            return {"content": '{"matches":{}}'}
+        return {
+            "content": _json.dumps(
+                {
+                    "entities": [
+                        {"id": "u", "name": "Robin", "description": "person", "quote": "Robin"}
+                    ],
+                    "facts": [],
+                    "events": [],
+                }
+            )
+        }
+
+    g = Graph(str(tmp_path / "spk.db"), llm=provider(complete), budget=RequestBudget(strict=False))
+    try:
+        g.ingest_documents(
+            [("d1", "Robin: I use Flask.")],
+            checkpoint=tmp_path / "ckpt",
+            speakers={"Robin": "Human speaker across all turns of this conversation."},
+        )
+        rows = g.store.rows(
+            "SELECT id, content FROM nodes WHERE kind='entity' AND lower(name)='robin'"
+        )
+        assert len(rows) == 2
+        canon_id = next(
+            r[0] for r in rows if r[1] == "Human speaker across all turns of this conversation."
+        )
+        # With no classifier the canonical speaker is never a RESOLVE candidate.
+        data = {"entities": [{"id": "u", "name": "Robin", "quote": "Robin", "description": "person"}]}
+        blocked = g.writer.entity_groups(data, REALITY, {}, exclude_keys=frozenset({canon_id}))
+        assert blocked and all(canon_id not in grp["candidates"] for grp in blocked)
+        offered = g.writer.entity_groups(data, REALITY, {})
+        assert any(canon_id in grp["candidates"] for grp in offered)
     finally:
         g.shutdown()
 
@@ -348,15 +405,15 @@ def test_unary_fact_persists_without_events_and_zero_ref_stays_pending(tmp_path)
 
     g = Graph(str(tmp_path / "unary.db"))
     try:
-        text = 'Always format dates as "Month Day, Year" when I ask about scheduling details.'
+        text = 'Tomas requests: always format dates as "Month Day, Year" when he asks about scheduling details.'
         res = g.ingest(
             text,
             doc="d1",
             data={
-                "entities": [{"id": "u", "name": "User", "quote": "I"}],
+                "entities": [{"id": "u", "name": "Tomas", "quote": "Tomas"}],
                 "facts": [
                     {
-                        "text": 'User requests dates be formatted as "Month Day, Year" for scheduling details',
+                        "text": 'Tomas requests dates be formatted as "Month Day, Year" for scheduling details',
                         "refs": ["u"],
                         "quote": text,
                     },
@@ -563,7 +620,7 @@ def test_search_chunk_preview_centers_on_match_and_links_nodes(tmp_path):
             body,
             doc="s1",
             data={
-                "entities": [{"id": "e1", "name": "Adding more vegetables", "quote": "more vegetables"}],
+                "entities": [{"id": "e1", "name": "Sam", "quote": "Sam"}],
                 "facts": [{"text": "Evan wants more vegetables.", "refs": ["e1"], "quote": target}],
                 "events": [],
             },
@@ -753,3 +810,18 @@ def test_associate_accepts_optional_query_ranking():
         assert "query" in specs["associate"].schema["function"]["parameters"]["properties"]
     finally:
         g.shutdown()
+
+
+def test_learn_to_another_universe_warns(tmp_path, caplog):
+    graph = Graph(tmp_path / "warn.db")
+    graph.writer.ask = lambda *_: {"entities": [], "facts": [], "events": []}
+    try:
+        with caplog.at_level("WARNING"):
+            graph.learn("plain note")
+            graph.learn("fiction note", work_id="w1")
+        assert [r.message for r in caplog.records if "learn(work_id=" in r.message] == [
+            "learn(work_id='w1') writes to a separate universe; default queries only search "
+            "'__reality__'."
+        ]
+    finally:
+        graph.shutdown()

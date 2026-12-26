@@ -259,8 +259,18 @@ async function loadGraph(nodeId = "__seed_root__") {
     const head = document.createElement("div");
     head.className = "item";
     const kind = center.id === "__seed_root__" ? "entity" : (center.node_class === "事实" ? "fact" : "entity");
-    head.innerHTML = `<span class="tag ${kind}">${center.id === "__seed_root__" ? "root" : kind}</span><strong></strong> <span class="mono">deg=${center.degree ?? 0}</span>`;
-    head.querySelector("strong").textContent = center.name || center.id;
+    const tag = document.createElement("span");
+    tag.className = "tag " + kind;
+    tag.textContent = center.id === "__seed_root__" ? "root" : kind;
+    head.appendChild(tag);
+    const name = document.createElement("strong");
+    name.textContent = center.name || center.id;
+    head.appendChild(name);
+    head.appendChild(document.createTextNode(" "));
+    const degree = document.createElement("span");
+    degree.className = "mono";
+    degree.textContent = "deg=" + (center.degree ?? 0);
+    head.appendChild(degree);
     if (center.id !== "__seed_root__") {
       const srcBtn = document.createElement("button");
       srcBtn.type = "button";
@@ -370,12 +380,20 @@ async function refreshTrace() {
     body.innerHTML = "";
     const kv = document.createElement("div");
     kv.className = "kv";
-    kv.innerHTML =
-      `<span>termination: <strong>${t.termination}</strong></span>` +
-      `<span>LLM calls: <strong>${t.llm_calls.length}</strong></span>` +
-      `<span>tools: <strong>${t.tool_calls.length}</strong></span>` +
-      `<span>tokens: <strong>${t.total_tokens ?? "n/a"}</strong></span>` +
-      `<span>latency: <strong>${t.total_latency_ms}ms</strong></span>`;
+    for (const [label, value] of [
+      ["termination", t.termination],
+      ["LLM calls", t.llm_calls.length],
+      ["tools", t.tool_calls.length],
+      ["tokens", t.total_tokens ?? "n/a"],
+      ["latency", `${t.total_latency_ms}ms`],
+    ]) {
+      const span = document.createElement("span");
+      span.appendChild(document.createTextNode(label + ": "));
+      const strong = document.createElement("strong");
+      strong.textContent = String(value);
+      span.appendChild(strong);
+      kv.appendChild(span);
+    }
     body.appendChild(kv);
 
     t.tool_calls.forEach((tc, idx) => {

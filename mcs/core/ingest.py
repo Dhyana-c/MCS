@@ -15,11 +15,13 @@ from mcs.core.request_budget import BudgetError, TooLarge, formatted_payload, re
 from mcs.stores.graph_store import REALITY, digest, norm, uid
 
 from .audit import emit, run_id
+from .provenance import save_manifest
 from .ranking import STOPWORDS
 from .resolution import candidate_rounds, pack_groups
 
 _FACT_CANDIDATE_LIMIT = 16
 _FACT_MIN_SCORE = 0.55
+_WS_RUN = re.compile(r"\s+")
 
 
 def _fact_tokens(text: str) -> set[str]:
@@ -88,16 +90,55 @@ GENERIC_ALIAS_BLOCKLIST = frozenset(
 )
 
 
-def verbatim_alias_in_text(alias: str, text: str) -> bool:
-    """Word-boundary match for ASCII aliases (blocking 'Car' inside 'Caroline')."""
-    alias = alias.strip()
-    if not alias:
+def verbatim_in_text(name: str, text: str) -> bool:
+    """Grounding check for an extracted name or alias.
+
+    Case and whitespace differences are ignored; ASCII names must sit on word
+    boundaries so ``Art`` does not match inside ``Arthur``.
+    """
+    name = _WS_RUN.sub(" ", name.strip())
+    if not name:
         return False
-    if alias.isascii():
+    text = _WS_RUN.sub(" ", text)
+    if name.isascii():
         return bool(
-            re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", text, flags=re.IGNORECASE)
+            re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, flags=re.IGNORECASE)
         )
-    return alias.casefold() in text.casefold()
+    return name.casefold() in text.casefold()
+
+
+def verbatim_alias_in_text(alias: str, text: str) -> bool:
+    """Word-boundary match for ASCII aliases (so 'Art' does not match inside 'Arthur')."""
+    return verbatim_in_text(alias, text)
+
+
+_ISO_DAY = re.compile(r"(?<!\d)\d{4}-\d{2}(?:-\d{2})?(?!\d)")
+
+
+def date_grounded(value: str | None, evidence: str) -> bool:
+    """Whether a normalized ``YYYY[-MM[-DD]]`` anchor is readable from its verbatim time evidence.
+
+    The year must always appear. A numeric month or day in the evidence, in ISO or
+    ``1月`` / ``1日`` form, must agree with the anchor; month names in words are not
+    parsed. Any date inside a range phrase may support ``date`` or ``through``.
+    """
+    if not value:
+        return True
+    year, *rest = value.split("-")
+    if year not in evidence:
+        return False
+    iso = [m.group(0) for m in _ISO_DAY.finditer(evidence)]
+    if iso:
+        return any(found[: len(value)] == value for found in iso)
+    for index, unit in enumerate(("月", "日"), start=1):
+        if len(rest) >= index:
+            found = [
+                int(m.group(1))
+                for m in re.finditer(r"(?<!\d)(\d{1,2})" + unit, evidence)
+            ]
+            if found and int(rest[index - 1]) not in found:
+                return False
+    return True
 
 
 def _safe_secondary_aliases(db, universe, target_key, target_name, candidates, body, claimed):
@@ -226,6 +267,8 @@ def validate(body, data):
                 if not isinstance(local, str) or not local or local in ids:
                     raise ValueError("Invalid local ID")
                 ids.add(local)
+                if not verbatim_in_text(item[field], body):
+                    raise ValueError("Entity name does not match source")
                 aliases = item.get("aliases", [])
                 if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
                     raise ValueError("Invalid aliases")
@@ -241,6 +284,10 @@ def validate(body, data):
                 if not item.get("time") or item["time"] not in item["quote"]:
                     raise ValueError("Missing event time evidence")
                 event_interval(item)
+                if not date_grounded(item.get("date"), item["time"]) or not date_grounded(
+                    item.get("through"), item["time"]
+                ):
+                    raise ValueError("Event date does not match source")
 
 
 class InvalidObject(ValueError):
@@ -731,8 +778,6 @@ class Writer:
         manifest_record=None,
         canonical_entities=(),
     ):
-        from .provenance import save_manifest
-
         refs = {}
         written = []
         pending = 0
@@ -970,8 +1015,6 @@ class Writer:
         anchored=None,
         exclude_keys=(),
     ):
-        from .provenance import save_manifest
-
         if not body.strip():
             raise ValueError("Empty document")
         sha = hashlib.sha256(body.encode()).hexdigest()
@@ -1039,13 +1082,8 @@ class Writer:
                 validate(body, data)
             except BudgetError:
                 raise
-            except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 if not generated:
-                    raise
-                if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError) and str(exc) not in {
-                    "Quote does not match source",
-                    "Missing event time evidence",
-                }:
                     raise
                 # Re-extract once from the original, never silently accept a paraphrase.
                 data = self.ask(EXTRACT, EXTRACT_RETRY + body)

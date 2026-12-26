@@ -247,7 +247,7 @@ class Attention:
 
     def mark_ref_state(self, ref: str, state: str) -> None:
         """Monotonically promote a reference's knowledge state."""
-        order = {"discovered": 1, "scanned": 2, "read": 3, "verified": 4, "consolidated": 5}
+        order = {"discovered": 1, "scanned": 2, "read": 3, "consolidated": 4}
         cur = self.ref_states.get(ref)
         if cur is None or order.get(state, 0) >= order.get(cur, 0):
             self.ref_states[ref] = state

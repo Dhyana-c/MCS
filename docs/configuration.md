@@ -14,6 +14,7 @@ CLI **默认自动读取 `.env`**（可设 `MCS_NO_DOTENV=1` 禁用），也可�
 | `MCS_API_KEY` | API 密钥 | `--provider ollama` 时可留空 |
 | `MCS_BASE_URL` | OpenAI / Anthropic 兼容端点 | 可选，覆盖 provider 默认地址 |
 | `MCS_AUTH_TOKEN` | Claude Bearer 授权 | 仅 `migrate --provider claude` 读取 |
+| `MCS_LLM_TIMEOUT` | 单次 LLM 请求超时（秒） | 可选，默认 600；对所有模型适配器生效 |
 
 常用 CLI 标志：`--provider`（`deepseek` / `openai` / `claude` / `ollama`）、`--thinking`（`enabled` / `disabled`，仅 OpenAI 兼容适配器）、`--window` / `--working` / `--output` / `--total`、`--allow-estimate`（启用 UTF-8 字节估算）、`--vectors`、`--auto-split`、`--trace-db`。
 

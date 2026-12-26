@@ -10,6 +10,7 @@ import types
 
 import pytest
 
+from mcs.core.llms.base import DEFAULT_TIMEOUT_SECONDS
 from mcs_agent.llms import AGENT_LLM_REGISTRY, PROVIDER_TO_MCS_LLM, CallableAgentLLM, OpenAIAgentLLM
 from mcs_agent.llms.anthropic import (
     AnthropicAgentLLM,
@@ -238,7 +239,11 @@ def test_openai_client_built_once(monkeypatch):
     backend.chat([{"role": "user", "content": "a"}], [])
     backend.chat([{"role": "user", "content": "b"}], [])
     assert len(constructed) == 1  # client 仅构造一次
-    assert constructed[0] == {"api_key": "k", "base_url": "http://x"}
+    assert constructed[0] == {
+        "api_key": "k",
+        "base_url": "http://x",
+        "timeout": DEFAULT_TIMEOUT_SECONDS,
+    }
 
 
 def test_anthropic_client_built_once_auth_token_preferred(monkeypatch):
@@ -262,4 +267,8 @@ def test_anthropic_client_built_once_auth_token_preferred(monkeypatch):
     backend.chat([{"role": "user", "content": "a"}], [])
     backend.chat([{"role": "user", "content": "b"}], [])
     assert len(constructed) == 1  # client 仅构造一次
-    assert constructed[0] == {"auth_token": "bt", "base_url": None}  # auth_token 优先于 api_key
+    assert constructed[0] == {
+        "auth_token": "bt",
+        "base_url": None,
+        "timeout": DEFAULT_TIMEOUT_SECONDS,
+    }  # auth_token 优先于 api_key

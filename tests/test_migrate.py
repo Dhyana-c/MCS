@@ -216,7 +216,6 @@ def test_cli_migrate_supports_openai_and_rejects_legacy_db_early(monkeypatch, tm
     import sys
 
     from mcs import __main__ as cli_mod
-    from mcs.core import migrate as migrate_mod
     from mcs_agent.llms import OpenAIAgentLLM
 
     source = tmp_path / "legacy.db"
@@ -229,7 +228,8 @@ def test_cli_migrate_supports_openai_and_rejects_legacy_db_early(monkeypatch, tm
         captured.update(src=src, tgt=tgt, **kwargs)
         return {"status": "completed"}
 
-    monkeypatch.setattr(migrate_mod, "migrate", fake_migrate)
+    # Patch the name the CLI module looks up; the real migrate would call the provider.
+    monkeypatch.setattr(cli_mod, "migrate", fake_migrate)
     monkeypatch.delenv("MCS_BASE_URL", raising=False)
     monkeypatch.setenv("MCS_MODEL", "gpt-test")
     monkeypatch.setenv("MCS_API_KEY", "sk-test")

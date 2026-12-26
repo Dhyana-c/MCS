@@ -18,11 +18,11 @@ from typing import Any
 
 import numpy as np
 
+from bench.beam.speaker_bind import SPEAKER_BIND, bind_speakers
 from bench.multihop_rag.full_eval import CachedMeter, CappedModel
 from bench.multihop_rag.official_probe import code_fingerprint, run_lock
 from bench.stress.growth import audit
 from mcs import Embedding, RequestBudget
-from mcs.core.bulk import SPEAKER_BIND
 from mcs.core.checkpoint import read, write
 from mcs.core.graph import CHECK, Graph
 from mcs.core.ingest import EXTRACT, RESOLVE, ranges
@@ -442,6 +442,7 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
             resolve_workers=1,
             progress=on_progress,
             speakers=speakers,
+            classify=bind_speakers,
         )
         # Optional bounded pass after bulk commit to clean remaining hot centers.
         maint_info: dict[str, Any] = {}

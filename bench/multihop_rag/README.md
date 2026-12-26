@@ -170,7 +170,7 @@ python -m bench.multihop_rag --db ./multihop_bench.db --rerank --rerank-top-n 10
 第一次出现的节点决定，未必是该文档最相关的代表。实测节点级把 recall@10 从 0.140 提到 0.226，
 仍远低于离线 POC 的 0.81——差距主因就是这层粒度错配。
 
-`--doc-rerank` 沿用文档级重排（`mcs/core/ranking.py`，和 Agent 共用词法评分）：把召回节点按 `doc_id` 反向聚合成候选文档，对每篇文档用查询对「文档级文本」
+`--doc-rerank` 沿用文档级重排（`bench/plugins/doc_rerank.py`，bench 专用）：把召回节点按 `doc_id` 反向聚合成候选文档，对每篇文档用查询对「文档级文本」
 （`doc_id` 标题 + 该文档下召回节点的 name/content/statements 聚合）直接打**词法**分、排序、截断。
 排序对象 = 评测对象 = 文档，绕过映射稀释。与节点级 `--rerank` **正交**，默认 opt-in。
 

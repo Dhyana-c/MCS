@@ -17,7 +17,7 @@ Provide one consistent configuration model, diagnostic command, host-native inst
 
 ### Requirement: Unified Environment & `.env` Resolution
 - `mcs/core/config_env.py` (`resolve_settings`) SHALL load `.env` automatically (unless `MCS_NO_DOTENV=1`) without third-party dotenv packages.
-- Primary env vars: `MCS_PROVIDER`, `MCS_MODEL`, `MCS_API_KEY`, `MCS_BASE_URL`, `MCS_AUTH_TOKEN`, `MCS_DB`, `MCS_ALLOW_ESTIMATE`, `MCS_EMBEDDING_URL`.
+- Primary env vars: `MCS_PROVIDER`, `MCS_MODEL`, `MCS_API_KEY`, `MCS_BASE_URL`, `MCS_AUTH_TOKEN`, `MCS_DB`, `MCS_ALLOW_ESTIMATE`, `MCS_EMBEDDING_URL`, `MCS_LLM_TIMEOUT` (LLM request timeout in seconds, default 600).
 - Legacy env vars (`AGENT_LLM_*`, `DEEPSEEK_*`, `OPENAI_API_KEY`, `ANTHROPIC_*`, `MCS_LLM_*`, `MCS_CONFIG`) SHALL remain supported as fallbacks.
 
 ### Requirement: Shared EN/ZH Quickstart Story

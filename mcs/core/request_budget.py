@@ -139,3 +139,17 @@ def settle(reserved: int, prompt: int | None, completion: int | None) -> None:
     if type(prompt) is int and prompt > 0 and type(completion) is int and completion >= 0:
         with ledger.lock:
             ledger.spent += prompt + completion - reserved
+
+
+def release(reserved: int) -> None:
+    """Give back a reservation when the call it guarded returned no response at all.
+
+    A response without usage keeps its reservation (``settle``); only a call that
+    raised before producing one is released, so transient endpoint failures do not
+    drain the task cap.
+    """
+    ledger = _current.get()
+    if not reserved or ledger is None:
+        return
+    with ledger.lock:
+        ledger.spent = max(0, ledger.spent - reserved)

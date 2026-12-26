@@ -11,7 +11,7 @@ Define the local-only FastAPI backend contract, backward-compatible `/chat` rout
   - `GET /meta` (runtime mode, sample questions)
   - `POST /chat` returning exact `{"reply": "..."}` (`ChatResponse`) for downstream compatibility (trace details are exposed separately, never injected into `/chat`).
   - `GET /trace/latest` (serialized `ChatTrace` of the most recent query via `_attach_trace_hook`).
-  - `POST /ingest` (`IngestRequest`: `title`, `text`, optional `work_id`).
+  - `POST /ingest` (`IngestRequest`: `title`, `text`).
   - `POST /demo/load` (`DemoLoadRequest`: `lang` in `"en"`/`"zh"`).
   - `GET /graph/expand` (optional `node_id`).
   - `GET /events`

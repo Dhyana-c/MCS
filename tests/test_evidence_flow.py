@@ -4,14 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from bench.multihop_rag.data import Evidence, MultiHopQuery
-from bench.multihop_rag.graph_metrics import score
-from bench.multihop_rag.graph_quality import connected, quality
 from mcs import Graph, RequestBudget
 from mcs.core import provenance
 from mcs_agent import create_agent
 from mcs_agent.focus import QueryState, Record
-from mcs_agent.trace import ChatTrace
 from tests.graph_helpers import action, company, counter, provider
 
 
@@ -31,22 +27,9 @@ def test_embedded_id_cannot_supply_a_citation(g):
     source = g.ingest(body, doc="first", data=empty)["source"]
     with provenance.capture() as observed:
         view = g.read_source(source)
+    # A source ID quoted inside the text is content, not a source that was read.
+    assert other in view
     assert observed.ids == [source]
-    t = ChatTrace("test", "test")
-    t.observations = {"R1": dict(tool="read_source", spans=observed.spans)}
-    t.evidence = {"R1": view}
-    q = MultiHopQuery(
-        "test", "yes", "inference_query", [Evidence("second", url="second", fact="target")]
-    )
-    report = score(g, q, "Yes [R1]", t)
-    assert report["ranked"] == ["first"]
-    assert report["cited_recall"] == 0
-    assert report["citation_disagreement"]
-    assert report["read_docs"] == ["first"] and report["shown_docs"] == []
-    t.source_flow = [dict(action="shown", ref="R1", chars=len(view))]
-    assert score(g, q, "Yes [R1]", t)["shown_docs"] == ["first"]
-    observed.spans[0]["digest"] = "bad"
-    assert not score(g, q, "Yes [R1]", t)["ranked"]
 
 
 def test_capture_concurrent_and_versioned(g):
@@ -64,19 +47,14 @@ def test_capture_concurrent_and_versioned(g):
     with ThreadPoolExecutor(2) as pool:
         items = list(pool.map(read, chunks))
     observed, text = items[1]
-    t = ChatTrace("test", "test")
-    t.observations = {"R2": dict(tool="read_source", spans=observed.spans)}
-    t.evidence = {"R2": text}
-    q = MultiHopQuery("test", "yes", "comparison_query")
-    assert score(g, q, "ok", t)["ranked"][0].startswith("article#mcs-version=")
     state = QueryState()
     state.records["R2"] = Record("topic", "read_source", text, observation=observed)
     assert state.restore({"ref": "R2"}, g.verify_source).endswith("cdefgh")
+    # A span whose recorded version no longer matches is refused instead of served.
     observed.spans[0]["version"] = "stale"
     state.cache["stale"] = "R2"
     assert state.restore({"ref": "R2"}, g.verify_source).startswith("[error]")
     assert not state.cache
-    assert not score(g, q, "ok", t)["ranked"]
 
 
 def test_review_retains_separate_sources_and_only_admitted_projection_counts():
@@ -140,62 +118,3 @@ def test_source_hints_are_not_evidence(tmp_path):
         assert trace.ranked_evidence == ["company"]
     finally:
         agent.memory.shutdown()
-
-
-def test_quality_is_independent_of_answers(g):
-    text, data = company(1)
-    g.ingest(text, doc="company", data=data)
-    q = MultiHopQuery(
-        "test",
-        "ignored",
-        "inference_query",
-        [
-            Evidence("company", url="company", fact=f["quote"])
-            for f in (data["facts"][0], data["events"][0])
-        ],
-    )
-    report = quality(g.store.db, [q, MultiHopQuery("?", "no", "null_query")])
-    assert report["summary"]["all"]["linked"] == 1
-    assert report["summary"]["all"]["n"] == 1
-    assert report["summary"]["all"]["events"] == 1
-    assert report["missing_participant_in_chunk"] == {"fact": 0, "event": 0}
-    assert connected([{1}, {2}, {1, 2}])
-    assert not connected([{1}, {2}])
-    assert not connected([{1}, set()])
-
-
-def test_replay_ranks_only_candidates_and_only_pins_reads(g):
-    from bench.multihop_rag.replay_sources import paired, replay
-
-    data = dict(entities=[], facts=[], events=[])
-    ids = [
-        g.ingest(text, doc=key, data=data)["source"]
-        for key, text in [
-            ("first", "other topic"),
-            ("second", "rare term"),
-            ("unseen", "rare term"),
-        ]
-    ]
-    row = dict(
-        question="rare term",
-        ranked_docs=["first", "second"],
-        observations={"R1": dict(tool="search", ids=ids[:2], spans=[])},
-        evidence={"R1": "[id:fake]"},
-    )
-    assert replay(g.store.db, row) == ["second", "first"]
-    with provenance.capture() as observed:
-        original = g.read_source(ids[0])
-    row["observations"]["R2"] = dict(
-        tool="read_source", ids=ids[:1], spans=observed.spans
-    )
-    row["evidence"]["R2"] = original
-    assert replay(g.store.db, row) == ["first", "second"]
-    for field, value in (("digest", "bad"), ("version", "stale"), ("start", -1)):
-        invalid = dict(observed.spans[0])
-        invalid[field] = value
-        row["observations"]["R2"]["spans"] = [invalid]
-        assert replay(g.store.db, row) == ["second", "first"]
-        assert row["replay_validation"] == {"schema": 1, "rejected_spans": 1}
-    old = dict(gold=["second"], type="comparison_query", ranked=["first"])
-    new = dict(old, ranked=["first", "second"])
-    assert paired([(old, new)], "ranked", "ranked")["all_hit"]["ci95"] == [1, 1]

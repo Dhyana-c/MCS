@@ -129,6 +129,7 @@ def resolve_settings(
         base_url
         or os.environ.get("MCS_BASE_URL")
         or os.environ.get("AGENT_LLM_BASE_URL")
+        or (os.environ.get("DEEPSEEK_BASE_URL") if selected_provider == "deepseek" else None)
         or (os.environ.get("ANTHROPIC_BASE_URL") if selected_provider == "claude" else None)
         or DEFAULT_BASE_URLS.get(selected_provider)
     )

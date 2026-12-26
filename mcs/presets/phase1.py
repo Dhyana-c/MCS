@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from mcs.core.mcs import MCS
-    from mcs.entities.config import MCSConfig
+from mcs.core.builder import MCSBuilder
+from mcs.core.mcs import MCS
+from mcs.entities.config import MCSConfig
 
 
 @dataclass(frozen=True)
@@ -72,8 +71,6 @@ class Phase1Builder:
         return _CAPABILITIES.get(name)
 
     def build(self) -> MCS:
-        from mcs.core.builder import MCSBuilder
-
         return MCSBuilder(
             self.config,
             budget=self.budget,
@@ -98,8 +95,6 @@ def create_mcs(
     **kwargs,
 ) -> MCS:
     """Create the compatibility facade backed by one native Graph."""
-    from mcs.entities.config import MCSConfig
-
     if llm is not None:
         write_llm = llm
         read_llm = llm

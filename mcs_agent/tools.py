@@ -28,15 +28,12 @@ __all__ = [
 
 
 def _learn(memory: Any, args: dict) -> str:
-    return memory.learn(args.get("text", ""), args.get("work_id"))
+    return memory.learn(args.get("text", ""))
 
 
 def _search(memory: Any, args: dict) -> str:
-    return memory.search(
-        args.get("query", ""),
-        args.get("mode", "keyword"),
-        args.get("universe") or REALITY_UNIVERSE,  # None/空串（LLM 传 null/""）归一现实
-    )
+    # Modes mirror ``Graph.search``; the schema exposes no universe (single-space product).
+    return memory.search(args.get("query", ""), args.get("mode") or "hybrid")
 
 
 def _associate(memory: Any, args: dict) -> str:
@@ -130,13 +127,6 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
                             "type": "string",
                             "description": "Text to remember",
                         },
-                        "work_id": {
-                            "type": "string",
-                            "description": (
-                                "Optional work universe tag: when non-empty, ingests under that work universe "
-                                "and triggers narrative event extraction; omit for __reality__."
-                            ),
-                        },
                     },
                     "required": ["text"],
                 },
@@ -153,8 +143,8 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
                 "name": "search",
                 "description": (
                     "Search the memory graph for entry seed nodes (returns nodes with IDs). "
-                    "mode=keyword does literal/keyword matching; mode=direct returns top hubs; "
-                    "use mode=vector only when backed by a vector-capable Graph."
+                    "mode=keyword matches text literally; mode=vector uses embeddings when available; "
+                    "mode=hybrid combines both and falls back to keyword without a vector service."
                 ),
                 "parameters": {
                     "type": "object",
@@ -165,12 +155,8 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
                         },
                         "mode": {
                             "type": "string",
-                            "enum": ["keyword", "direct", "vector"],
-                            "description": "Search mode (default keyword)",
-                        },
-                        "universe": {
-                            "type": "string",
-                            "description": "Target universe (default __reality__)",
+                            "enum": ["keyword", "vector", "hybrid"],
+                            "description": "Search mode (default hybrid)",
                         },
                     },
                     "required": ["query"],

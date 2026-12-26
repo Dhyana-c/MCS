@@ -38,7 +38,7 @@ Graph(
 | `ingest` | `ingest(text, *, defer_neighborhoods=False, **kwargs)` | 写入单块原文；可传 `doc` / `chunk` / `universe` / `data` / `structured_timestamp` / `structured_anchor` / `location`。重复块返回 `{"source": ..., "duplicate": True}` |
 | `ingest_document` | `ingest_document(text, doc, universe=REALITY, chunk_chars=2400, *, version=None)` | 按字符上限与请求预算分块。已登记的版本沿用原布局，修改内容或需要重新分块时请升 `version` |
 | `repartition` | `repartition(centers)` | 传入实体或事实 ID 列表，为旧库按当前窗口重算一跳分组，返回需要多组的中心及组数。无需模型 |
-| `ingest_documents` | `ingest_documents(documents, *, checkpoint, chunk_chars=2400, workers=1, resolve_workers=1, progress=None)` | 批量导入 `(doc_id, text)`，支持断点续跑、并发抽取/预判消歧、隔离校验失败项与批量建索引。**注意**：当前 `bulk.py` 固定使用 `REALITY` 与 `version=None` |
+| `ingest_documents` | `ingest_documents(documents, *, checkpoint, chunk_chars=2400, workers=1, resolve_workers=1, progress=None, speakers=None, classify=None, adapter=None)` | 批量导入 `(doc_id, text)`，支持断点续跑、并发抽取/预判消歧、隔离校验失败项与批量建索引；`speakers` / `classify` 为可选的说话人绑定钩子（判定逻辑由调用方注入，核心不含提示词）。**注意**：当前 `bulk.py` 固定使用 `REALITY` 与 `version=None`。实体名、事件日期无法在原文逐字定位的抽取项会被校验拒绝（批量导入中隔离为失败项） |
 | `commit_structured` | `commit_structured(content, timestamp=None, work_id=None, event_name=None, **kwargs) -> CommitResult` | 原子写入内容与显式结构化记录事件 |
 | `ingest_structured` | `ingest_structured(content, timestamp=None, work_id=None) -> str | None` | 返回 `structured_event_id` |
 | `learn` | `learn(text, work_id=None) -> str` | `ingest_document(text, None, work_id or REALITY)` 的 JSON 字符串封装 |
@@ -49,12 +49,12 @@ Graph(
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
-| `search` | `search(query, mode="hybrid", universe=REALITY, kind="all", limit=12, offset=0)` | `mode`：`keyword` / `vector` / `hybrid`；`kind`：`all` / `entity` / `fact` / `event` / `chunk`。向量故障时退回关键词 |
-| `associate` | `associate(seed_id, limit=None, offset=0, complete=False)` | 展开中心节点和可见出邻居；Agent 内或 `limit=None, offset=0` 时返回整组不可截断视图；`complete=True` 查原始参与关系 |
+| `search` | `search(query, mode="hybrid", universe=REALITY, kind="all", limit=12, offset=0, exclude=None)` | `mode`：`keyword` / `vector` / `hybrid`；`kind`：`all` / `entity` / `fact` / `event` / `chunk`；`exclude`：需跳过的节点 ID。向量故障时退回关键词 |
+| `associate` | `associate(seed_id, limit=None, offset=0, complete=False, query=None)` | 展开中心节点和可见出邻居；Agent 内或 `limit=None, offset=0` 时返回整组不可截断视图；`complete=True` 查原始参与关系；`query` 用于大中心节点的邻居排序 |
 | `find_path` | `find_path(source_id, target_id, max_hops=6)` | 同 `universe` 内按可见出边搜索有向路径（`max_hops` 限制在 0–12） |
 | `events_for` | `events_for(entity_id, limit=5)` | 按实体随机抽样事件（单次不重复，多次可重合） |
 | `timeline` | `timeline(universe=REALITY, limit=20, offset=0, refs=(), start=None, end=None, clock="calendar", reverse=False)` | 按时间区间和可选实体筛选事件 |
-| `recall` | `recall(limit=5, universe=REALITY)` | 按写入顺序返回最近文档预览 |
+| `recall` | `recall(limit=5, universe=REALITY, *, offset=0, order=None, doc=None, speaker=None, query=None, view="chunks")` | `view="chunks"`：按 `order` 返回最近文档预览；`view="catalog"`：文档/会话目录；`view="segments"`：有序段落/话轮，可按 `speaker` / `query` 过滤 |
 | `evidence` | `evidence(node_id, offset=0, limit=5)` | 返回结构化原文坐标、哈希与 `evidence_kind`（`quote` / `endorsement` / `document`） |
 | `read_source` | `read_source(node_id, offset=0, limit=5, *, scope=None, before=100, after=100, start=0)` | `scope`：`None`（默认 chunk 上下文）、`quote`、`context`、`paragraph`、`chunk`、`document`、`lineage`；单页最多 4,000 字符 |
 | `verify_source` | `verify_source(span)` | 核验结构化来源区间哈希与偏移 |
@@ -64,14 +64,16 @@ Graph(
 | `generalize` | `generalize(node_ids, focus=None)` | 给定最多 64 个真实节点做只读语义归纳（不改图） |
 | `resolve_id` | `resolve_id(key)` | 沿 `redirects` 解析重定向后的当前 ID |
 | `graph_view` | `graph_view(node_id="__seed_root__")` | Web `/graph/expand` 只读可视化结构 |
-| `graph_summary` | `graph_summary()` | 确定性图摘要（不调用 LLM） |
+| `graph_stats` | `graph_stats()` | 一行对象计数（空图返回 `""`），不调用 LLM |
+| `graph_topics` | `graph_topics(limit=8)` | 连接度最高的实体名。实体名是摄入的不可信文本，调用方须当作数据而非指令呈现 |
+| `graph_summary` | `graph_summary()` | `graph_stats()` + `" Top entities: "` + `graph_topics()`，确定性、不调用 LLM |
 
 ### 维护与生命周期
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
-| `pressure` | `pressure()` | 列出可见一跳字节数超过 `min(int(0.8 * view_bytes), hop_bytes)` 的中心 |
-| `propose` | `propose(src, limit=64)` | 搜索共享替代路径并生成 `Cut` 方案（不调用 LLM、不改图） |
+| `pressure` | `pressure(centers=None)` | 列出可见一跳字节数超过 `min(int(0.8 * view_bytes), hop_bytes)` 的中心 |
+| `propose` | `propose(src, limit=64, *, skip=None)` | 搜索共享替代路径并生成 `Cut` 方案（不调用 LLM、不改图） |
 | `compact` | `compact(src, limit=16)` | 由模型审核候选路径后事务性裁边并刷新受影响索引 |
 | `maintain` | `maintain(max_centers=4, *, apply=False, rounds=1, centers=None)` | 默认干跑；`apply=True` 才调用模型执行压缩 |
 | `shutdown` | `shutdown()` | 幂等关闭 SQLite 连接 |
@@ -85,7 +87,7 @@ Graph(
 | `history` | `history(key, limit=20, offset=0)` | 查看对象的修订与历史记录 |
 | `undo` | `undo(key)` | 撤销修订（若后续变更依赖该修订则拒绝） |
 
-> 撤销导航裁边请调用 `graph.store.undo(src)`，与撤销事实修正 `graph.revisions.undo(key)` 互不替代。
+> 撤销导航裁边请调用 `graph.store.undo(src)`，与撤销事实修正 `graph.revisions.undo(key)` 互不替代。事件更正的新时间与日期必须能在原始引文中逐字定位。
 
 ## 4. 预算与向量索引
 
@@ -103,7 +105,7 @@ class RequestBudget:
     working: int = 50000
 ```
 
-`mcs.core.llms` 统一导出：`AgentLLMInterface`、`AssistantMessage`、`CallableAgentLLM`、`OpenAIAgentLLM`、`AnthropicAgentLLM`、`TokenUsage`、`MessageSummary`、`LLMCallTrace`、`bounded_chat`、`DEFAULT_BASE_URLS`、`AGENT_LLM_REGISTRY`、`PROVIDER_TO_MCS_LLM`、`build_llm`。
+`mcs.core.llms` 统一导出：`AgentLLMInterface`、`AssistantMessage`、`CallableAgentLLM`、`OpenAIAgentLLM`、`AnthropicAgentLLM`、`TokenUsage`、`MessageSummary`、`LLMCallTrace`、`OutputTruncated`、`bounded_chat`、`DEFAULT_BASE_URLS`、`AGENT_LLM_REGISTRY`、`PROVIDER_TO_MCS_LLM`、`build_llm`。SDK 调用抛异常时适配器经 `release(reserved)` 退还预留预算；超时取 `build_llm(..., timeout=None)` > `MCS_LLM_TIMEOUT` > 600 秒。
 
 ### `Embedding` 与 `Index`（`mcs/core/index.py`）
 
@@ -113,7 +115,7 @@ class RequestBudget:
 ## 5. 迁移 `migrate`（`mcs/core/migrate.py`）
 
 ```python
-migrate(source, target, *, graph=None, llm=None, checkpoint=None, progress=None) -> dict
+migrate(source, target, *, graph=None, llm=None, embedding=None, budget=None, checkpoint=None, progress=None) -> dict
 ```
 
 只读打开旧插件库（`mode=ro`），校验 `document_chunks` 原文哈希后重新抽取入原生库，迁移前后核对源库 SHA-256 并写出 `report.json`。详见[迁移与兼容边界](migration.md)。
@@ -147,7 +149,7 @@ create_mcs(
     read_llm=None,
     llm=None,
     db_path="mcs.db",
-    token_budget=8000,
+    token_budget=None,
     max_rounds=5,
     max_accumulated_nodes=1000,
     plugin_configs=None,
@@ -177,9 +179,10 @@ create_agent(
     auto_split=False,
     auto_revise=False,
     trace_path=None,
-    view_bytes=12000,
+    view_bytes=None,
     allow_learn=None,         # 原生参数下默认 False；旧 llm_* 参数下默认 True
     evidence_guidance=False,
+    citation_memory=True,
     budget=None,
     storage=None,             # 仅允许 None 或 "graph"
     llm_provider=None, llm_api_key="", llm_model=None, llm_base_url=None, llm_auth_token=None,
@@ -191,6 +194,8 @@ create_agent(
     request_budget=None,
     context_budget=None,
     on_trace=None,
+    answerer=None,
+    preference_provider=None,
 ) -> MemoryAgent
 ```
 
@@ -202,6 +207,6 @@ create_agent(
 
 ## 8. MCP 封装（`mcs_mcp/server.py`）
 
-- `MCPServer(config_path: str)` / `MCPServer.from_agent(agent: MemoryAgent, config_path: str = "")`
-- 方法：`run_query(query: str) -> str`、`run_ingest(text: str, work_id: str | None = None) -> str`、`shutdown() -> None`
-- 注册工具：`query(query: str)`、`ingest(text: str, work_id: str | None = None)`
+- `MCPServer(config_path: str)` / `MCPServer.from_agent(agent: MemoryAgent, config_path: str = "", *, allow_learn: bool = True)`
+- 方法：`run_query(query: str) -> str`、`run_ingest(text: str) -> str`、`shutdown() -> None`
+- 注册工具：`query(query: str)`、`ingest(text: str)`

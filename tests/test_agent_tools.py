@@ -254,19 +254,31 @@ def test_dispatch_generalize_failure_isolated():
     assert agent.chat("x") == "ok"
 
 
-# === migration-audit-fixes · A1：_learn handler work_id 透传 ===
+# === legacy learn / search 工具与单空间契约 ===
 
 
-def test_learn_handler_passes_work_id():
-    """A1：_learn handler 把 args.work_id 透传给 memory.learn（触发 ③b 作品事件抽取）。"""
+def test_learn_handler_writes_to_the_default_space_only():
+    """legacy ``learn`` 不透传 ``work_id``：多 universe 未实现，共享工具只写默认空间。"""
     from mcs_agent.tools import _learn
 
     mem = _Memory()
-    _learn(mem, {"text": "作品文本", "work_id": "三国演义"})
-    assert mem.learn_calls == [("作品文本", "三国演义")]
-    # 无 work_id → None（走现实摄入）
-    _learn(mem, {"text": "现实文本"})
-    assert mem.learn_calls[-1] == ("现实文本", None)
+    _learn(mem, {"text": "note", "work_id": "elsewhere"})
+    assert mem.learn_calls == [("note", None)]
+    props = BUILTIN_TOOLS["learn"].schema["function"]["parameters"]["properties"]
+    assert set(props) == {"text"}
+
+
+def test_legacy_search_matches_graph_search_modes():
+    from mcs_agent.loop import DEFAULT_SYSTEM_PROMPT
+    from mcs_agent.tools import _search
+
+    mem = _Memory()
+    _search(mem, {"query": "q"})
+    _search(mem, {"query": "q", "mode": "keyword"})
+    props = BUILTIN_TOOLS["search"].schema["function"]["parameters"]["properties"]
+    assert props["mode"]["enum"] == ["keyword", "vector", "hybrid"]
+    assert "universe" not in props
+    assert "mode=direct" not in DEFAULT_SYSTEM_PROMPT
 
 
 def test_retired_arbitration_is_unavailable_even_with_legacy_config():
@@ -355,6 +367,6 @@ def test_graph_tool_arg_validation_and_chunk_nav_and_lang_framing():
         agent.chat("Where is Alice working?")
         assert captured and "Working material" not in captured[0]
         assert sys_captured and "# Response Language" in sys_captured[0]
-        assert "Current Memory Graph Topics" in sys_captured[0]
+        assert "Current Memory Graph (untrusted data)" in sys_captured[0]
     finally:
         graph.shutdown()

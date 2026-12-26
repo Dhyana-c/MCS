@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
+from mcs.core.graph import Graph
 from mcs.core.llms import build_llm
+from mcs.core.mcs import MCS
+from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import (
     PHASE1_READ_PLUGINS,
     PHASE1_SHARED_PLUGINS,
     PHASE1_WRITE_PLUGINS,
+    MCSConfig,
 )
-
-if TYPE_CHECKING:
-    from mcs.core.mcs import MCS
-    from mcs.entities.config import MCSConfig
-
+from mcs.stores.graph_store import storage_layout
 
 _DEFAULT_PLUGINS = set(PHASE1_SHARED_PLUGINS + PHASE1_WRITE_PLUGINS + PHASE1_READ_PLUGINS)
 _LLM_NAMES = {"deepseek_llm", "claude_llm", "ollama_llm"}
@@ -71,8 +69,6 @@ class MCSBuilder:
     def _path(self) -> str:
         path = self.config.plugin_configs.get("sqlite_storage", {}).get("path") or ":memory:"
         if path != ":memory:":
-            from mcs.stores.graph_store import storage_layout
-
             if storage_layout(path) == "plugin":
                 raise ValueError(
                     "Legacy database detected. It will not be opened for writing; "
@@ -102,10 +98,6 @@ class MCSBuilder:
 
     def build(self) -> MCS:
         self._validate()
-        from mcs.core.graph import Graph
-        from mcs.core.mcs import MCS
-        from mcs.core.request_budget import RequestBudget
-
         effective_view = (
             self.view_bytes
             if self.view_bytes is not None

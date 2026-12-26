@@ -460,7 +460,7 @@ def test_finalize_turn_still_toolcall_falls_back_forced():
         return _assistant(tool_calls=[_tc("x", "search", '{"query": "q"}')])
 
     agent = _agent(memory, llm, on_trace=traces.append)
-    assert "maximum turns" in agent.chat("问")
+    assert "最大轮次" in agent.chat("问")  # 中文提问 → 中文兜底文案
     assert traces[0].termination == "forced"
 
 
@@ -475,6 +475,6 @@ def test_forced_no_finalize_when_budget_off():
         return _assistant(tool_calls=[_tc("x", "search", '{"query": "q"}')])
 
     agent = MemoryAgent(memory, llm, max_turns=3, on_trace=traces.append)
-    assert "maximum turns" in agent.chat("问")
+    assert "最大轮次" in agent.chat("问")
     assert calls["n"] == 3  # 无 +1 收尾轮
     assert traces[0].termination == "forced"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 
 def strip_json_fence(text: str) -> str:
     """移除 JSON 输出周围可选的 ```json ... ```（或普通 ``` ... ```）markdown 围栏。
@@ -39,8 +41,6 @@ def extract_json(text: str) -> str:
     """
     if not text:
         return ""
-
-    import json
 
     s = text.strip()
 
@@ -108,8 +108,6 @@ def salvage_json_array(s: str) -> list:
     坏掉的数组。供 extract_concepts / judge_relations 在 ``json.loads`` 失败时兜底，
     避免整篇文档因一个坏对象而丢弃。
     """
-    import json
-
     start = s.find("[")
     if start == -1:
         return []
@@ -142,7 +140,6 @@ def _repair_truncated_json(json_str: str) -> str:
         return ""
 
     # 尝试直接解析，如果已经合法就不用修
-    import json
     try:
         json.loads(json_str)
         return json_str

@@ -61,11 +61,15 @@ def test_correction_restores_paths_and_undo(g):
 
 def test_event_replaced_keeps_audit(g):
     text, data = company()
-    data["events"][0]["date"] = "2023-01"
+    # The source itself states a superseded date and its correction.
+    text = text.replace("2024年1月", "2023年1月（后更正为2024年1月）")
+    data["events"][0].update(
+        quote="员工0于2023年1月（后更正为2024年1月）加入公司甲", time="2023年1月", date="2023-01"
+    )
     r = g.ingest(text, data=data)
     old = r["events"][0]
     change = g.revisions.propose(
-        old, "correct", {"time": "2024年1月", "date": "2024-01"}, [r["source"]], "年份提取错误"
+        old, "correct", {"time": "2024年1月", "date": "2024-01"}, [r["source"]], "原抽取取了作废的日期"
     )
     g.revisions.review(change)
     new = g.store.rows("SELECT id FROM active_events")[0][0]

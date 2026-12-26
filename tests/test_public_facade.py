@@ -213,6 +213,74 @@ def test_package_dependency_boundaries_are_clean():
     assert private_imports == [], f"Private mcs imports in mcs_agent/: {private_imports}"
 
 
+def test_product_tests_do_not_depend_on_bench():
+    """``tests/`` covers the product; dataset-specific helpers live under ``bench/tests/``."""
+    import ast
+    from pathlib import Path
+
+    violations = []
+    for py in sorted(Path(__file__).resolve().parent.glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.ImportFrom) and node.module:
+                names.append(node.module)
+            elif isinstance(node, ast.Import):
+                names.extend(alias.name for alias in node.names)
+            violations += [
+                f"{py.name}:{node.lineno} {name}" for name in names if name.split(".")[0] == "bench"
+            ]
+    assert violations == [], f"Product tests import bench: {violations}"
+
+
+def test_lazy_imports_are_limited_to_optional_dependencies():
+    """Imports live at module top; lazy imports are only for optional extras (CLAUDE.md)."""
+    import ast
+    from pathlib import Path
+
+    import mcs
+
+    optional_roots = {
+        "numpy",
+        "anthropic",
+        "openai",
+        "onnxruntime",
+        "tokenizers",
+        "filelock",
+        "yaml",
+        "uvicorn",
+        "mcp",
+    }
+    # Project modules that only load once their extra is installed.
+    optional_project = {
+        "mcs_agent.app",  # [agent] extra
+        "mcs_mcp.server",  # [mcp] extra
+        (1, "local_embedding"),  # mcs.core.local_embedding needs the [local] extra
+    }
+    root = Path(mcs.__file__).resolve().parent.parent
+    violations = []
+    for base in (root / "mcs", root / "mcs_agent", root / "mcs_mcp", root / "mcs_cli.py"):
+        for py in sorted(base.rglob("*.py") if base.is_dir() else [base]):
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.ImportFrom):
+                        allowed = (
+                            sub.module in optional_project
+                            or (sub.level, sub.module) in optional_project
+                            or (sub.module or "").split(".")[0] in optional_roots
+                        )
+                    elif isinstance(sub, ast.Import):
+                        allowed = sub.names[0].name.split(".")[0] in optional_roots
+                    else:
+                        continue
+                    if not allowed:
+                        violations.append(f"{py.relative_to(root).as_posix()}:{sub.lineno}")
+    assert violations == [], f"Lazy imports outside optional dependencies: {violations}"
+
+
 def test_mcs_builder_accepts_graph_overrides_without_mutation(tmp_path):
     from mcs.core.builder import MCSBuilder
 

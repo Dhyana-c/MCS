@@ -17,8 +17,9 @@ from mcs.core.llms.base import (
     MessageSummary,
     OutputTruncated,
     TokenUsage,
+    request_timeout,
 )
-from mcs.core.request_budget import guard, settle
+from mcs.core.request_budget import guard, release, settle
 
 
 class OpenAIAgentLLM(AgentLLMInterface):
@@ -31,6 +32,7 @@ class OpenAIAgentLLM(AgentLLMInterface):
         base_url: openai 兼容端点；DeepSeek 用 ``https://api.deepseek.com``、
             ollama 用 ``http://localhost:11434/v1``、官方 openai 留 None。
         auth_token: 仅 claude 有意义（Bearer）；openai-compat 后端忽略。
+        timeout: 单次请求超时秒数；``None`` → ``MCS_LLM_TIMEOUT`` 或内置默认值。
     """
 
     def __init__(
@@ -41,6 +43,7 @@ class OpenAIAgentLLM(AgentLLMInterface):
         auth_token: str | None = None,  # noqa: ARG002  # openai-compat 忽略；仅 claude 用
         thinking: str | None = None,
         temperature: float | None = None,
+        timeout: float | None = None,
     ) -> None:
         self.model = model
         if thinking not in (None, "disabled", "enabled"):
@@ -49,6 +52,7 @@ class OpenAIAgentLLM(AgentLLMInterface):
         self.temperature = temperature
         self.api_key = api_key
         self.base_url = base_url
+        self.timeout = request_timeout(timeout)
         self._client = None  # 惰性构造后缓存（避免每次 chat 重建 httpx 连接池）
         self._client_lock = threading.Lock()  # 防 _get_client 首次并发 double-init（mcp-via-agent D7）
 
@@ -61,7 +65,9 @@ class OpenAIAgentLLM(AgentLLMInterface):
             if self._client is None:
                 from openai import OpenAI  # 惰性 import
 
-                self._client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+                self._client = OpenAI(
+                    api_key=self.api_key, base_url=self.base_url, timeout=self.timeout
+                )
             return self._client
 
     def prepare_payload(self, messages: list[dict], tools: list[dict]) -> dict:
@@ -83,13 +89,17 @@ class OpenAIAgentLLM(AgentLLMInterface):
         client = self._get_client()
         if guarded and hasattr(client, "with_options"):
             client = client.with_options(max_retries=0)
-        resp = client.chat.completions.create(**kwargs)
+        try:
+            resp = client.chat.completions.create(**kwargs)
+        except BaseException:
+            release(guarded)
+            raise
         if resp.usage is not None:
             settle(guarded, resp.usage.prompt_tokens, resp.usage.completion_tokens)
         latency_ms = (time.perf_counter() - t0) * 1000
 
         # model_dump 保完整 tool_calls 结构（id / type / function），供多轮回放
-        if guarded and getattr(resp.choices[0], "finish_reason", None) == "length":
+        if getattr(resp.choices[0], "finish_reason", None) == "length":
             raise OutputTruncated("Model output truncated")
         assistant = resp.choices[0].message.model_dump()
         content = assistant.get("content")

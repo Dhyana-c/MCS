@@ -300,3 +300,9 @@ def test_build_answer_messages_and_sdk_forwarding(tmp_path):
     ) as mem:
         assert mem.query("hello") == "Wrapped:formal"
         assert len(seen) == 2
+
+
+def test_answerer_prompt_abstains_instead_of_substituting_neighbors():
+    assert "abstain plainly on that requested item first" in ANSWER_SYSTEM_PROMPT
+    assert "do not substitute related neighbor facts" in ANSWER_SYSTEM_PROMPT
+    assert "give the best-supported ordered answer or summary directly first" in ANSWER_SYSTEM_PROMPT

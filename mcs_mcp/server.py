@@ -21,6 +21,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import logging
 import os
 import signal
@@ -261,12 +263,12 @@ class MCPServer:
         """
         return self._agent.chat(query)
 
-    def run_ingest(self, text: str, work_id: str | None = None) -> str:
+    def run_ingest(self, text: str) -> str:
         """ingest 工具处理：``agent.memory.learn`` 写图（不经 agent ReAct loop）。
 
-        ``work_id`` 非空时作为目标 ``universe`` 透传给 ``learn``；为空则写入 ``__reality__``。
+        只写默认空间 ``__reality__``：多 universe 未实现，共享工具不暴露 ``work_id``。
         """
-        return self._agent.memory.learn(text, work_id=work_id)
+        return self._agent.memory.learn(text)
 
     # === 生命周期 ===
 
@@ -293,8 +295,6 @@ def build_fastmcp(server: MCPServer) -> Any:
             "Install it with: pip install mcs-core[mcp]"
         ) from exc
 
-    import asyncio
-
     mcp_server = FastMCP("mcs-mcp")
 
     @mcp_server.tool()
@@ -313,14 +313,13 @@ def build_fastmcp(server: MCPServer) -> Any:
     if getattr(server, "_allow_learn", True):
 
         @mcp_server.tool()
-        async def ingest(text: str, work_id: str | None = None) -> str:
+        async def ingest(text: str) -> str:
             """Ingest text into the MCS memory graph (via agent.memory.learn) and return a concise write status summary.
 
             Extracts concepts into the graph using the MCS ingest pipeline (includes LLM extraction).
-            When ``work_id`` is non-empty, ingests under that work universe (triggering narrative event extraction).
             """
             try:
-                return await asyncio.to_thread(server.run_ingest, text, work_id)
+                return await asyncio.to_thread(server.run_ingest, text)
             except Exception as exc:  # 单次异常隔离，server 不崩
                 logger.warning("ingest tool failed", exc_info=True)
                 return f"[error] ingest failed: {type(exc).__name__}: {exc}"
@@ -384,6 +383,25 @@ class HostNativeMCPServer:
             logger.warning("host-native graph shutdown raised", exc_info=True)
 
 
+def _register_raw_tool(mcp_server: Any, tool: Any) -> None:
+    """Register a pre-built tool without letting Pydantic rewrite its exact JSON schema.
+
+    ``FastMCP.add_tool`` only accepts plain functions, and the SDK has no public
+    entry point for a ready ``Tool`` across the supported ``mcp>=1.0,<2.0`` range.
+    Fall back to the tool manager's registry and fail loudly if the SDK moved it,
+    instead of breaking somewhere deeper.
+    """
+    manager = getattr(mcp_server, "_tool_manager", None)
+    registry = getattr(manager, "_tools", None)
+    if isinstance(registry, dict):
+        registry[tool.name] = tool
+        return
+    raise RuntimeError(
+        "The installed 'mcp' package does not expose a tool registry compatible with "
+        "--host-native mode; pin a supported mcp 1.x release"
+    )
+
+
 def build_host_native_fastmcp(server: HostNativeMCPServer) -> Any:
     """Build a FastMCP 1.x server preserving exact shared JSON schemas without Pydantic coercion."""
     try:
@@ -394,9 +412,6 @@ def build_host_native_fastmcp(server: HostNativeMCPServer) -> Any:
             "the 'mcp' package is required to run the MCP server. "
             "Install it with: pip install mcs-core[mcp]"
         ) from exc
-
-    import asyncio
-    import json
 
     mcp_server = FastMCP("mcs-mcp-host-native")
 
@@ -430,10 +445,13 @@ def build_host_native_fastmcp(server: HostNativeMCPServer) -> Any:
 
     for name, schema in server.tool_specs.items():
         fn_meta = schema["function"]
-        mcp_server._tool_manager._tools[name] = _RawTool(
-            name=name,
-            description=fn_meta.get("description", ""),
-            parameters=fn_meta["parameters"],
+        _register_raw_tool(
+            mcp_server,
+            _RawTool(
+                name=name,
+                description=fn_meta.get("description", ""),
+                parameters=fn_meta["parameters"],
+            ),
         )
     return mcp_server
 

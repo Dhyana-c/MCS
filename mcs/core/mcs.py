@@ -6,6 +6,7 @@ from typing import Any
 
 from mcs.core.contracts import WriteContext
 from mcs.core.graph import Graph
+from mcs.core.provenance import prepare_manifest
 from mcs.entities.decisions import IngestInput
 from mcs.stores.graph_store import REALITY
 
@@ -35,8 +36,6 @@ class MCS:
         No legacy Node objects are manufactured. Native source/entity/fact/event
         identifiers live in ``ctx.native_result`` and ``metadata['native_result']``.
         """
-        from mcs.core.provenance import prepare_manifest
-
         if isinstance(data, str):
             data = IngestInput(content=data)
         if not isinstance(data, IngestInput):

@@ -161,14 +161,21 @@ def test_run_ingest_real_graph_returns_legacy_status():
         graph.shutdown()
 
 
-def test_run_ingest_passes_work_id_to_learn():
-    """A1：run_ingest(text, work_id) 透传到 memory.learn（触发 ③b 作品事件抽取）。"""
+async def test_ingest_tool_writes_only_the_default_space():
+    """共享 MCP 工具不暴露 ``work_id``：多 universe 未实现，写进别的空间对查询不可见。"""
     mem = _FakeMemory()
-    agent = _FakeAgent(memory=mem)
-    server = MCPServer.from_agent(agent)
-    server.run_ingest("作品文本", work_id="三国演义")
-    assert mem.learn_calls == ["作品文本"]
-    assert mem.learn_work_ids == ["三国演义"]
+    server = MCPServer.from_agent(_FakeAgent(memory=mem))
+    mcp_server = build_fastmcp(server)
+    (tool,) = [t for t in await mcp_server.list_tools() if t.name == "ingest"]
+    assert set(tool.inputSchema.get("properties", {})) == {"text"}
+    assert "work_id" not in tool.description
+
+
+async def test_no_learn_registers_query_only():
+    """``allow_learn=False``（CLI ``--no-learn``）下只注册 query，不注册写工具。"""
+    server = MCPServer.from_agent(_FakeAgent(memory=_FakeMemory()), allow_learn=False)
+    tools = await build_fastmcp(server).list_tools()
+    assert {t.name for t in tools} == {"query"}
 
 
 def test_run_query_does_not_wrap_agent_reply():

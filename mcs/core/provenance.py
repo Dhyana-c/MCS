@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from mcs.stores.graph_store import digest
 
-from .frames import format_frame_tag, frame_for_source
+from .frames import format_frame_tag, frames_for_sources
 
 
 @dataclass
@@ -264,6 +264,7 @@ def render(store, node_id, scope, limit, offset, before, after, start):
     before, after = [max(0, min(4000, int(x))) for x in (before, after)]
     start = max(0, int(start))
     docs = evidence(store, node_id, limit + 1, offset)
+    frames = frames_for_sources(store, [item["source"] for item in docs[:limit]])
     lines = []
     for item in docs[:limit]:
         oid = item["original"]
@@ -295,8 +296,7 @@ def render(store, node_id, scope, limit, offset, before, after, start):
         )
         if end < b:
             meta["next_start"] = start + end - a
-        frame = frame_for_source(store, item["source"])
-        frame_tag = format_frame_tag(frame)
+        frame_tag = format_frame_tag(frames.get(item["source"]))
         if frame_tag:
             meta["frame"] = frame_tag
         header = f"[id:{item['source']}] " + json.dumps(meta, ensure_ascii=False) + "\n"

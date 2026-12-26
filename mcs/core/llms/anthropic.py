@@ -24,8 +24,9 @@ from mcs.core.llms.base import (
     MessageSummary,
     OutputTruncated,
     TokenUsage,
+    request_timeout,
 )
-from mcs.core.request_budget import guard, settle
+from mcs.core.request_budget import guard, release, settle
 
 # anthropic messages.create 必填 max_tokens；agent chat 用作上限（非 token 预算 T）
 _MAX_TOKENS = 4096
@@ -33,7 +34,10 @@ _MAX_TOKENS = 4096
 
 class AnthropicAgentLLM(AgentLLMInterface):
     manages_budget = True
-    """anthropic 原生 claude 后端。构造接 auth_token / api_key（auth_token 优先）。"""
+    """anthropic 原生 claude 后端。构造接 auth_token / api_key（auth_token 优先）。
+
+    ``timeout`` 为单次请求超时秒数；``None`` → ``MCS_LLM_TIMEOUT`` 或内置默认值。
+    """
 
     def __init__(
         self,
@@ -41,11 +45,13 @@ class AnthropicAgentLLM(AgentLLMInterface):
         api_key: str = "",
         base_url: str | None = None,
         auth_token: str | None = None,
+        timeout: float | None = None,
     ) -> None:
         self.model = model
         self.api_key = api_key
         self.base_url = base_url
         self.auth_token = auth_token
+        self.timeout = request_timeout(timeout)
         self._client = None  # 惰性构造后缓存（避免每次 chat 重建）
         self._client_lock = threading.Lock()  # 防 _get_client 首次并发 double-init（mcp-via-agent D7）
 
@@ -63,16 +69,12 @@ class AnthropicAgentLLM(AgentLLMInterface):
                 except ImportError as exc:  # pragma: no cover - 环境依赖
                     raise ImportError(
                         "AnthropicAgentLLM 需要 anthropic 包：pip install anthropic"
-                        "（或 mcs 的 claude extra）"
+                        "（或 mcs-core 的 claude extra）"
                     ) from exc
-                if self.auth_token:
-                    self._client = anthropic.Anthropic(
-                        auth_token=self.auth_token, base_url=self.base_url
-                    )
-                else:
-                    self._client = anthropic.Anthropic(
-                        api_key=self.api_key, base_url=self.base_url
-                    )
+                key = {"auth_token": self.auth_token} if self.auth_token else {"api_key": self.api_key}
+                self._client = anthropic.Anthropic(
+                    base_url=self.base_url, timeout=self.timeout, **key
+                )
             return self._client
 
     def prepare_payload(self, messages: list[dict], tools: list[dict]) -> dict:
@@ -98,12 +100,16 @@ class AnthropicAgentLLM(AgentLLMInterface):
         client = self._get_client()
         if guarded and hasattr(client, "with_options"):
             client = client.with_options(max_retries=0)
-        resp = client.messages.create(**kwargs)
+        try:
+            resp = client.messages.create(**kwargs)
+        except BaseException:
+            release(guarded)
+            raise
         usage = getattr(resp, "usage", None)
         settle(guarded, getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
         latency_ms = (time.perf_counter() - t0) * 1000
 
-        if guarded and getattr(resp, "stop_reason", None) == "max_tokens":
+        if getattr(resp, "stop_reason", None) == "max_tokens":
             raise OutputTruncated("Model output truncated")
         content, tool_calls = anthropic_to_openai(resp)
 

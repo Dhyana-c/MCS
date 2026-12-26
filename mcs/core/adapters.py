@@ -19,6 +19,7 @@ __all__ = [
     "SourceAdapter",
     "SourceUnit",
     "make_preview",
+    "natural_key",
     "parse_iso_date",
     "reconstruct_document",
     "valid_ymd",
@@ -174,6 +175,12 @@ class GenericTextAdapter:
         return units
 
 
+def natural_key(name: str) -> tuple:
+    """Sort key ordering embedded numbers numerically (``part-2`` before ``part-10``)."""
+    parts = re.split(r"(\d+)", str(name).lower())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
+
+
 def reconstruct_document(
     store,
     universe: str,
@@ -193,25 +200,14 @@ def reconstruct_document(
         universe,
         doc,
     )
-    chunks.sort(
-        key=lambda r: (
-            0 if r[3] is not None else 1,
-            r[3] if r[3] is not None else 0,
-            int(r[1]) if str(r[1]).isdigit() else 10**9,
-            str(r[1]),
-            r[0],
-        )
-    )
-    if orig:
-        oid, name, body = orig[0]
-        spans: list[tuple[str, int, int]] = []
-        cursor = 0
-        for sid, _chunk, cbody, pos in chunks:
-            start = int(pos) if pos is not None else cursor
-            end = start + len(cbody)
-            spans.append((sid, start, end))
-            cursor = max(cursor, end)
-        return oid, (name or doc), body, spans
+    original_id = orig[0][0] if orig else None
+    title = (orig[0][1] or doc) if orig else doc
+    if orig and chunks and all(r[3] is not None for r in chunks):
+        _oid, _name, body = orig[0]
+        chunks.sort(key=lambda r: (int(r[3]), r[0]))
+        spans = [(sid, int(pos), int(pos) + len(cbody)) for sid, _chunk, cbody, pos in chunks]
+        return original_id, title, body, spans
+    chunks.sort(key=lambda r: (natural_key(r[1]), r[0]))
     parts: list[str] = []
     spans = []
     cursor = 0
@@ -220,4 +216,4 @@ def reconstruct_document(
         parts.append(cbody)
         cursor += len(cbody)
         spans.append((sid, start, cursor))
-    return None, doc, "".join(parts), spans
+    return original_id, title, "".join(parts), spans

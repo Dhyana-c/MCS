@@ -329,12 +329,11 @@ class SessionContext:
         base = sum(self.count(_message_text(m)) for m in view)
         if finalize:
             budget_section = (
-                "\n\n# Session Budget\nTurns exhausted. This is the finalization turn: deliver the final answer from retrieved results—"
-                "if any relevant facts were retrieved, answer from them (conclusion first, even if incomplete) rather than defaulting to "
-                "insufficient information; list supporting refs with `USED:`.\n"
-                "**Reply in plain text only**: do NOT emit <tool_calls>, <invoke>, or exploratory phrasing such as "
-                "'Let me search / let me check' (tools are unavailable and will not execute). "
-                "Reply `Insufficient information.` only if no relevant facts were retrieved at all."
+                "\n\n# Session Budget\nTurns exhausted. This is the finalization turn and tools are unavailable: deliver the final answer from the retrieved results—"
+                "if any relevant facts were retrieved, answer from them (conclusion first, even if incomplete) and list supporting refs with `USED:`; "
+                "if nothing relevant was retrieved, say so plainly instead of guessing.\n"
+                "Reply in plain text only: do NOT emit tool-call markup or exploratory phrasing such as "
+                "'Let me search / let me check'."
             )
         elif turns_left <= 1:
             budget_section = (
@@ -421,3 +420,19 @@ def has_substantive_answer(text: str, min_len: int = 15) -> bool:
     if _EXPLORATORY_PREFIX_RE.match(s) and len(s) < 60:
         return False
     return True
+
+
+# 绕过模型、由代码直返的状态文案（终止 / 异常 / 预算兜底）同样遵守语言跟随：
+# 用户用中文提问就不能固定回英文。只区分汉字与其它文字；含假名或谚文的文本不按中文处理。
+_HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_KANA_OR_HANGUL = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
+
+
+def is_cjk(text: str) -> bool:
+    """Whether ``text`` is written in Chinese (Han script without kana or hangul)."""
+    return bool(_HAN.search(text or "")) and not _KANA_OR_HANGUL.search(text or "")
+
+
+def fallback_reply(question: str, en: str, zh: str) -> str:
+    """Fixed model-free reply text in the language of the user's question."""
+    return zh if is_cjk(question) else en

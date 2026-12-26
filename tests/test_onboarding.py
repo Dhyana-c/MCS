@@ -53,6 +53,49 @@ def test_unified_settings_and_dotenv_loading(tmp_path, monkeypatch):
     assert settings.allow_estimate is True
 
 
+def test_legacy_env_names_fall_back_only_for_their_provider(monkeypatch):
+    legacy = (
+        "MCS_PROVIDER",
+        "MCS_MODEL",
+        "MCS_API_KEY",
+        "MCS_BASE_URL",
+        "MCS_AUTH_TOKEN",
+        "MCS_NO_DOTENV",
+        "AGENT_LLM_PROVIDER",
+        "AGENT_LLM_MODEL",
+        "AGENT_LLM_API_KEY",
+        "AGENT_LLM_BASE_URL",
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_MODEL",
+        "DEEPSEEK_BASE_URL",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_BASE_URL",
+        "MCS_LLM_PROVIDER",
+    )
+    for key in legacy:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MCS_NO_DOTENV", "1")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-legacy")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-chat")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://proxy.example/v1")
+
+    deepseek = resolve_settings(load_env_file=False, provider="deepseek")
+    assert (deepseek.model, deepseek.api_key, deepseek.base_url) == (
+        "deepseek-chat",
+        "sk-legacy",
+        "https://proxy.example/v1",
+    )
+    # Provider-specific legacy names never leak into another provider.
+    other = resolve_settings(load_env_file=False, provider="openai", model="gpt-4o-mini")
+    assert other.api_key == "" and other.base_url == "https://api.openai.com/v1"
+
+    monkeypatch.setenv("MCS_LLM_PROVIDER", "claude")
+    assert resolve_settings(load_env_file=False).provider == "claude"
+
+
 def test_quickstart_stories_pass_grounding_validation_and_load_offline():
     for lang in ("en", "zh"):
         story = get_quickstart_story(lang)

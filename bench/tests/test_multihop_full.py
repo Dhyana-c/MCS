@@ -89,6 +89,20 @@ def test_transient_windows_reader_lock():
     assert tmp.replace.call_count == 2
 
 
+def test_retry_selection_ignores_correctness(tmp_path):
+    from bench.multihop_rag.full_eval import retry_output
+
+    write(tmp_path / "report.json", dict(status="complete", answered=2))
+    (tmp_path / "answers").mkdir()
+    write(tmp_path / "answers" / "1.json", dict(termination="budget", exact=True))
+    write(tmp_path / "answers" / "2.json", dict(termination="implicit", exact=False))
+    out, _, ids = retry_output(
+        tmp_path, [SimpleNamespace(query_id=k) for k in ["1", "2"]], 120000
+    )
+    assert ids == ["1"]
+    assert (out / "answers" / "2.json").exists() and not (out / "answers" / "1.json").exists()
+
+
 def test_recheck_changed_candidates(tmp_path):
     with_graph = Graph(tmp_path / "choices.db")
     try:

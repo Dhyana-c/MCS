@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -13,9 +13,11 @@ from pathlib import Path
 from threading import RLock
 
 from mcs.core.request_budget import RequestBudget, request_scope
+from mcs.rendering import display, format_ingest_status
 from mcs.stores.graph_store import REALITY, Cut, Store, norm
 
 from . import activation, audit, capacity, provenance
+from .bulk import ingest_documents
 from .catalog import (
     build_source_catalog,
     catalog_summary,
@@ -24,11 +26,18 @@ from .catalog import (
     format_segments,
     read_segment,
 )
+from .contracts import CommitResult, WriteContext
 from .errors import MemoryShuttingDown
 from .frames import build_document_frames, format_frame_tag, frame_for_source, frames_for_sources
 from .index import Index, resolve_embedding
 from .ingest import InvalidObject, Writer, ranges
-from .ranking import STOPWORDS
+from .ranking import (
+    STOPWORDS,
+    add_ranking,
+    combine_documents,
+    rank_source_hints,
+    rerank_graph_sources,
+)
 from .revisions import Revisions
 from .summaries import (
     build_checkpoints,
@@ -38,6 +47,7 @@ from .summaries import (
     list_checkpoints,
     order_summary_groups,
 )
+from .supplement import repair_pending
 
 logger = logging.getLogger(__name__)
 query_context = ContextVar("query_context", default=("", ""))
@@ -50,10 +60,6 @@ Return only {"approved":[indices]} using 0-based integer indices from each entry
 
 class InvalidReview(ValueError):
     """The review returned no usable decision. Never apply partial approvals."""
-
-
-def display(row):
-    return f"[id:{row['id']}] {row['kind']} {row['name']} {row['content']}"
 
 
 def page(lines, offset, limit):
@@ -294,8 +300,6 @@ class Graph:
 
     def commit_structured(self, content, timestamp=None, work_id=None, event_name=None, **kwargs):
         """Commit native content and a structured recording event atomically."""
-        from .contracts import CommitResult
-
         timestamp = timestamp or datetime.now().astimezone().isoformat()
         universe = work_id or REALITY
         result = self.ingest(
@@ -344,8 +348,8 @@ class Graph:
             text, _ = self.writer.complete(prompt, material)
         return text.strip()
 
-    def graph_summary(self):
-        """Return a deterministic, model-free summary; never run a summary plugin."""
+    def graph_stats(self):
+        """Return the object counts of the graph as one line, or ``""`` for an empty graph."""
         counts = self.store.rows(
             """SELECT
             (SELECT count(*) FROM nodes WHERE kind='entity'),
@@ -355,17 +359,32 @@ class Graph:
         )[0]
         if not any(counts):
             return ""
+        return "Entities {}, facts {}, events {}, source chunks {}".format(*counts)
+
+    def graph_topics(self, limit: int = 8):
+        """Return the most connected entity names as one bounded line.
+
+        Entity names are ingested (untrusted) text: callers should present them as
+        data, not as instructions.
+        """
         topics = self.store.rows(
             """SELECT n.name FROM nodes n LEFT JOIN adjacency a ON a.src=n.id
-            WHERE n.kind='entity' GROUP BY n.id ORDER BY count(a.dst) DESC,n.name LIMIT 8"""
+            WHERE n.kind='entity' GROUP BY n.id ORDER BY count(a.dst) DESC,n.name LIMIT ?""",
+            max(1, min(50, int(limit))),
         )
-        text = "Entities {}, facts {}, events {}, source chunks {}".format(*counts)
+        clean_names = [
+            name
+            for name in (re.sub(r"[\r\n\t]+", " ", str(r[0])).strip()[:60] for r in topics)
+            if name
+        ]
+        return ", ".join(clean_names)
+
+    def graph_summary(self):
+        """Return a deterministic, model-free summary; never run a summary plugin."""
+        text = self.graph_stats()
+        topics = self.graph_topics() if text else ""
         if topics:
-            clean_names = [
-                re.sub(r"[\r\n\t]+", " ", str(r[0])).strip()[:60] for r in topics if r[0]
-            ]
-            if clean_names:
-                text += ". Top entities: " + ", ".join(clean_names)
+            text += ". Top entities: " + topics
         return text
 
     def ingest_documents(
@@ -378,10 +397,17 @@ class Graph:
         resolve_workers=1,
         progress=None,
         speakers=None,
+        classify=None,
+        adapter=None,
     ):
-        """Ingest (document ID, text) pairs with resumable, validated extraction."""
-        from .bulk import ingest_documents
+        """Ingest (document ID, text) pairs with resumable, validated extraction.
 
+        ``speakers`` maps canonical speaker names to descriptions. Their nodes are
+        created first and never absorb aliases. ``classify(writer, data, speaker_map,
+        speaker_ids) -> (anchored, excluded)`` decides which extracted entities are
+        mentions of a canonical speaker; without it none are merged. ``adapter`` is
+        the ``SourceAdapter`` used to rebuild frames and the source catalog.
+        """
         return ingest_documents(
             self,
             documents,
@@ -391,6 +417,8 @@ class Graph:
             resolve_workers,
             progress,
             speakers=speakers,
+            classify=classify,
+            adapter=adapter,
         )
 
     def _document_parts(self, text, doc, universe, chunk_chars, version):
@@ -431,10 +459,6 @@ class Graph:
 
     def learn(self, text, work_id=None):
         """Agent-facing text result; structured IDs remain available from ingest_document."""
-        from mcs.rendering import format_ingest_status
-
-        from .contracts import CommitResult, WriteContext
-
         universe = work_id or REALITY
         if work_id and work_id != REALITY:
             logger.warning(
@@ -479,8 +503,6 @@ class Graph:
 
     def repair_pending(self, source=None, *, workers=1, limit=None, checkpoint=None, progress=None):
         """Request model-backed endpoint recovery for pending facts."""
-        from .supplement import repair_pending
-
         return repair_pending(
             self, source, workers=workers, limit=limit, checkpoint=checkpoint, progress=progress
         )
@@ -547,8 +569,6 @@ class Graph:
 
     def source_candidates(self, observed, query, focus, limit=12):
         """Return navigation hints for actual hits, not evidence for an answer."""
-        from .ranking import rank_source_hints
-
         if not observed:
             return []
         rows = self.store.rows(
@@ -564,14 +584,10 @@ class Graph:
         return rank_source_hints(rows, query, focus, limit)
 
     def rerank_sources(self, query, candidates, observed, cited):
-        from .ranking import rerank_graph_sources
-
         return rerank_graph_sources(self.store.rows, query, candidates, observed, cited)
 
     def rank_sources(self, query, observed, used):
         """Map only observed graph IDs back to source documents."""
-        from .ranking import combine_documents
-
         items = self.store.rows(
             """
             WITH ids AS (SELECT key AS seq,value AS id FROM json_each(?))
@@ -660,8 +676,6 @@ class Graph:
         kinds = ["entity", "fact", "event", "chunk"] if kind == "all" else [kind]
         if mode not in {"keyword", "vector", "hybrid"}:
             raise ValueError("Unknown search mode")
-        from .ranking import add_ranking
-
         matches = defaultdict(float)
         degraded = False
         for category in kinds:
@@ -790,9 +804,11 @@ class Graph:
         """Batch-map source chunk IDs to catalog doc_seq and total_docs metadata."""
         return doc_seq_for_sources(self.store, source_ids)
 
-    def build_frames(self, docs=None, *, place_ttl=2, adapter=None):
-        """Compute and persist multi-axis context frames from structured adapter signals."""
-        return build_document_frames(self, docs, place_ttl=place_ttl, adapter=adapter)
+    def build_frames(self, docs=None, *, universe=REALITY, place_ttl=2, adapter=None):
+        """Compute and persist multi-axis context frames for ``universe`` from adapter signals."""
+        return build_document_frames(
+            self, docs, universe=universe, place_ttl=place_ttl, adapter=adapter
+        )
 
     def build_checkpoints(
         self,
@@ -1211,8 +1227,6 @@ class Graph:
         direct = {r[0] for r in rows}
         if len(direct) < 3:
             return []
-        from collections import deque
-
         paths = {key: (src, key) for key in direct}
         queue = deque(sorted(direct))
         proposals = {}

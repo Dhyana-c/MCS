@@ -196,7 +196,7 @@ def test_real_loop_rejects_overflow_and_unknown_citations():
     agent.memory.ingest(company()[0], data=company()[1])
     assert "invalid ref" in agent.chat("搜索甲")
     assert "公司甲" in traces[0].evidence["R1"]
-    assert "Budget guard" in agent.chat("大" * 50000)
+    assert "预算守门" in agent.chat("大" * 50000)
     assert len(requests) == 2
     agent.memory.shutdown()
 
@@ -480,7 +480,7 @@ def test_old_index_upgrade_is_idempotent(tmp_path):
 
 
 def test_dense_corpus_title_beats_frequent_terms(graph):
-    from bench.focus_trial import seed
+    from tests.graph_helpers import seed
 
     ids = seed(graph, dense=True)
     assert graph.store.rows("SELECT sum(length(body)) FROM documents")[0][0] > 250000
