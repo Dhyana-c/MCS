@@ -69,7 +69,7 @@ def test_needs_reasoning_structural_policy():
 
 
 def test_render_checkpoints_compact_vs_finalizing():
-    state = QueryState(attention=Attention("Summarize the project timeline across all sessions"))
+    state = QueryState(attention=Attention("Summarize the project timeline across all sessions"), checkpoint_mode="both")
     state.catalog_map = {
         f"session_{i}": {
             "doc_seq": i,
@@ -109,7 +109,7 @@ def test_render_checkpoints_compact_vs_finalizing():
 
 def test_render_checkpoints_stratifies_across_many_documents():
     """On 10+ doc corpora, pick one checkpoint per doc before taking duplicates from one doc."""
-    state = QueryState(attention=Attention("Summarize architecture timeline"))
+    state = QueryState(attention=Attention("Summarize architecture timeline"), checkpoint_mode="both")
     state.catalog_map = {
         f"d{i}": {"doc_seq": i, "doc": f"d{i}", "session_time": f"2024-{i:02d}-01", "time_mode": "explicit"}
         for i in range(1, 11)
@@ -137,3 +137,54 @@ def test_render_checkpoints_stratifies_across_many_documents():
     assert fin is not None
     covered_stages = {it["stage"] for it in fin["items"]}
     assert covered_stages == {f"doc:{i}" for i in range(1, 11)}
+
+
+def test_render_checkpoints_modes_and_exact_packing_keeps_late_stages():
+    state = QueryState(attention=Attention("Compare milestones across all sessions"))
+    state.catalog_map = {
+        f"d{i}": {"doc_seq": i, "doc": f"d{i}", "session_time": f"2024-{i:02d}-01", "time_mode": "explicit"}
+        for i in range(1, 11)
+    }
+    # Long labels + timestamps ensure naive estimates would drop doc:9/doc:10 if sorted before packing.
+    state.checkpoints = [
+        {
+            "id": f"CK{i}_{j}",
+            "doc": f"d{i}",
+            "sources": [f"S{i:02d}{j:02d}{'0' * 27}"],
+            "label": f"Session {i} milestone {j} very long descriptive label title",
+            "content": f"Detailed stage {i} chunk {j} content about architecture and milestones. " * 6,
+        }
+        for i in range(1, 11)
+        for j in range(1, 4)
+    ]
+    state.records["R1"] = Record("main", "search {}", "[id:E1] x")
+
+    # Mode 'off': neither mid-search nor finalizing.
+    state.checkpoint_mode = "off"
+    assert state.render_checkpoints(finalizing=False, limit=4096) is None
+    assert state.render_checkpoints(finalizing=True, limit=8000) is None
+
+    # Mode 'nav': mid-search only.
+    state.checkpoint_mode = "nav"
+    assert state.render_checkpoints(finalizing=False, limit=4096) is not None
+    assert state.render_checkpoints(finalizing=True, limit=8000) is None
+
+    # Mode 'final': finalizing only.
+    state.checkpoint_mode = "final"
+    assert state.render_checkpoints(finalizing=False, limit=4096) is None
+    fin = state.render_checkpoints(finalizing=True, limit=8000)
+    assert fin is not None
+    assert {it["stage"] for it in fin["items"]} == {f"doc:{i}" for i in range(1, 11)}
+    assert [it["stage"] for it in fin["items"]] == sorted(
+        [it["stage"] for it in fin["items"]], key=lambda s: int(s.split(":")[1])
+    )
+
+    # Mode 'nav_verify': mid-search includes source handles, finalizing omits checkpoints.
+    state.checkpoint_mode = "nav_verify"
+    nv = state.render_checkpoints(finalizing=False, limit=4096)
+    assert nv is not None and all("source" in it for it in nv["items"])
+    assert state.render_checkpoints(finalizing=True, limit=8000) is None
+
+    # Default mode is 'final': zero mid-search injection, full stratified final synthesis.
+    default_state = QueryState(attention=Attention("Compare milestones"))
+    assert default_state.checkpoint_mode == "final"

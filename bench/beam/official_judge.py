@@ -192,8 +192,8 @@ def run_official_judge(
         for letter, lab in mapping.items():
             rec = json.loads((runs[lab] / f"{q['id']}.json").read_text("utf-8"))
             raw_reply = _strip_citations_for_judge(rec["reply"])
-            if len(raw_reply) > 8000:
-                raw_reply = raw_reply[:8000] + "\n[TRUNCATED]"
+            if len(raw_reply) > 24000:
+                raw_reply = raw_reply[:24000] + "\n[TRUNCATED]"
             cands[letter] = raw_reply
             answer_hashes[lab] = _sha256_text(raw_reply)
         if resume and out_file.exists():

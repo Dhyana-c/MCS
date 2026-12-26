@@ -173,7 +173,10 @@ class MemoryAgent:
         token_counter: Callable[[str], int] | None = None,
         answerer: Answerer | None = None,
         preference_provider: PreferenceProvider | None = None,
+        checkpoint_mode: str = "final",
     ) -> None:
+        if checkpoint_mode not in ("off", "nav", "final", "both", "nav_verify"):
+            raise ValueError(f"Invalid checkpoint_mode: {checkpoint_mode!r}")
         if isinstance(memory, MCS):
             memory = memory.graph
         self.memory = memory
@@ -204,6 +207,7 @@ class MemoryAgent:
         self.token_counter = token_counter
         self.answerer = answerer
         self.preference_provider = preference_provider
+        self.checkpoint_mode = checkpoint_mode
 
     def _publish_trace(self, trace, query, records):
         """Run the same document ranking and trace callback for either storage adapter."""

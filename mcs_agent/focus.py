@@ -208,6 +208,7 @@ class QueryState:
     stage_ledger: dict[str, dict] = field(default_factory=dict)
     checkpoints: list[dict] = field(default_factory=list)
     catalog_map: dict[str, dict] = field(default_factory=dict)
+    checkpoint_mode: str = "final"
     evidence_version: int = 0
 
     def _record_stage(
@@ -317,11 +318,17 @@ class QueryState:
         """
         if not self.checkpoints:
             return None
+        mode = self.checkpoint_mode
         if finalizing:
+            if mode in ("off", "nav", "nav_verify"):
+                return None
             if limit < 1024 and not self.finalizing:
                 return None
-        elif limit < 2048 or self.reviewing:
-            return None
+        else:
+            if mode in ("off", "final"):
+                return None
+            if limit < 2048 or self.reviewing:
+                return None
 
         touched_docs = {e["doc"] for e in self.stage_ledger.values() if e.get("doc")}
         q_terms = {
@@ -362,44 +369,38 @@ class QueryState:
         if finalizing:
             all_small = len(doc_names) <= 8 and len(enriched) <= 60
             if all_small:
-                selected = enriched
+                candidates = enriched
                 max_chars = 11000
-                per_cp = max(160, min(550, (max_chars // max(1, len(selected))) - 105))
+                per_cp = max(160, min(550, (max_chars // max(1, len(candidates))) - 105))
             else:
-                selected = []
+                candidates = stratified
                 max_chars = 6400 if len(doc_names) <= 16 else 3200
                 per_cp = 260
-                est = 0
-                for row in stratified:
-                    entry_len = min(len(str(row[3].get("content") or "")), per_cp) + 90
-                    if selected and est + entry_len > max_chars:
-                        continue
-                    selected.append(row)
-                    est += entry_len
-                selected.sort(key=lambda t: (t[0], t[1], t[2], t[6]))
         else:
             # Intermediate turns: compact stratified navigation index across documents.
             if len(doc_names) <= 8 and len(enriched) <= 45:
                 max_chars = 1400
-                selected = enriched
+                candidates = enriched
                 per_cp = 0  # label-only map during search keeps token cost tiny
             elif len(doc_names) <= 16:
-                max_chars = 1400
-                selected = sorted(doc_best, key=lambda t: (t[0], t[1], t[2], t[6]))
+                max_chars = 1800 if mode == "nav_verify" else 1400
+                candidates = doc_best
                 per_cp = 0  # one label per document across the whole history
             elif len(enriched) <= 8:
                 max_chars = 900
-                selected = enriched
+                candidates = enriched
                 per_cp = 90
             else:
                 max_chars = 900
-                selected = stratified[:6]
-                selected.sort(key=lambda t: (t[0], t[1], t[2], t[6]))
+                candidates = stratified[:6]
                 per_cp = 95
 
-        items: list[dict] = []
+        # Pack using exact serialized JSON sizes in priority order FIRST, then sort
+        # accepted items chronologically so late stages are never dropped by a trailing break.
+        packed: list[tuple[tuple[int, int, str, int], dict[str, object]]] = []
         used = 0
-        for _g, seq, doc, cp, _score, _touched, _idx in selected:
+        for row in candidates:
+            g, seq, doc, cp, _score, _touched, idx = row
             meta = self.catalog_map.get(doc) or {}
             stage = f"doc:{seq}" if seq > 0 else (doc[:40] or "doc")
             sources = cp.get("sources") or []
@@ -417,21 +418,29 @@ class QueryState:
                 item["summary"] = self.codec.compact_text(content)
             if meta.get("session_time") and meta.get("time_mode") != "unknown":
                 item["time"] = meta["session_time"]
-            if src_handle:
+            if src_handle and (finalizing or per_cp > 0 or mode == "nav_verify"):
                 item["source"] = src_handle
             size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
-            if items and used + size > max_chars:
-                break
-            items.append(item)
+            if packed and used + size > max_chars:
+                continue
+            packed.append(((g, seq, doc, idx), item))
             used += size
-        if not items:
+        if not packed:
             return None
-        return {
-            "note": (
+        packed.sort(key=lambda pair: pair[0])
+        items = [pair[1] for pair in packed]
+        note = (
+            "navigation index only: call read_source on relevant `source` handles (S...) "
+            "to verify details in original text before answering"
+            if mode == "nav_verify" and not finalizing
+            else (
                 "episodic digests compiled directly from source document chunks "
                 "(originals override on conflicts, exact quotes, or attribution; "
                 "use digests directly for broad cross-session synthesis while preserving plans vs. completions)"
-            ),
+            )
+        )
+        return {
+            "note": note,
             "total": len(self.checkpoints),
             "shown": len(items),
             "items": items,
@@ -1364,8 +1373,13 @@ _is_cjk = is_cjk
 
 def _run_focus(agent, question, budget):
     start = time.perf_counter()
-    state = QueryState(attention=Attention(question), guidance=agent.evidence_guidance)
-    if hasattr(agent.memory, "checkpoints"):
+    cp_mode = getattr(agent, "checkpoint_mode", "final")
+    state = QueryState(
+        attention=Attention(question),
+        guidance=agent.evidence_guidance,
+        checkpoint_mode=cp_mode,
+    )
+    if cp_mode != "off" and hasattr(agent.memory, "checkpoints"):
         try:
             cps = agent.memory.checkpoints()
             if isinstance(cps, list):
@@ -1507,6 +1521,12 @@ def _run_focus(agent, question, budget):
                             content += "\nYou have searched 4+ turns in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline / recall(view='catalog'|'segments') before searching again."
                         if (recall_streak >= 2 or recall_calls >= 6) and "read_source" in agent.dispatch:
                             content += "\nStop paginating recall blindly: call read_source on the best seg:DOC.SEG or S... chunks already found (or narrow recall with query='<topic>')."
+                        if (
+                            cp_mode == "nav_verify"
+                            and state.checkpoints
+                            and "read_source" in agent.dispatch
+                        ):
+                            content += "\nUse `derived_checkpoints` source handles (S...) as navigation leads only; call read_source on relevant originals before answering, because final synthesis sees verified originals only."
                         if (
                             no_evidence_turns >= 4
                             and state.attention.sources

@@ -74,7 +74,7 @@ def test_run_judge_blinding_truncation_and_resume(tmp_path: Path, monkeypatch):
     judge_dir = tmp_path / "judge"
     mcs_dir.mkdir()
     rag_dir.mkdir()
-    write(mcs_dir / "q-00.json", {"id": "q-00", "reply": "MCS answer [R1] " + ("x" * 8200)})
+    write(mcs_dir / "q-00.json", {"id": "q-00", "reply": "MCS answer [R1] " + ("x" * 24200)})
     write(rag_dir / "q-00.json", {"id": "q-00", "reply": "RAG answer"})
 
     seen = []
