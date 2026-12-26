@@ -108,7 +108,8 @@ def test_source_hints_are_not_evidence(tmp_path):
             ]
         )
         assert agent.chat("公司甲") == "OK [R2]"
-        assert source in requests[1]["messages"][-1]["content"]
+        assert source not in requests[1]["messages"][-1]["content"]
+        assert '"source":"S1"' in requests[1]["messages"][-1]["content"]
         assert "unread_sources" in requests[1]["messages"][-1]["content"]
         trace = traces[0]
         assert not trace.observations["R1"]["spans"]

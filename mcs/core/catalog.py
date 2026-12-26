@@ -374,8 +374,10 @@ def format_catalog(
     return "\n".join(lines), obs_ids
 
 
-def read_segment(store, seg_ref: str, *, universe: str = REALITY) -> tuple[str, str | None]:
-    """Return full unbroken segment text for ``seg:DOC.SEG`` or ``GSEG...``."""
+def read_segment_with_span(
+    store, seg_ref: str, *, universe: str = REALITY
+) -> tuple[str, str | None, dict]:
+    """Return ``(rendered_text, first_source, span_meta)`` for ``seg:DOC.SEG`` or ``GSEG...``."""
     if not store.has_table("source_segments"):
         raise KeyError(seg_ref)
     ref = str(seg_ref).strip()
@@ -386,7 +388,7 @@ def read_segment(store, seg_ref: str, *, universe: str = REALITY) -> tuple[str, 
         if left.isdigit() and right.isdigit():
             found = store.rows(
                 """SELECT doc, doc_seq, seg_seq, speaker, turn_id, char_start, char_end,
-                          first_source, session_time, time_mode
+                          first_source, sources_json, session_time, time_mode
                    FROM source_segments
                    WHERE universe=? AND doc_seq=? AND seg_seq=?""",
                 universe,
@@ -398,15 +400,25 @@ def read_segment(store, seg_ref: str, *, universe: str = REALITY) -> tuple[str, 
     else:
         found = store.rows(
             """SELECT doc, doc_seq, seg_seq, speaker, turn_id, char_start, char_end,
-                      first_source, session_time, time_mode
+                      first_source, sources_json, session_time, time_mode
                FROM source_segments WHERE id=?""",
             ref,
         )
     if not found:
         raise KeyError(seg_ref)
-    doc, doc_seq, seg_seq, spk, turn_id, cs, ce, first_src, s_time, t_mode = found[0]
+    doc, doc_seq, seg_seq, spk, turn_id, cs, ce, first_src, sources_json, s_time, t_mode = found[0]
     _oid, _title, full_text, _spans = reconstruct_document(store, universe, doc)
-    text = full_text[int(cs) : int(ce)].strip()
+    raw_slice = full_text[int(cs) : int(ce)]
+    lead_ws = len(raw_slice) - len(raw_slice.lstrip())
+    text = raw_slice.strip()
+    actual_start = int(cs) + lead_ws
+    try:
+        parsed_sources = json.loads(sources_json) if sources_json else []
+    except ValueError:
+        parsed_sources = []
+    sources = [s for s in parsed_sources if isinstance(s, str) and s]
+    if first_src and first_src not in sources:
+        sources.insert(0, first_src)
     tags = []
     if turn_id is not None:
         tags.append(f"#{turn_id}")
@@ -416,7 +428,21 @@ def read_segment(store, seg_ref: str, *, universe: str = REALITY) -> tuple[str, 
         tags.append(f"{t_mode}({s_time})")
     tag_str = ("[" + " | ".join(tags) + "] ") if tags else ""
     header = f"[seg:{doc_seq}.{seg_seq}] [id:{first_src}] {doc} {tag_str}\n"
-    return header + text, first_src
+    meta = {
+        "doc": doc,
+        "start": actual_start,
+        "end": actual_start + len(text),
+        "body": text,
+        "offset": len(header),
+        "sources": sources,
+    }
+    return header + text, first_src, meta
+
+
+def read_segment(store, seg_ref: str, *, universe: str = REALITY) -> tuple[str, str | None]:
+    """Return full unbroken segment text for ``seg:DOC.SEG`` or ``GSEG...``."""
+    rendered, first_src, _meta = read_segment_with_span(store, seg_ref, universe=universe)
+    return rendered, first_src
 
 
 def format_segments(

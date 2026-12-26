@@ -24,7 +24,7 @@ from .catalog import (
     doc_seq_for_sources,
     format_catalog,
     format_segments,
-    read_segment,
+    read_segment_with_span,
 )
 from .contracts import CommitResult, WriteContext
 from .errors import MemoryShuttingDown
@@ -1122,11 +1122,23 @@ class Graph:
         limit, offset = bounds(limit, offset)
         if node_id.startswith(("seg:", "GSEG")):
             try:
-                text, first_src = read_segment(self.store, node_id)
+                text, first_src, seg_meta = read_segment_with_span(self.store, node_id)
             except KeyError:
                 return f"[error] read_source: segment {node_id!r} not found"
-            if first_src:
+            if seg_meta.get("sources"):
+                provenance.observed(seg_meta["sources"])
+            elif first_src:
                 provenance.observed([first_src])
+            if first_src and seg_meta.get("body"):
+                provenance.record_span(
+                    first_src,
+                    seg_meta["doc"],
+                    "",
+                    "document",
+                    seg_meta["start"],
+                    seg_meta["body"],
+                    seg_meta["offset"],
+                )
             return text
         if scope != "lineage" and node_id.startswith(("E", "F")):
             node_id = self.resolve_id(node_id)

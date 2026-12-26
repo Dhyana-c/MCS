@@ -25,6 +25,7 @@ from mcs.core.request_budget import (
 )
 from mcs_agent.answerer import ANSWER_SYSTEM_PROMPT, AnswerInput, build_answer_messages
 from mcs_agent.attention import IDS, Attention, compact_frame, excerpt, terms
+from mcs_agent.codec import QueryCodec
 from mcs_agent.context import (
     SessionContext,
     fallback_reply,
@@ -200,6 +201,98 @@ class QueryState:
     flow: list[dict] = field(default_factory=list)
     visible: dict[str, int] = field(default_factory=dict)
     last_visible: set[str] = field(default_factory=set)
+    codec: QueryCodec = field(default_factory=QueryCodec)
+    covered_spans: dict[str, list[tuple[int, int, str]]] = field(default_factory=dict)
+
+    def _abs_span(self, memory, span: dict) -> tuple[str, int, int]:
+        """Resolve a provenance span to ``(doc_key, abs_start, abs_end)``."""
+        doc = str(span.get("document") or span.get("source") or "")
+        s = int(span.get("start") or 0)
+        e = int(span.get("end") or s)
+        if span.get("coordinates") == "chunk" and span.get("source"):
+            store = getattr(memory, "store", None)
+            if store is not None:
+                try:
+                    rows = store.rows(
+                        "SELECT pos FROM source_locations WHERE source=?", span["source"]
+                    )
+                    if rows and rows[0][0] is not None:
+                        pos = int(rows[0][0])
+                        return doc, pos + s, pos + e
+                except Exception:
+                    pass
+            return f"{doc}#chunk:{span['source']}", s, e
+        return doc, s, e
+
+    @staticmethod
+    def _uncovered_parts(start: int, end: int, intervals: list[tuple[int, int, str]]):
+        """Return ``(gaps, covering_ref)`` for ``[start, end)`` against prior intervals."""
+        relevant = sorted(
+            (max(start, a), min(end, b), ref)
+            for a, b, ref in intervals
+            if a < end and b > start
+        )
+        if not relevant:
+            return [(start, end)], None
+        cursor = start
+        gaps: list[tuple[int, int]] = []
+        cover_ref = relevant[0][2]
+        for a, b, _ref in relevant:
+            if a > cursor:
+                gaps.append((cursor, a))
+            cursor = max(cursor, b)
+        if cursor < end:
+            gaps.append((cursor, end))
+        return gaps, cover_ref
+
+    def _dedup_read_display(self, memory, ref: str, rec: Record) -> tuple[str | None, bool]:
+        """Build a compact pointer or delta display when spans overlap prior reads.
+
+        Never alters ``rec.text`` or ``rec.observation``, so ``restore(ref)`` always
+        returns the complete verified source text.
+        """
+        spans = rec.spans()
+        if not spans:
+            return None, False
+        resolved = [(sp, *self._abs_span(memory, sp)) for sp in spans]
+        all_covered = True
+        first_cover_ref = None
+        first_doc = ""
+        first_range = (0, 0)
+        delta_parts: list[str] = []
+        for sp, doc_key, abs_s, abs_e in resolved:
+            if not first_doc:
+                first_doc, first_range = doc_key, (abs_s, abs_e)
+            prior = self.covered_spans.get(doc_key, [])
+            gaps, cover_ref = self._uncovered_parts(abs_s, abs_e, prior)
+            if cover_ref and first_cover_ref is None:
+                first_cover_ref = cover_ref
+            if gaps:
+                all_covered = False
+                if cover_ref and len(resolved) == 1 and len(gaps) == 1:
+                    # Single span partially overlapping an earlier read: expose only the new slice.
+                    gs, ge = gaps[0]
+                    rel_s = sp["offset"] + (gs - abs_s)
+                    rel_e = sp["offset"] + (ge - abs_s)
+                    delta = rec.text[rel_s:rel_e]
+                    header_line = rec.text[: sp["offset"]].strip()
+                    delta_parts.append(
+                        f"{header_line}\n"
+                        f"[overlap with {cover_ref} omitted; new {gs}-{ge}; call restore(ref='{cover_ref}') for earlier text]\n"
+                        f"{delta}"
+                    )
+        for _sp, doc_key, abs_s, abs_e in resolved:
+            if abs_e > abs_s:
+                self.covered_spans.setdefault(doc_key, []).append((abs_s, abs_e, ref))
+        if all_covered and first_cover_ref:
+            return (
+                f"[already read verbatim in {first_cover_ref} ({first_doc} {first_range[0]}-{first_range[1]}); "
+                f"call restore(ref='{first_cover_ref}') to view again]",
+                True,
+            )
+        if delta_parts:
+            return "\n".join(delta_parts), False
+        return None, False
 
     def hints(self):
         """Rank unseen documents by uncovered query terms, then focus and original rank."""
@@ -329,6 +422,10 @@ class QueryState:
                     verify and not verify(span)
                 ):
                     self.cache = {k: v for k, v in self.cache.items() if v != ref}
+                    self.covered_spans = {
+                        dk: [iv for iv in ivs if iv[2] != ref]
+                        for dk, ivs in self.covered_spans.items()
+                    }
                     return "[error] stale source, call read_source again"
             if text.startswith("[error]"):
                 return "[error] This reference contains no valid evidence"
@@ -350,6 +447,7 @@ class QueryState:
         cache_key = None
         group = None
         skipped = 0
+        exact_cache_hit: str | None = None
         hop_traces: list[ToolCallTrace] = []
         try:
             if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
@@ -362,6 +460,7 @@ class QueryState:
             args = json.loads(raw) if isinstance(raw, str) else dict(raw)
             if not isinstance(args, dict):
                 raise ValueError("Tool arguments must be a JSON object")
+            args = self.codec.expand_args(args)
             atomic = (name == "associate" and hasattr(agent.memory, "query_scope")) or (
                 name == "restore"
                 and isinstance(args.get("ref"), str)
@@ -429,6 +528,7 @@ class QueryState:
                 cache_key = json.dumps(args, ensure_ascii=False, sort_keys=True)
             if cache_key in self.cache:
                 original = self.cache[cache_key]
+                exact_cache_hit = original
                 result = self.records[original].text
                 observation = self.records[original].observation
                 trace = ToolCallTrace(name, cache_key[:120], result[:120], 0, None)
@@ -625,7 +725,21 @@ class QueryState:
                     rec.display = result.partition("\n")[0] + "\n" + original.preview()
             if name == "events_for":
                 rec.display = self.attention.sample(result)
-            if self.attention.observe(name, args, ref, rec, self.events):
+            duplicate_read = False
+            if exact_cache_hit:
+                rec.display = (
+                    f"[already read verbatim in {exact_cache_hit}; "
+                    f"call restore(ref='{exact_cache_hit}') to view again]"
+                )
+                duplicate_read = True
+            elif name == "read_source" and rec.spans():
+                dedup_view, fully_covered = self._dedup_read_display(agent.memory, ref, rec)
+                if dedup_view is not None:
+                    rec.display = dedup_view
+                if fully_covered:
+                    duplicate_read = True
+                    self.events.append(ContextEvent("overlap_dedup", detail=ref))
+            if not duplicate_read and self.attention.observe(name, args, ref, rec, self.events):
                 self.stalled = 0
         self.recent.append(ref)
 
@@ -843,18 +957,22 @@ class QueryState:
             if ref in self.reviewing:
                 self.presented[ref] = len(view) - len(text)
             item_frame = compact_frame(self.attention.source_frames.get(ref))
+            compact_lbl = self.codec.compact_text(rec.label)
+            compact_txt = self.codec.compact_text(text)
+            if "relevant_excerpt" in extra:
+                extra["relevant_excerpt"] = self.codec.compact_text(extra["relevant_excerpt"])
             items.append(
                 {
                     "ref": ref,
                     "scope": rec.focus,
-                    "source": rec.label,
+                    "source": compact_lbl,
                     **({"frame": item_frame} if item_frame and limit >= 512 else {}),
-                    "text": text,
+                    "text": compact_txt,
                     "remaining_chars": len(view) - len(text),
                     **extra,
                 }
             )
-            remaining -= max(128, len(text) + len(rec.label) + 80)
+            remaining -= max(128, len(compact_txt) + len(compact_lbl) + 80)
             if len(items) >= 10:
                 break
         active_frame = self.attention.frame_summary() if limit >= 512 else None
@@ -868,7 +986,7 @@ class QueryState:
                 if src.startswith("read_source "):
                     lanes.setdefault("originals", []).append(iref)
                 elif (
-                    (src.startswith("associate ") and "[id:G" in txt)
+                    (src.startswith("associate ") and ("[id:G" in txt))
                     or "[derived checkpoint " in txt
                 ):
                     lanes.setdefault("derived_summaries", []).append(iref)
@@ -876,24 +994,45 @@ class QueryState:
                     lanes.setdefault("previews", []).append(iref)
                 else:
                     lanes.setdefault("graph_facts", []).append(iref)
-        return json.dumps(
+        compact_node = (
+            {
+                k: (self.codec.compact_text(v) if isinstance(v, str) else v)
+                for k, v in node.items()
+            }
+            if node
+            else {}
+        )
+        compact_unread = (
+            [
+                {
+                    **item,
+                    "source": self.codec.shorten(item["source"])
+                    if isinstance(item.get("source"), str) and len(item["source"]) >= 32
+                    else item.get("source"),
+                    "preview": self.codec.compact_text(item.get("preview", "")),
+                }
+                for item in self.hints()
+            ]
+            if self.guidance and limit >= 2048 and self.candidates and not self.reviewing
+            else None
+        )
+        compact_highlights = {
+            k: [v[0], self.codec.compact_text(v[1])] for k, v in highlights.items()
+        }
+        return self.codec.compact_json(
             {
                 "focus": self.focus,
                 **({"frame": active_frame} if active_frame else {}),
                 **({"coverage": coverage} if coverage else {}),
                 **({"evidence_lanes": lanes} if lanes else {}),
-                **node,
+                **compact_node,
                 "progress": self.notes.get(self.focus, ""),
                 **(
                     {"source_refs": self.source_refs()}
                     if self.guidance and limit >= 1024 and self.cache
                     else {}
                 ),
-                **(
-                    {"unread_sources": self.hints()}
-                    if limit >= 2048 and self.candidates and not self.reviewing
-                    else {}
-                ),
+                **({"unread_sources": compact_unread} if compact_unread is not None else {}),
                 "conclusions": {
                     k: (self.conclusions[k] if limit >= 1024 else self.conclusions[k]["evidence"])
                     for k in list(reversed(self.conclusions))[:4]
@@ -909,7 +1048,7 @@ class QueryState:
                 "no_progress": self.stalled,
                 "review_originals": list(self.presented),
                 "pending": list(self.attention.pending)[:6],
-                "cross_focus_excerpts": highlights,
+                "cross_focus_excerpts": compact_highlights,
                 "read_sources": sources,
                 "first_source": next(iter(self.cache.values()), None),
                 "restored": list(
@@ -917,8 +1056,7 @@ class QueryState:
                 )[-8:],
                 "latest_refs": batch,
                 "observations": items,
-            },
-            ensure_ascii=False,
+            }
         )
 
 
@@ -1019,8 +1157,11 @@ def _run_focus(agent, question, budget):
                 recovering = not final and state.stalled == 2
                 if recovering:
                     names = {"restore"}
-                    if state.attention.pending or state.attention.sources:
-                        names.update(("search", "read_source", "associate", "events_for", "timeline"))
+                    cov_now = state.attention.coverage_summary() or {}
+                    if state.attention.pending or state.attention.sources or cov_now.get("docs_unseen"):
+                        names.update(
+                            ("search", "read_source", "associate", "events_for", "timeline", "recall")
+                        )
                     tools = [t for t in schemas if t["function"]["name"] in names]
                 elif not final and state.chunk_results() and "read_source" in agent.dispatch:
                     # A document preview needs source reads. Restore all tools after that turn.
@@ -1076,7 +1217,7 @@ def _run_focus(agent, question, budget):
                                 content += "\nSearch repeated and no unread leads remain. Use restore only to recheck prior results, or answer now from the reviewed evidence and state clearly what is missing."
                         elif search_streak >= 4 and state.hints():
                             content += "\nYou have searched 4+ turns in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline / recall(view='catalog'|'segments') before searching again."
-                        elif state.stalled >= 2 and (cov := state.attention.coverage_summary()) and cov.get("docs_unseen"):
+                        if state.stalled >= 2 and (cov := state.attention.coverage_summary()) and cov.get("docs_unseen"):
                             content += f"\nUnread document stages remain: {cov['docs_unseen'][:4]}. Check recall(view='catalog') or recall(view='segments', doc=..., order='asc') if the question spans the whole history."
                         messages = [
                             {"role": "system", "content": system},
@@ -1285,6 +1426,7 @@ def _run_focus(agent, question, budget):
         )
         if not answerer_applied and not draft:
             stop = "error"
+    reply = state.codec.expand_text(reply)
     reply, declared_stop, declared = SessionContext.parse_finish(reply)
     # An explicit FINISH is a deliberate close, not an implicit one.
     if stop == "implicit" and declared_stop == "finish":
