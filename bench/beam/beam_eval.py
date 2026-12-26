@@ -439,7 +439,7 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
             checkpoint=ckpt,
             chunk_chars=args.chunk_chars,
             workers=args.build_workers,
-            resolve_workers=1,
+            resolve_workers=getattr(args, "resolve_workers", 1),
             progress=on_progress,
             speakers=speakers,
             classify=bind_speakers,
@@ -1064,6 +1064,7 @@ def main():
     p.add_argument("--max-turns", type=int, default=12)
     p.add_argument("--max-questions", type=int, default=None)
     p.add_argument("--build-workers", type=int, default=6)
+    p.add_argument("--resolve-workers", type=int, default=1)
     p.add_argument("--qa-workers", type=int, default=6)
     p.add_argument("--auto-split", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--bind-speakers", action=argparse.BooleanOptionalAction, default=True)

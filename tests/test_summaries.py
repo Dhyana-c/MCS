@@ -266,3 +266,39 @@ def test_legacy_summaries_table_migrates_preserving_hub_rows(tmp_path):
         assert g2.store.rows("PRAGMA foreign_key_check") == []
     finally:
         g2.shutdown()
+
+
+def test_build_checkpoints_scopes_budget_per_batch(tmp_path):
+    """Multi-batch checkpoint builds must not trip the single-query cumulative budget cap."""
+    db_path = tmp_path / "budget_scope.db"
+    calls = []
+
+    def complete(payload, _tools=None):
+        data = json.loads(payload["messages"][1]["content"])
+        calls.append(data["doc"])
+        return {
+            "content": json.dumps(
+                {
+                    "save": True,
+                    "label": f"Stage {len(calls)}",
+                    "summary": f"Summary for {data['doc']}",
+                    "rolling": f"Rolling {len(calls)}",
+                }
+            ),
+            "tool_calls": [],
+        }
+
+    # Each call costs 500 + 256 = 756 tokens; total=1200 fits only 1 call per scope.
+    budget = RequestBudget(window=8000, output=256, margin=64, total=1200, counter=lambda _p: 500)
+    g = Graph(db_path, llm=provider(complete), budget=budget)
+    try:
+        empty = {"entities": [], "facts": [], "events": []}
+        for i in range(4):
+            g.ingest(f"Document {i} body text " + ("z " * 100), doc=f"d{i}", chunk="0", data=empty)
+        g.build_checkpoints(chunk_batch_chars=1000, max_span_chars=2000, model_fp="stub")
+        cps = g.checkpoints()
+        assert len(calls) == 4
+        assert len(cps) == 4
+        assert [c["label"] for c in cps] == ["Stage 1", "Stage 2", "Stage 3", "Stage 4"]
+    finally:
+        g.shutdown()

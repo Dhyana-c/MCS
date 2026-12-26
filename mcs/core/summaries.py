@@ -182,96 +182,98 @@ def build_hub_summaries(
     else:
         selected = list(dict.fromkeys(centers))
     report: dict[str, dict] = {}
-    with request_scope(graph.budget):
-        for center in selected:
-            with graph.lock:
-                center = graph.resolve_id(center)
-                node = graph.store.node(center)
-                if node["kind"] != "entity":
-                    continue
-                rows = graph.store.outgoing(center, -1)
-                facts = [r for r in rows if r["kind"] == "fact"]
-                if len(facts) < min_facts:
-                    continue
-                fact_ids = [r["id"] for r in facts]
-                fact_texts = {r["id"]: r["content"] for r in facts}
-                universe = node["universe"]
-                center_name = node["name"]
-                vmap: dict = {}
-                try:
-                    import numpy as np
-                except ImportError:
-                    np = None
-                if np is not None:
-                    for i in range(0, len(fact_ids), 500):
-                        batch = fact_ids[i : i + 500]
-                        for obj, blob in graph.store.rows(
-                            "SELECT obj, vec FROM vectors WHERE obj IN ("
-                            + ",".join("?" for _ in batch)
-                            + ")",
-                            *batch,
-                        ):
-                            if obj not in vmap:
-                                vmap[obj] = np.frombuffer(blob, dtype="<f4").copy()
-            clusters = cluster_facts(
-                fact_ids,
-                vmap,
-                target_k=target_k,
-                max_group=max_group,
-                min_group=min_group,
-            )
-            built = []
-            for gi, members in enumerate(clusters, 1):
-                items = [{"id": fid, "text": fact_texts[fid]} for fid in members]
-                payload = json.dumps({"facts": items}, ensure_ascii=False)
-                fallback_label = f"Group {gi}"
-                fallback_text = "; ".join(fact_texts[fid][:80] for fid in members[:3])
-                label, summary = fallback_label, fallback_text
-                if graph.writer.llm:
-                    for _ in range(2):
-                        try:
+    for center in selected:
+        with graph.lock:
+            center = graph.resolve_id(center)
+            node = graph.store.node(center)
+            if node["kind"] != "entity":
+                continue
+            rows = graph.store.outgoing(center, -1)
+            facts = [r for r in rows if r["kind"] == "fact"]
+            if len(facts) < min_facts:
+                continue
+            fact_ids = [r["id"] for r in facts]
+            fact_texts = {r["id"]: r["content"] for r in facts}
+            universe = node["universe"]
+            center_name = node["name"]
+            vmap: dict = {}
+            try:
+                import numpy as np
+            except ImportError:
+                np = None
+            if np is not None:
+                for i in range(0, len(fact_ids), 500):
+                    batch = fact_ids[i : i + 500]
+                    for obj, blob in graph.store.rows(
+                        "SELECT obj, vec FROM vectors WHERE obj IN ("
+                        + ",".join("?" for _ in batch)
+                        + ")",
+                        *batch,
+                    ):
+                        if obj not in vmap:
+                            vmap[obj] = np.frombuffer(blob, dtype="<f4").copy()
+        clusters = cluster_facts(
+            fact_ids,
+            vmap,
+            target_k=target_k,
+            max_group=max_group,
+            min_group=min_group,
+        )
+        built = []
+        for gi, members in enumerate(clusters, 1):
+            items = [{"id": fid, "text": fact_texts[fid]} for fid in members]
+            payload = json.dumps({"facts": items}, ensure_ascii=False)
+            fallback_label = f"Group {gi}"
+            fallback_text = "; ".join(fact_texts[fid][:80] for fid in members[:3])
+            label, summary = fallback_label, fallback_text
+            if graph.writer.llm:
+                for _ in range(2):
+                    try:
+                        # Scope budget per summary group so large multi-hub refreshes
+                        # do not trip the single-query cumulative budget cap.
+                        with request_scope(graph.budget):
                             parsed = graph.writer.ask(SUMMARIZE_GROUP, payload)
-                            if isinstance(parsed, dict) and parsed.get("summary"):
-                                label, summary = _parse_summary_reply(
-                                    parsed, fallback_label, fallback_text
-                                )
-                                break
-                        except Exception as exc:
-                            logger.warning(
-                                "Summary generation failed for %s group %d: %s",
-                                center,
-                                gi,
-                                type(exc).__name__,
+                        if isinstance(parsed, dict) and parsed.get("summary"):
+                            label, summary = _parse_summary_reply(
+                                parsed, fallback_label, fallback_text
                             )
-                built.append((uid("G"), universe, center, 2, label, summary, members))
-            with graph.lock, graph.store.write() as db:
-                has_scope = "scope" in _summary_columns(graph.store)
+                            break
+                    except Exception as exc:
+                        logger.warning(
+                            "Summary generation failed for %s group %d: %s",
+                            center,
+                            gi,
+                            type(exc).__name__,
+                        )
+            built.append((uid("G"), universe, center, 2, label, summary, members))
+        with graph.lock, graph.store.write() as db:
+            has_scope = "scope" in _summary_columns(graph.store)
+            if has_scope:
+                db.execute("DELETE FROM summaries WHERE center=? AND scope='hub'", (center,))
+            else:
+                db.execute("DELETE FROM summaries WHERE center=?", (center,))
+            for gid, u, c_id, level, label, summary, members in built:
                 if has_scope:
-                    db.execute("DELETE FROM summaries WHERE center=? AND scope='hub'", (center,))
-                else:
-                    db.execute("DELETE FROM summaries WHERE center=?", (center,))
-                for gid, u, c_id, level, label, summary, members in built:
-                    if has_scope:
-                        db.execute(
-                            "INSERT INTO summaries(id, universe, center, scope, level, label, content, dirty) "
-                            "VALUES(?,?,?,'hub',?,?,?,0)",
-                            (gid, u, c_id, level, label, summary),
-                        )
-                    else:
-                        db.execute(
-                            "INSERT INTO summaries(id, universe, center, level, label, content, dirty) "
-                            "VALUES(?,?,?,?,?,?,0)",
-                            (gid, u, c_id, level, label, summary),
-                        )
-                    db.executemany(
-                        "INSERT INTO summary_members(summary, member) VALUES(?,?)",
-                        ((gid, fid) for fid in members),
+                    db.execute(
+                        "INSERT INTO summaries(id, universe, center, scope, level, label, content, dirty) "
+                        "VALUES(?,?,?,'hub',?,?,?,0)",
+                        (gid, u, c_id, level, label, summary),
                     )
-            report[center] = {
-                "name": center_name,
-                "facts": len(facts),
-                "groups": len(built),
-            }
+                else:
+                    db.execute(
+                        "INSERT INTO summaries(id, universe, center, level, label, content, dirty) "
+                        "VALUES(?,?,?,?,?,?,0)",
+                        (gid, u, c_id, level, label, summary),
+                    )
+                db.executemany(
+                    "INSERT INTO summary_members(summary, member) VALUES(?,?)",
+                    ((gid, fid) for fid in members),
+                )
+        report[center] = {
+            "name": center_name,
+            "facts": len(facts),
+            "groups": len(built),
+        }
     return report
 
 
@@ -406,107 +408,109 @@ def build_checkpoints(
         else:
             doc_names = list(dict.fromkeys(docs))
     report: dict[str, dict] = {}
-    with request_scope(graph.budget):
-        for doc in doc_names:
-            with graph.lock:
-                chunks = _doc_chunks(graph.store, universe, doc)
-            if not chunks:
-                continue
-            batches: list[list[tuple[str, str]]] = []
-            cur: list[tuple[str, str]] = []
-            cur_len = 0
-            for sid, body in chunks:
-                if cur and cur_len + len(body) > batch_limit:
-                    batches.append(cur)
-                    cur = []
-                    cur_len = 0
-                cur.append((sid, body))
-                cur_len += len(body)
-            if cur:
+    for doc in doc_names:
+        with graph.lock:
+            chunks = _doc_chunks(graph.store, universe, doc)
+        if not chunks:
+            continue
+        batches: list[list[tuple[str, str]]] = []
+        cur: list[tuple[str, str]] = []
+        cur_len = 0
+        for sid, body in chunks:
+            if cur and cur_len + len(body) > batch_limit:
                 batches.append(cur)
+                cur = []
+                cur_len = 0
+            cur.append((sid, body))
+            cur_len += len(body)
+        if cur:
+            batches.append(cur)
 
-            rolling = ""
-            pending_sources: list[str] = []
-            pending_chars = 0
-            pending_preview = ""
-            saved: list[tuple[str, str, str, list[str]]] = []
-            for bi, batch in enumerate(batches):
-                b_sources = [sid for sid, _ in batch]
-                b_text = "\n\n".join(body for _, body in batch)
-                pending_sources.extend(b_sources)
-                pending_chars += len(b_text)
-                if not pending_preview:
-                    pending_preview = " ".join(b_text.split())[:240]
-                is_last = bi == len(batches) - 1
-                must_save = is_last or pending_chars >= max_span
-                fallback_label = f"{doc} part {len(saved) + 1}"[:80]
-                fallback_summary = pending_preview or fallback_label
-                should_save = must_save
-                label, summary = fallback_label, fallback_summary
-                if graph.writer.llm:
-                    payload = json.dumps(
-                        {
-                            "doc": doc,
-                            "previous_rolling": rolling,
-                            "span_sources": pending_sources,
-                            "span_chars": pending_chars,
-                            "must_save": must_save,
-                            "new_text": b_text[:batch_limit],
-                        },
-                        ensure_ascii=False,
-                    )
-                    for _ in range(2):
-                        try:
-                            parsed = graph.writer.ask(CHECKPOINT_PROMPT, payload)
-                            if isinstance(parsed, dict):
-                                decided, label, summary, rolling = _parse_checkpoint_reply(
-                                    parsed,
-                                    fallback_label=fallback_label,
-                                    fallback_summary=fallback_summary,
-                                    prev_rolling=rolling,
-                                )
-                                should_save = decided or must_save
-                                break
-                        except Exception as exc:
-                            logger.warning(
-                                "Checkpoint decision failed for %s batch %d: %s",
-                                doc,
-                                bi + 1,
-                                type(exc).__name__,
-                            )
-                else:
-                    rolling = fallback_summary
-                if should_save:
-                    saved.append((uid("CK"), label, summary, list(pending_sources)))
-                    pending_sources.clear()
-                    pending_chars = 0
-                    pending_preview = ""
-            with graph.lock, graph.store.write() as db:
-                existing = db.execute(
-                    "SELECT id, covers_json FROM summaries WHERE universe=? AND scope='checkpoint'",
-                    (universe,),
-                ).fetchall()
-                stale_ids = []
-                for cid, covers in existing:
+        rolling = ""
+        pending_sources: list[str] = []
+        pending_chars = 0
+        pending_preview = ""
+        saved: list[tuple[str, str, str, list[str]]] = []
+        for bi, batch in enumerate(batches):
+            b_sources = [sid for sid, _ in batch]
+            b_text = "\n\n".join(body for _, body in batch)
+            pending_sources.extend(b_sources)
+            pending_chars += len(b_text)
+            if not pending_preview:
+                pending_preview = " ".join(b_text.split())[:240]
+            is_last = bi == len(batches) - 1
+            must_save = is_last or pending_chars >= max_span
+            fallback_label = f"{doc} part {len(saved) + 1}"[:80]
+            fallback_summary = pending_preview or fallback_label
+            should_save = must_save
+            label, summary = fallback_label, fallback_summary
+            if graph.writer.llm:
+                payload = json.dumps(
+                    {
+                        "doc": doc,
+                        "previous_rolling": rolling,
+                        "span_sources": pending_sources,
+                        "span_chars": pending_chars,
+                        "must_save": must_save,
+                        "new_text": b_text[:batch_limit],
+                    },
+                    ensure_ascii=False,
+                )
+                for _ in range(2):
                     try:
-                        meta = json.loads(covers) if covers else {}
-                    except ValueError:
-                        meta = {}
-                    if isinstance(meta, dict) and meta.get("doc") == doc:
-                        stale_ids.append(cid)
-                for cid in stale_ids:
-                    db.execute("DELETE FROM summaries WHERE id=?", (cid,))
-                for cid, label, summary, sources in saved:
-                    covers_json = json.dumps(
-                        {"doc": doc, "sources": sources}, ensure_ascii=False
-                    )
-                    db.execute(
-                        "INSERT INTO summaries("
-                        "id, universe, center, scope, level, label, content, covers_json, model_fp, dirty"
-                        ") VALUES(?,?,NULL,'checkpoint',1,?,?,?,?,0)",
-                        (cid, universe, label, summary, covers_json, fp),
-                    )
-            report[doc] = {"chunks": len(chunks), "batches": len(batches), "saved": len(saved)}
+                        # Scope budget per batch so long multi-document checkpoint
+                        # passes do not trip the single-query cumulative budget cap.
+                        with request_scope(graph.budget):
+                            parsed = graph.writer.ask(CHECKPOINT_PROMPT, payload)
+                        if isinstance(parsed, dict):
+                            decided, label, summary, rolling = _parse_checkpoint_reply(
+                                parsed,
+                                fallback_label=fallback_label,
+                                fallback_summary=fallback_summary,
+                                prev_rolling=rolling,
+                            )
+                            should_save = decided or must_save
+                            break
+                    except Exception as exc:
+                        logger.warning(
+                            "Checkpoint decision failed for %s batch %d: %s",
+                            doc,
+                            bi + 1,
+                            type(exc).__name__,
+                        )
+            else:
+                rolling = fallback_summary
+            if should_save:
+                saved.append((uid("CK"), label, summary, list(pending_sources)))
+                pending_sources.clear()
+                pending_chars = 0
+                pending_preview = ""
+        with graph.lock, graph.store.write() as db:
+            existing = db.execute(
+                "SELECT id, covers_json FROM summaries WHERE universe=? AND scope='checkpoint'",
+                (universe,),
+            ).fetchall()
+            stale_ids = []
+            for cid, covers in existing:
+                try:
+                    meta = json.loads(covers) if covers else {}
+                except ValueError:
+                    meta = {}
+                if isinstance(meta, dict) and meta.get("doc") == doc:
+                    stale_ids.append(cid)
+            for cid in stale_ids:
+                db.execute("DELETE FROM summaries WHERE id=?", (cid,))
+            for cid, label, summary, sources in saved:
+                covers_json = json.dumps(
+                    {"doc": doc, "sources": sources}, ensure_ascii=False
+                )
+                db.execute(
+                    "INSERT INTO summaries("
+                    "id, universe, center, scope, level, label, content, covers_json, model_fp, dirty"
+                    ") VALUES(?,?,NULL,'checkpoint',1,?,?,?,?,0)",
+                    (cid, universe, label, summary, covers_json, fp),
+                )
+        report[doc] = {"chunks": len(chunks), "batches": len(batches), "saved": len(saved)}
     return report
 
 

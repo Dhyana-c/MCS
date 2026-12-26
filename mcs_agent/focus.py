@@ -344,6 +344,21 @@ class QueryState:
 
         # Sort by document sequence; remember whether the stage had a real doc_seq.
         enriched.sort(key=lambda t: (t[0], t[1], t[2], t[6]))
+        # Stratified ranking: pick each document's best checkpoint before taking a
+        # second from any single document so long histories never collapse into 1-2 sessions.
+        by_doc: dict[str, list[tuple[int, int, str, dict, int, bool, int]]] = {}
+        for row in enriched:
+            by_doc.setdefault(row[2] or f"__idx_{row[6]}", []).append(row)
+        doc_best: list[tuple[int, int, str, dict, int, bool, int]] = []
+        doc_rest: list[tuple[int, int, str, dict, int, bool, int]] = []
+        for rows_d in by_doc.values():
+            ranked_d = sorted(rows_d, key=lambda t: (t[4], t[5], -t[6]), reverse=True)
+            doc_best.append(ranked_d[0])
+            doc_rest.extend(ranked_d[1:])
+        doc_best.sort(key=lambda t: (t[5], t[4], -(t[1] if t[1] > 0 else t[6])), reverse=True)
+        doc_rest.sort(key=lambda t: (t[5], t[4], -(t[1] if t[1] > 0 else t[6])), reverse=True)
+        stratified = [*doc_best, *doc_rest]
+
         if finalizing:
             all_small = len(doc_names) <= 8 and len(enriched) <= 60
             if all_small:
@@ -351,16 +366,11 @@ class QueryState:
                 max_chars = 11000
                 per_cp = max(160, min(550, (max_chars // max(1, len(selected))) - 105))
             else:
-                ranked = sorted(
-                    enriched,
-                    key=lambda t: (t[5], t[4], -(t[1] if t[1] > 0 else t[6])),
-                    reverse=True,
-                )
                 selected = []
-                max_chars = 2400
+                max_chars = 6400 if len(doc_names) <= 16 else 3200
                 per_cp = 260
                 est = 0
-                for row in ranked:
+                for row in stratified:
                     entry_len = min(len(str(row[3].get("content") or "")), per_cp) + 90
                     if selected and est + entry_len > max_chars:
                         continue
@@ -368,23 +378,22 @@ class QueryState:
                     est += entry_len
                 selected.sort(key=lambda t: (t[0], t[1], t[2], t[6]))
         else:
-            # Intermediate turns: compact navigation index across docs (<= 1400 chars).
+            # Intermediate turns: compact stratified navigation index across documents.
             if len(doc_names) <= 8 and len(enriched) <= 45:
                 max_chars = 1400
                 selected = enriched
                 per_cp = 0  # label-only map during search keeps token cost tiny
+            elif len(doc_names) <= 16:
+                max_chars = 1400
+                selected = sorted(doc_best, key=lambda t: (t[0], t[1], t[2], t[6]))
+                per_cp = 0  # one label per document across the whole history
             elif len(enriched) <= 8:
                 max_chars = 900
                 selected = enriched
                 per_cp = 90
             else:
                 max_chars = 900
-                ranked = sorted(
-                    enriched,
-                    key=lambda t: (t[4], t[5], -(t[1] if t[1] > 0 else t[6])),
-                    reverse=True,
-                )
-                selected = ranked[:6]
+                selected = stratified[:6]
                 selected.sort(key=lambda t: (t[0], t[1], t[2], t[6]))
                 per_cp = 95
 

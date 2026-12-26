@@ -105,3 +105,35 @@ def test_render_checkpoints_compact_vs_finalizing():
     assert "milestone 5" in fin["items"][4]["summary"]
     assert fin["items"][0]["source"].startswith("S")
     assert len(fin["items"][0]["source"]) <= 4
+
+
+def test_render_checkpoints_stratifies_across_many_documents():
+    """On 10+ doc corpora, pick one checkpoint per doc before taking duplicates from one doc."""
+    state = QueryState(attention=Attention("Summarize architecture timeline"))
+    state.catalog_map = {
+        f"d{i}": {"doc_seq": i, "doc": f"d{i}", "session_time": f"2024-{i:02d}-01", "time_mode": "explicit"}
+        for i in range(1, 11)
+    }
+    state.checkpoints = []
+    for i in range(1, 11):
+        for j in range(1, 8):
+            # Heavily skew keyword hits into d3 only.
+            kw = "architecture timeline " * 3 if i == 3 else f"phase {i}"
+            state.checkpoints.append(
+                {
+                    "id": f"CK{i}_{j}",
+                    "doc": f"d{i}",
+                    "sources": [f"S{i:02d}{j:02d}{'0' * 27}"],
+                    "label": f"D{i} part {j}",
+                    "content": f"{kw} detail {i}.{j}. " * 4,
+                }
+            )
+    state.records["R1"] = Record("main", "search {}", "[id:E1] x")
+    mid = state.render_checkpoints(finalizing=False, limit=4096)
+    assert mid is not None
+    assert [it["stage"] for it in mid["items"]] == [f"doc:{i}" for i in range(1, 11)]
+    state.finalizing = True
+    fin = state.render_checkpoints(finalizing=True, limit=8000)
+    assert fin is not None
+    covered_stages = {it["stage"] for it in fin["items"]}
+    assert covered_stages == {f"doc:{i}" for i in range(1, 11)}
