@@ -41,8 +41,11 @@ CHECKPOINT_PROMPT = (
     "- Set `save` to true when a clear topic/stage/state transition completes, substantial concrete "
     "information has accumulated, or `must_save` is true. Otherwise set `save` to false and carry "
     "key facts forward in `rolling`.\n"
-    "- Preserve concrete names, dates, numbers, status changes, and unresolved contradictions. "
-    "Never invent unstated details or attribute statements to the wrong party.\n"
+    "- Preserve concrete names, locations, dates, numbers, status changes, and unresolved contradictions. "
+    "Always keep party attribution and modality explicit: clearly distinguish what the primary "
+    "speaker/author explicitly requested, decided, confirmed, or completed from what another party "
+    "(such as an assistant, advisor, or commentator) merely proposed, suggested, or gave as an example. "
+    "Never collapse suggestions into user decisions or invent unstated details.\n"
     "- Saved checkpoints are navigation leads only; exact answers must always be verified in source text."
 )
 
