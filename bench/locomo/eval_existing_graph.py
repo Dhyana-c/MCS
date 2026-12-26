@@ -11,7 +11,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from statistics import mean
+from types import SimpleNamespace
 
+from bench.locomo.adapter import LoCoMoDialogueAdapter
 from bench.locomo.answer_format import FORMAT_ONLY_PROMPT, LoCoMoAnswerFormatter
 from bench.locomo.native_eval import (
     DEFAULT_DATA,
@@ -28,7 +30,10 @@ from bench.multihop_rag.official_probe import code_fingerprint, run_lock
 from bench.stress.admission import backup
 from mcs import Embedding, RequestBudget
 from mcs.core.checkpoint import read, write
+from mcs.core.request_budget import request_scope
 from mcs_agent import create_agent
+from mcs_agent.answerer import AnswerResult, build_answer_messages
+from mcs_agent.llms import bounded_chat
 
 
 def main():
@@ -50,6 +55,13 @@ def main():
     p.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
     p.add_argument("--base-url", default="https://www.moyu.cn/v1")
     p.add_argument("--thinking", choices=("disabled", "enabled"), default="disabled")
+    p.add_argument("--temperature", type=float, default=None)
+    p.add_argument("--answer-model", default=None)
+    p.add_argument("--answer-thinking", choices=("disabled", "enabled"), default="disabled")
+    p.add_argument("--answer-cap", type=int, default=1_500_000)
+    p.add_argument("--ensure-derived", action="store_true")
+    p.add_argument("--summarize-hubs", action="store_true")
+    p.add_argument("--checkpoints", action="store_true")
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--cap", type=int, default=3_000_000)
     p.add_argument("--resume", action="store_true")
@@ -93,6 +105,12 @@ def evaluate(args):
         model=args.model,
         base_url=args.base_url,
         thinking=args.thinking,
+        temperature=args.temperature,
+        answer_model=args.answer_model or args.model,
+        answer_thinking=args.answer_thinking,
+        ensure_derived=args.ensure_derived,
+        summarize_hubs=args.summarize_hubs,
+        checkpoints=args.checkpoints,
         window=args.window,
         cap=args.cap,
         answer_prompt=FORMAT_ONLY_PROMPT,
@@ -116,6 +134,35 @@ def evaluate(args):
     meter = CachedMeter(Embedding(timeout=60))
     if meter.encode(["health"]).shape != (1, 1024):
         raise ValueError("Expected BGE-M3 embedding service")
+    answer_model_name = args.answer_model or args.model
+    answer_thinking = args.answer_thinking == "enabled"
+    answerer_fn = None
+    if answer_model_name != args.model or answer_thinking:
+        ans_window = max(args.window, 60000 if answer_thinking else args.window)
+        ans_output = 16384 if answer_thinking else 4096
+        ans_budget = RequestBudget(window=ans_window, strict=False, output=ans_output)
+        ans_temp = None if answer_thinking and args.temperature is None else args.temperature
+        ans_model = CappedModel(
+            SimpleNamespace(
+                model=answer_model_name,
+                base_url=args.base_url,
+                folder=args.folder / "answerer_usage",
+                cap=args.answer_cap,
+                window=ans_window,
+                thinking="enabled" if answer_thinking else "disabled",
+                temperature=ans_temp,
+            )
+        )
+        ans_model.path.parent.mkdir(parents=True, exist_ok=True)
+
+        def answerer_fn(payload):
+            msgs = build_answer_messages(payload)
+            with request_scope(ans_budget):
+                res = bounded_chat(ans_model, msgs, [], ans_budget)
+            return AnswerResult(text=(res.content or "").strip(), trace=res.trace)
+
+        answerer_fn.manages_budget = True
+
     agent = create_agent(
         str(graph_path),
         citation_memory=False,
@@ -123,11 +170,36 @@ def evaluate(args):
         embedding=meter,
         budget=RequestBudget(window=args.window, strict=False, output=8192),
         allow_learn=False,
+        answerer=answerer_fn,
     )
+    fmt_model = model
+    if args.thinking == "enabled":
+        fmt_model = CappedModel(
+            SimpleNamespace(
+                model=args.model,
+                base_url=args.base_url,
+                folder=args.folder / "format_usage",
+                cap=args.cap,
+                window=args.window,
+                thinking="disabled",
+                temperature=args.temperature,
+            )
+        )
+        fmt_model.path.parent.mkdir(parents=True, exist_ok=True)
     formatter = LoCoMoAnswerFormatter(
-        model, RequestBudget(window=args.window, strict=False, output=1024)
+        fmt_model, RequestBudget(window=args.window, strict=False, output=1024)
     )
     graph = agent.memory
+    if args.ensure_derived:
+        adapter = LoCoMoDialogueAdapter()
+        if not graph.store.rows("SELECT 1 FROM chunk_frames LIMIT 1"):
+            graph.build_frames(adapter=adapter)
+        if not graph.store.rows("SELECT 1 FROM source_docs LIMIT 1"):
+            graph.build_catalog(adapter=adapter)
+    if args.summarize_hubs and not graph.store.rows("SELECT 1 FROM summaries WHERE scope='hub' LIMIT 1"):
+        graph.summarize_hubs()
+    if args.checkpoints and not graph.checkpoints():
+        graph.build_checkpoints()
     progress_file = args.folder / "progress.json"
 
     def progress(state):

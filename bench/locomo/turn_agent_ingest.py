@@ -30,6 +30,7 @@ from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
+from bench.locomo.adapter import LoCoMoDialogueAdapter
 from bench.locomo.agent_ingest_probe import (
     _entity_brief,
     _truncate,
@@ -753,6 +754,16 @@ def main():
         help="Run incremental directional compaction (graph.maintain) after each committed window (use --no-auto-split to disable).",
     )
     p.add_argument("--maintain-rounds", type=int, default=2)
+    p.add_argument(
+        "--summarize-hubs",
+        action="store_true",
+        help="Build derived L2 G->F hub summaries after ingestion completes.",
+    )
+    p.add_argument(
+        "--checkpoints",
+        action="store_true",
+        help="Build model-decided incremental checkpoint summaries after ingestion completes.",
+    )
     p.add_argument("--known-alias", action="append", default=[], help="Offline diagnostics only")
     args = p.parse_args()
     args.folder.mkdir(parents=True, exist_ok=True)
@@ -813,6 +824,8 @@ def run(args):
         cap=args.cap,
         auto_split=args.auto_split,
         maintain_rounds=args.maintain_rounds,
+        summarize_hubs=args.summarize_hubs,
+        checkpoints=args.checkpoints,
         code=code_fingerprint(),
         runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     )
@@ -923,6 +936,22 @@ def run(args):
                 write(args.folder / "progress.json", state)
                 print(state, flush=True)
 
+        adapter = LoCoMoDialogueAdapter()
+        derived: dict[str, object] = {}
+        derived["frames"] = len(graph.build_frames(adapter=adapter))
+        derived["catalog"] = sum(graph.build_catalog(adapter=adapter).values())
+        if args.summarize_hubs:
+            hub_rep = graph.summarize_hubs()
+            derived["hub_summaries"] = {
+                "hubs": len(hub_rep),
+                "groups": sum(v["groups"] for v in hub_rep.values()),
+            }
+        if args.checkpoints:
+            cp_rep = graph.build_checkpoints()
+            derived["checkpoints"] = {
+                "docs": len(cp_rep),
+                "saved": sum(v["saved"] for v in cp_rep.values()),
+            }
         audit = audit_graph(graph, labels)
         report = {
             "config": config,
@@ -933,6 +962,7 @@ def run(args):
             "maintenance_cuts": maint_cuts_total,
             "maintenance_failed": maint_failed_total,
             "tool_counts": dict(tool_totals),
+            "derived": derived,
             "graph_audit": audit,
             "vector_errors": meter.errors,
         }

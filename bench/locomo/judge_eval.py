@@ -75,6 +75,7 @@ def main():
     p.add_argument("--field", choices=("raw_reply", "reply"), default="raw_reply")
     p.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
     p.add_argument("--base-url", default="https://www.moyu.cn/v1")
+    p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--cap", type=int, default=500_000)
     p.add_argument("--seed", type=int, default=42)
@@ -109,6 +110,7 @@ def run(args):
         field=args.field,
         model=args.model,
         base_url=args.base_url,
+        temperature=args.temperature,
         cap=args.cap,
         judge_sha=hashlib.sha256(JUDGE_SYSTEM.encode()).hexdigest(),
     )
@@ -118,6 +120,7 @@ def run(args):
         SimpleNamespace(
             model=args.model,
             base_url=args.base_url,
+            temperature=args.temperature,
             folder=args.folder,
             cap=args.cap,
             window=16000,
@@ -151,8 +154,8 @@ def run(args):
         ]
         last_err = None
         for _ in range(3):
-            resp = model.chat(messages, [])
             try:
+                resp = model.chat(messages, [])
                 verdict = parse_verdict(resp.content or "")
                 return label, qid, {**verdict, "official_f1": f1}
             except Exception as exc:
@@ -163,13 +166,25 @@ def run(args):
                         "content": f"Invalid JSON ({exc}). Return ONLY the JSON object.",
                     }
                 )
-        raise RuntimeError(f"Judge failed for {label}/q-{qid}: {last_err}")
+        return (
+            label,
+            qid,
+            {
+                "verdict": "ERROR",
+                "correct": 0,
+                "reason": f"judge_error: {type(last_err).__name__}: {last_err}"[:200],
+                "official_f1": f1,
+            },
+        )
 
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(grade_one, t) for t in tasks]
         for fut in as_completed(futures):
-            label, qid, verdict = fut.result()
+            try:
+                label, qid, verdict = fut.result()
+            except Exception as exc:
+                raise RuntimeError(f"Unexpected judge worker failure: {exc}") from exc
             results[label][qid] = verdict
 
     summary = {}
@@ -179,18 +194,26 @@ def run(args):
         for c in range(1, 6):
             sub = [results[label][qid] for qid in qids if qa[qid]["category"] == c]
             if sub:
+                valid_sub = [r for r in sub if r["verdict"] != "ERROR"]
                 by_cat[str(c)] = {
                     "n": len(sub),
-                    "accuracy": mean(r["correct"] for r in sub),
+                    "errors": len(sub) - len(valid_sub),
+                    "accuracy": mean(r["correct"] for r in valid_sub) if valid_sub else 0.0,
                     "counts": dict(Counter(r["verdict"] for r in sub)),
                     "official_f1": mean(r["official_f1"] for r in sub),
                 }
+        errors = sum(1 for r in rows if r["verdict"] == "ERROR")
+        valid_rows = [r for r in rows if r["verdict"] != "ERROR"]
+        valid_non_adv = [
+            results[label][qid]
+            for qid in qids
+            if qa[qid]["category"] != 5 and results[label][qid]["verdict"] != "ERROR"
+        ]
         summary[label] = {
             "n": len(rows),
-            "accuracy": mean(r["correct"] for r in rows),
-            "non_adv_accuracy": mean(
-                results[label][qid]["correct"] for qid in qids if qa[qid]["category"] != 5
-            ),
+            "errors": errors,
+            "accuracy": mean(r["correct"] for r in valid_rows) if valid_rows else 0.0,
+            "non_adv_accuracy": mean(r["correct"] for r in valid_non_adv) if valid_non_adv else 0.0,
             "counts": dict(Counter(r["verdict"] for r in rows)),
             "official_f1": mean(r["official_f1"] for r in rows),
             "categories": by_cat,
