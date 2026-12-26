@@ -72,10 +72,12 @@ def focus_tools(schemas: list[dict]) -> list[dict]:
     tools = copy.deepcopy(schemas)
     tools.append(copy.deepcopy(RESTORE_TOOL_SCHEMA))
     for tool in tools:
-        props = tool["function"]["parameters"].setdefault("properties", {})
         if tool["function"]["name"] == "search":
+            # Advertise focus controls once on search to cut repeated per-turn schema
+            # tokens; QueryState.execute still strips them if sent on any tool.
+            props = tool["function"]["parameters"].setdefault("properties", {})
             props.update(copy.deepcopy(SEARCH_FOCUS_PROPS))
-        props.update(copy.deepcopy(FOCUS_CONTROL_PROPS))
+            props.update(copy.deepcopy(FOCUS_CONTROL_PROPS))
     return tools
 
 
@@ -204,6 +206,8 @@ class QueryState:
     codec: QueryCodec = field(default_factory=QueryCodec)
     covered_spans: dict[str, list[tuple[int, int, str]]] = field(default_factory=dict)
     stage_ledger: dict[str, dict] = field(default_factory=dict)
+    checkpoints: list[dict] = field(default_factory=list)
+    catalog_map: dict[str, dict] = field(default_factory=dict)
     evidence_version: int = 0
 
     def _record_stage(
@@ -277,7 +281,7 @@ class QueryState:
                 if t_val and not existing.get("time"):
                     existing["time"] = t_val
 
-    def render_stage_ledger(self, max_chars: int = 1400) -> list[dict]:
+    def render_stage_ledger(self, max_chars: int = 1400, per_stage: int = 160) -> list[dict]:
         """Render ordered cross-stage summary entries when 2+ stages were touched."""
         if len(self.stage_ledger) < 2:
             return []
@@ -293,7 +297,7 @@ class QueryState:
                 "status": e["kind"],
                 "refs": e["refs"],
                 **({"time": e["time"]} if e.get("time") else {}),
-                "excerpt": self.codec.compact_text(e["snippet"][:160]),
+                "excerpt": self.codec.compact_text(e["snippet"][:per_stage]),
             }
             size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
             if out and used + size > max_chars:
@@ -301,6 +305,128 @@ class QueryState:
             out.append(item)
             used += size
         return out
+
+    def render_checkpoints(self, *, finalizing: bool = False, limit: int = 0) -> dict | None:
+        """Surface persisted write-time ``checkpoint`` digests as derived navigation leads.
+
+        Never modifies originals or presents checkpoints as primary evidence.
+        During intermediate turns, keeps output lean (label-level index or top
+        query-relevant hits). During final synthesis, distributes the budget
+        chronologically across all stages on compact multi-session corpora, or
+        across touched/query-matched stages on larger corpora.
+        """
+        if not self.checkpoints:
+            return None
+        if finalizing:
+            if limit < 1024 and not self.finalizing:
+                return None
+        elif limit < 2048 or self.reviewing:
+            return None
+
+        touched_docs = {e["doc"] for e in self.stage_ledger.values() if e.get("doc")}
+        q_terms = {
+            t
+            for t in self.attention.keywords
+            if t not in STOPWORDS and (not t.isascii() or len(t) > 2)
+        }
+        enriched: list[tuple[int, int, str, dict, int, bool, int]] = []
+        doc_names: set[str] = set()
+        for idx, cp in enumerate(self.checkpoints):
+            doc = str(cp.get("doc") or "")
+            if doc:
+                doc_names.add(doc)
+            meta = self.catalog_map.get(doc) or {}
+            seq = int(meta.get("doc_seq") or 0)
+            cp_text = f"{cp.get('label') or ''} {cp.get('content') or ''}"
+            score = len(terms(cp_text) & q_terms) if q_terms else 0
+            touched = doc in touched_docs or any(doc and td.startswith(doc) for td in touched_docs)
+            enriched.append((0 if seq > 0 else 1, seq, doc, cp, score, touched, idx))
+
+        # Sort by document sequence; remember whether the stage had a real doc_seq.
+        enriched.sort(key=lambda t: (t[0], t[1], t[2], t[6]))
+        if finalizing:
+            all_small = len(doc_names) <= 8 and len(enriched) <= 60
+            if all_small:
+                selected = enriched
+                max_chars = 11000
+                per_cp = max(160, min(550, (max_chars // max(1, len(selected))) - 105))
+            else:
+                ranked = sorted(
+                    enriched,
+                    key=lambda t: (t[5], t[4], -(t[1] if t[1] > 0 else t[6])),
+                    reverse=True,
+                )
+                selected = []
+                max_chars = 2400
+                per_cp = 260
+                est = 0
+                for row in ranked:
+                    entry_len = min(len(str(row[3].get("content") or "")), per_cp) + 90
+                    if selected and est + entry_len > max_chars:
+                        continue
+                    selected.append(row)
+                    est += entry_len
+                selected.sort(key=lambda t: (t[0], t[1], t[2], t[6]))
+        else:
+            # Intermediate turns: compact navigation index across docs (<= 1400 chars).
+            if len(doc_names) <= 8 and len(enriched) <= 45:
+                max_chars = 1400
+                selected = enriched
+                per_cp = 0  # label-only map during search keeps token cost tiny
+            elif len(enriched) <= 8:
+                max_chars = 900
+                selected = enriched
+                per_cp = 90
+            else:
+                max_chars = 900
+                ranked = sorted(
+                    enriched,
+                    key=lambda t: (t[4], t[5], -(t[1] if t[1] > 0 else t[6])),
+                    reverse=True,
+                )
+                selected = ranked[:6]
+                selected.sort(key=lambda t: (t[0], t[1], t[2], t[6]))
+                per_cp = 95
+
+        items: list[dict] = []
+        used = 0
+        for _g, seq, doc, cp, _score, _touched, _idx in selected:
+            meta = self.catalog_map.get(doc) or {}
+            stage = f"doc:{seq}" if seq > 0 else (doc[:40] or "doc")
+            sources = cp.get("sources") or []
+            src_handle = (
+                self.codec.shorten(str(sources[0]))
+                if sources and isinstance(sources[0], str)
+                else None
+            )
+            content = " ".join(str(cp.get("content") or "").split())[:per_cp] if per_cp > 0 else ""
+            item: dict[str, object] = {
+                "stage": stage,
+                "label": str(cp.get("label") or "")[:64],
+            }
+            if content:
+                item["summary"] = self.codec.compact_text(content)
+            if meta.get("session_time") and meta.get("time_mode") != "unknown":
+                item["time"] = meta["session_time"]
+            if src_handle:
+                item["source"] = src_handle
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) + 1
+            if items and used + size > max_chars:
+                break
+            items.append(item)
+            used += size
+        if not items:
+            return None
+        return {
+            "note": (
+                "episodic digests compiled directly from source document chunks "
+                "(originals override on conflicts, exact quotes, or attribution; "
+                "use digests directly for broad cross-session synthesis while preserving plans vs. completions)"
+            ),
+            "total": len(self.checkpoints),
+            "shown": len(items),
+            "items": items,
+        }
 
     def _abs_span(self, memory, span: dict) -> tuple[str, int, int]:
         """Resolve a provenance span to ``(doc_key, abs_start, abs_end)``."""
@@ -1123,16 +1249,21 @@ class QueryState:
             k: [v[0], self.codec.compact_text(v[1])] for k, v in highlights.items()
         }
         stage_ledger = (
-            self.render_stage_ledger()
+            self.render_stage_ledger(
+                max_chars=4800 if self.finalizing else 1400,
+                per_stage=360 if self.finalizing else 160,
+            )
             if len(self.stage_ledger) >= 2 and (limit >= 1024 or self.finalizing)
             else []
         )
+        derived_checkpoints = self.render_checkpoints(finalizing=self.finalizing, limit=limit)
         return self.codec.compact_json(
             {
                 "focus": self.focus,
                 **({"frame": active_frame} if active_frame else {}),
                 **({"coverage": coverage} if coverage else {}),
                 **({"stage_ledger": stage_ledger} if stage_ledger else {}),
+                **({"derived_checkpoints": derived_checkpoints} if derived_checkpoints else {}),
                 **({"evidence_lanes": lanes} if lanes else {}),
                 **compact_node,
                 "progress": self.notes.get(self.focus, ""),
@@ -1225,6 +1356,24 @@ _is_cjk = is_cjk
 def _run_focus(agent, question, budget):
     start = time.perf_counter()
     state = QueryState(attention=Attention(question), guidance=agent.evidence_guidance)
+    if hasattr(agent.memory, "checkpoints"):
+        try:
+            cps = agent.memory.checkpoints()
+            if isinstance(cps, list):
+                state.checkpoints = cps
+        except Exception as exc:
+            logger.warning("Checkpoints unavailable: %s", type(exc).__name__)
+    if state.checkpoints and hasattr(agent.memory, "catalog"):
+        try:
+            cat = agent.memory.catalog()
+            if isinstance(cat, list):
+                state.catalog_map = {
+                    str(entry["doc"]): entry
+                    for entry in cat
+                    if isinstance(entry, dict) and entry.get("doc")
+                }
+        except Exception as exc:
+            logger.warning("Catalog metadata unavailable: %s", type(exc).__name__)
     llms = []
     traces = []
     schemas = focus_tools(agent.schemas)
@@ -1285,8 +1434,12 @@ def _run_focus(agent, question, budget):
                         if recall_calls < 6:
                             names.add("recall")
                     tools = [t for t in schemas if t["function"]["name"] in names]
-                elif not final and recall_streak >= 3 and "read_source" in agent.dispatch:
-                    # Break runaway recall pagination so the model reads discovered segments/chunks.
+                elif (
+                    not final
+                    and (recall_streak >= 3 or recall_calls >= 10)
+                    and "read_source" in agent.dispatch
+                ):
+                    # Break runaway or parallel recall pagination so the model reads originals.
                     names = {"read_source", "restore", "search", "associate", "timeline"}
                     tools = [t for t in schemas if t["function"]["name"] in names]
                 elif not final and state.chunk_results() and "read_source" in agent.dispatch:

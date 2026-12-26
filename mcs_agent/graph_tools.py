@@ -124,7 +124,7 @@ RESTORE_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "restore",
-        "description": "Replay an earlier result (omit ref to list; use group for neighborhood pages; not for next doc page).",
+        "description": "Replay prior result (omit ref=list; group=page).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -238,7 +238,7 @@ def _base_native_specs(
             name="search",
             schema=_schema(
                 "search",
-                "Find entity/fact/event/chunk leads (default hybrid, keyword fallback). Then read originals instead of looping.",
+                "Search graph leads (hybrid default; keyword fallback).",
                 {
                     "query": {"type": "string"},
                     "mode": {"type": "string", "enum": ["keyword", "vector", "hybrid"]},
@@ -256,7 +256,7 @@ def _base_native_specs(
             name="associate",
             schema=_schema(
                 "associate",
-                "Inspect E/F/G links and context (optional query ranks hubs; complete=true raw).",
+                "Expand E/F/G links (query ranks hubs; complete=true raw).",
                 {
                     "seed_id": {"type": "string"},
                     "query": {"type": "string"},
@@ -271,7 +271,7 @@ def _base_native_specs(
             name="reason",
             schema=_schema(
                 "reason",
-                "Find a directed path across visible outgoing edges (leads only; not proof of semantics).",
+                "Find directed path along outgoing edges (leads only).",
                 {
                     "source_id": {"type": "string"},
                     "target_id": {"type": "string"},
@@ -303,7 +303,7 @@ def _base_native_specs(
             name="timeline",
             schema=_schema(
                 "timeline",
-                "Filter events by date/refs (half-open YYYY-MM-DD).",
+                "Filter events by date/refs (YYYY-MM-DD).",
                 {
                     "refs": {"type": "array", "items": {"type": "string"}},
                     "start": {"type": "string"},
@@ -321,7 +321,7 @@ def _base_native_specs(
             name="events_for",
             schema=_schema(
                 "events_for",
-                "Sample an entity's original events (random 5; never proves absence/completeness).",
+                "Sample entity events (random 5; incomplete).",
                 {
                     "entity_id": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -335,11 +335,7 @@ def _base_native_specs(
             name="read_source",
             schema=_schema(
                 "read_source",
-                (
-                    "Verify original text (node_id=tool ID, start=char offset, offset/limit=entries). "
-                    "scope: quote/context/paragraph/chunk/document/lineage (prefer paragraph/chunk). "
-                    "Max 4000 chars; paginate via start=next_start."
-                ),
+                "Read original text (max 4000 chars; start=next_start, offset/limit=entries).",
                 {
                     "node_id": {"type": "string"},
                     "scope": {
@@ -553,10 +549,11 @@ def build_native_tools(
 
     def _decorate_schema(schema: dict[str, Any]) -> dict[str, Any]:
         out = deepcopy(schema)
-        if include_focus_controls:
+        if include_focus_controls and out["function"]["name"] == "search":
+            # Advertise focus controls once on search to avoid repeating identical
+            # schemas on every turn; QueryState.execute still strips them on any tool.
             props = out["function"]["parameters"].setdefault("properties", {})
-            if out["function"]["name"] == "search":
-                props.update(deepcopy(SEARCH_FOCUS_PROPS))
+            props.update(deepcopy(SEARCH_FOCUS_PROPS))
             props.update(deepcopy(FOCUS_CONTROL_PROPS))
         return out
 

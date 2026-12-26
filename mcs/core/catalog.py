@@ -363,11 +363,11 @@ def format_catalog(
             f"[doc:{item['doc_seq']}]{src_tag} {item['title']} | {t_tag} | "
             f"{item['seg_count']} segments | {item['char_len']} chars{cp_tag}"
         )
-        for cp in doc_cps[:2]:
+        for cp in doc_cps[:6]:
             cover = f" ({len(cp['sources'])} chunks)" if cp["sources"] else ""
             lines.append(
                 f"  [derived checkpoint {cp['id']}]{cover} {cp['label']}: "
-                f"{make_preview(cp['content'], 120)}"
+                f"{make_preview(cp['content'], 160)}"
             )
     if offset + len(page) < total:
         lines.append(f"[next offset={offset + len(page)}]")

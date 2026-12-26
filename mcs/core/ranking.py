@@ -189,6 +189,111 @@ def rerank_evidence(query, candidates, cited, chunks):
     return list(dict.fromkeys([*selected, *sorted(head, key=score, reverse=True), *names[256:]]))
 
 
+def rerank_complementary(
+    query: str,
+    candidates: list,
+    text_of,
+    *,
+    top_k: int | None = None,
+    coverage_weight: float = 0.6,
+    redundancy_penalty: float = 0.35,
+) -> list:
+    """Greedily rank candidates by BM25 relevance plus uncovered query-term gain.
+
+    Balances anchor relevance with multi-hop complementarity: once the first
+    passage covers part of the query, later slots reward passages covering the
+    remaining IDF-weighted query terms and penalize high lexical overlap with
+    already-selected passages.
+    """
+
+    def terms(text: str) -> list[str]:
+        if not text:
+            return []
+        return [
+            t
+            for t in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", text.lower())
+            if t not in STOPWORDS
+        ]
+
+    items = list(candidates)
+    n = len(items)
+    if n < 2:
+        return items[:top_k] if top_k is not None else items
+    head_n = min(n, 256)
+    head = items[:head_n]
+    q_terms = set(terms(query))
+    if not q_terms:
+        return items[:top_k] if top_k is not None else items
+    k = head_n if top_k is None else max(0, min(int(top_k), head_n))
+    if k == 0:
+        return []
+
+    lengths: list[int] = []
+    q_counts: list[dict[str, int]] = []
+    term_sets: list[set[str]] = []
+    df = Counter()
+    for item in head:
+        raw = text_of(item) or ""
+        toks = terms(raw[:65536])
+        freq = Counter(toks)
+        lengths.append(freq.total())
+        matched = {t: freq[t] for t in q_terms if t in freq}
+        q_counts.append(matched)
+        term_sets.append(set(freq.keys()))
+        df.update(matched.keys())
+
+    avg_len = (sum(lengths) / head_n) or 1.0
+    idf = {t: math.log((head_n + 1.0) / (df[t] + 0.5)) for t in df}
+    idf_total = math.fsum(idf.values()) or 1.0
+    raw_scores: list[float] = []
+    for i in range(head_n):
+        norm = 1.2 * (0.25 + 0.75 * lengths[i] / avg_len)
+        raw_scores.append(
+            math.fsum(idf[t] * f * 2.2 / (f + norm) for t, f in q_counts[i].items())
+        )
+    max_bm25 = max(raw_scores) if raw_scores else 0.0
+    norm_bm25 = [s / max_bm25 if max_bm25 > 0 else 0.0 for s in raw_scores]
+
+    remaining = list(range(head_n))
+    selected_idxs: list[int] = []
+    covered: set[str] = set()
+    w_cov = max(0.0, min(1.0, float(coverage_weight)))
+    w_red = max(0.0, float(redundancy_penalty))
+
+    for _ in range(k):
+        best_i = -1
+        best_val = -1e9
+        for i in remaining:
+            new_q = q_counts[i].keys() - covered
+            cov_gain = math.fsum(idf[t] for t in new_q) / idf_total if new_q else 0.0
+            max_sim = 0.0
+            if selected_idxs and w_red > 0.0 and term_sets[i]:
+                ti = term_sets[i]
+                for s in selected_idxs:
+                    ts = term_sets[s]
+                    if ts:
+                        inter = len(ti & ts)
+                        if inter:
+                            sim = inter / (len(ti) + len(ts) - inter)
+                            if sim > max_sim:
+                                max_sim = sim
+            val = (1.0 - w_cov) * norm_bm25[i] + w_cov * cov_gain - w_red * max_sim
+            if val > best_val + 1e-12:
+                best_val = val
+                best_i = i
+        selected_idxs.append(best_i)
+        remaining.remove(best_i)
+        covered.update(q_counts[best_i].keys())
+
+    ordered = [head[i] for i in selected_idxs]
+    if top_k is None:
+        ordered.extend(head[i] for i in remaining)
+        ordered.extend(items[head_n:])
+    elif len(ordered) < top_k:
+        ordered.extend(items[head_n : head_n + (top_k - len(ordered))])
+    return ordered
+
+
 def rerank_graph_sources(rows, query, candidates, observed, cited):
     """Resolve source IDs without merging same-named documents across universes."""
     origins = {}
