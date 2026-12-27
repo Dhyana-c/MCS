@@ -1,6 +1,11 @@
 # MCS examples
 
-Two end-to-end demos. Both default to **mock mode** (no API key, no
+For the [system design walkthrough](../docs/system-design.md), run
+`python -m examples.inspect_memory` from the repository root. This offline
+example uses a supplied extraction and an in-memory graph. It prints the
+links, event, original quote and result of importing the same source twice.
+
+The following two demos support model configuration. Both default to **mock mode** (no API key, no
 network); switch to **real mode** by setting environment variables —
 either inline or via a `.env` file at the project root.
 

@@ -2,10 +2,16 @@
 
 > 评测入口文档。各评测类型的详细说明见各自的 README。
 
+## 跨语料配对报告
+
+[末轮复核对比](reports/review-20261227.md) · [逐题指标](reports/review-pairs-20261227.csv) · [BEAM 六组对比](beam/reports/beam-paired-20261227.md)
+
 ## 目录结构
 
 ```
 bench/
+├── beam/                   # 长会话、分层摘要与规则对照
+├── reports/                # 跨数据集配对结果
 ├── multihop_rag/           # MultiHop-RAG 检索评测
 │   ├── config/             # 配置文件
 │   ├── data/               # 数据文件（不提交）

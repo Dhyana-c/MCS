@@ -2,7 +2,13 @@
 
 [README](../README.md) · [上手指南](getting-started.md) · 从[离线演示](graph.md#不用密钥运行)开始，无需密钥。已有旧插件库的用户请先参阅[迁移与兼容边界](migration.md)。
 
-## 核心权威文档
+## 从整体设计开始
+
+1. [MCS 设计手册](system-design.md)用一份任职通知串起建图、热点处理、检索、上下文与修正。可同时运行 [离线示例](../examples/inspect_memory.py)。
+2. [记忆层、开关与刷新策略](memory-layers.md)解释各层何时生成、哪些默认启用、改动后是否需要重建。
+3. [架构总览](architecture.md)定位入口、源码和数据库表。[评测与能力边界](evaluation.md)说明怎样验证变化。
+
+## 核心参考文档
 
 | 主题 | 文档 | 解决的问题 |
 |---|---|---|

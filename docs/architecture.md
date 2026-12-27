@@ -2,11 +2,11 @@
 
 [文档索引](INDEX.md) · [核心理念](concepts.md) · [图模型](graph.md) · [多跳检索](retrieval.md) · [迁移与兼容边界](migration.md)
 
-本文描述提交 `47c2169` 之后的**单一原生 `Graph` 实现架构**。旧插件架构已整体移除，历史规范归档于 `openspec/archive/legacy-specs/`。
+先读[设计手册](system-design.md)了解端到端过程，再用本页定位包、代码和数据表。当前内核为**单一原生 `Graph`**。旧插件架构已整体移除，历史规范归档于 `openspec/archive/legacy-specs/`。
 
 ## 1. 系统全景
 
-系统由 `mcs-core` 发行物中的三个顶层包组成：`mcs`（图内核与 CLI）、`mcs_agent`（ReAct 记忆 Agent、HTTP API 与前端 UI）、`mcs_mcp`（MCP stdio 薄适配层）。全部调用最终汇聚到同一个原生 `Graph` 实例和同一个 SQLite 存储。
+系统由 `mcs-core` 发行物中的三个顶层包组成：`mcs`（图内核与 CLI）、`mcs_agent`（ReAct 记忆 Agent、HTTP API 与前端 UI）、`mcs_mcp`（MCP stdio 薄适配层）。这些入口复用同一份 `Graph` 实现，实例和 SQLite 文件由调用方选择。
 
 ```mermaid
 flowchart TB
@@ -40,6 +40,8 @@ flowchart TB
         S["Store (graph_store.py, SQLite)"]
     end
 
+    PY --> SDK["Memory.from_env"]
+    SDK --> AB
     PY --> G
     PY --> AB
     PY --> CM
@@ -47,6 +49,8 @@ flowchart TB
     CLI --> AB
     WEB --> AB
     MCP --> AB
+    MCP --> HOST["HostSessionManager"]
+    HOST --> GT
     BENCH --> G
     BENCH --> CM
 
@@ -93,7 +97,12 @@ mcs/
 │   ├── contracts.py     # WriteContext / CommitResult 兼容结果对象
 │   ├── builder.py       # MCSBuilder：将 MCSConfig 校验并映射到单一 Graph
 │   ├── mcs.py           # MCS 兼容门面（委托 Graph，移除旧插件方法）
-│   ├── checkpoint.py    # 断点 JSON 原子读写
+│   ├── checkpoint.py    # 导入任务等断点 JSON 原子读写
+│   ├── summaries.py     # 热点组和阶段摘要
+│   ├── rules.py         # 可信用户规则的生成、更新和匹配
+│   ├── catalog.py / frames.py / adapters.py  # 原文阅读顺序、上下文和结构适配
+│   ├── capacity.py / activation.py           # 一跳分组、引用热度
+│   ├── resolution.py / step_ingest.py        # 消歧分页和宿主分步写入
 │   ├── calibrated_estimator.py # Agent 上下文估算器
 │   └── errors.py        # MemoryShuttingDown 等错误类型
 ├── stores/
@@ -112,6 +121,9 @@ mcs_agent/
 ├── __init__.py          # 公开导出
 ├── __main__.py          # python -m mcs_agent（无参数起 Web 服务；query/evaluate 跑 Agent CLI）
 ├── builder.py           # LLMConfig / AgentConfig / AgentBuilder / create_agent
+├── memory.py            # 脚本 SDK，统一导入和查询
+├── host_session.py      # 宿主任务和工具档案
+├── answerer.py / codec.py # 末轮交付、ID 与来源头压缩
 ├── loop.py              # MemoryAgent 主循环
 ├── focus.py             # 查询期证据档案、焦点切换与受控装窗
 ├── attention.py         # 摘录、词项与引用辅助
@@ -130,7 +142,7 @@ mcs_mcp/
 
 ## 3. 原生 SQLite 存储分层
 
-[`graph_store.py`](../mcs/stores/graph_store.py) 用 `PRAGMA application_id = 0x4D435332` 标识原生图库（与旧插件库通过 `storage_layout()` 区分）。核心表按职责分为四组：
+[`graph_store.py`](../mcs/stores/graph_store.py) 用 `PRAGMA application_id = 0x4D435332` 标识原生图库（与旧插件库通过 `storage_layout()` 区分）。核心表按职责分组：
 
 | 分组 | 核心表 | 关键约束 / 触发器 |
 |---|---|---|
@@ -139,9 +151,11 @@ mcs_mcp/
 | 来源与修订 | `documents`、`originals`、`source_locations`、`evidence`、`endorsements`、`pending`、`redirects` | 原文哈希与版本不可变；修订经独立复核与事务校验，保留历史重定向 |
 | 维护与索引 | `cuts`、`dependencies`、`vector_jobs`、`vectors` | 节点/边增删改经触发器自动把受影响中心写入 `vector_jobs`，停用过期一跳向量 |
 
+其他常用表见[记忆层与刷新策略](memory-layers.md)。其中 `neighborhood_pages` 记录完整邻居分组，`memory_activation` 记录引用热度，`source_docs`、`source_segments` 和 `chunk_frames` 支持原文导航，`summaries` 和 `summary_members` 保存派生内容和组成员。
+
 ## 4. 关键运行链路
 
-1. **写入链路**：`Graph.ingest` / `ingest_document` / `ingest_documents` → 登记原文哈希与分块 → `Writer` 抽取并逐字校验 `quote` / `time` / `refs` → 候选召回（名称/别名/自身向量）+ 模型消歧 → 单事务提交实体、事实、事件、证据与 `pending` → 异步/批量补齐向量。详细规则见[图模型与建图](graph.md)。
+1. **写入链路**：`Graph.ingest` / `ingest_document` / `ingest_documents` → 登记原文哈希与分块 → `Writer` 抽取并逐字校验 `quote` / `time` / `refs` → 候选召回（名称/别名/自身向量）+ 模型消歧 → 按来源块在事务中提交实体、事实、事件、证据与 `pending` → 按配置刷新向量。详细规则见[图模型与建图](graph.md)。
 2. **检索链路**：`agent.chat` → `focus.py` 维护查询档案与未决焦点 → 调用 `search` / `associate` / `reason` / `timeline` / `events_for` / `recall` / `read_source` → `RequestBudget` 在 SDK 边界校验完整负载 → 按需复核与引用校验 → 输出回答与可选 `ChatTrace`。详细流程见[多跳检索与上下文管理](retrieval.md)。
 3. **维护链路**：`pressure` 识别超预算中心 → `propose` 搜索替代路径 → `compact` 由模型审核语义等价性 → 事务内检查可达性与依赖后写入 `cuts`/`dependencies`。付费维护默认不自动开启（需显式 `maintain(apply=True)` 或 `auto_split=True`）。
 4. **线程模型**：原生 `Graph` 通过可重入锁 `RLock` 串行化写入/状态变更，不再依赖旧 `MemoryStore` 的单 worker 线程池；`mcs_mcp` 仅在外层用 `asyncio.to_thread` 避免阻塞 stdio 事件循环。

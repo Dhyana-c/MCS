@@ -31,12 +31,13 @@
 | 工具 | 默认启用 | 说明 |
 |---|---|---|
 | `search` | 是 | `keyword` / `vector` / `hybrid`；支持 `kind`（`all`/`entity`/`fact`/`event`/`chunk`）、分页 |
-| `associate` | 是 | 一次展开单个节点及其全部可见出边（仅 `seed_id`/`complete`，无 `limit`/`offset`）；`complete=true` 查原始参与关系 |
+| `associate` | 是 | 用 `seed_id` 展开单个中心或 G 组，`query` 可重排热点组，`complete=true` 核查原始参与关系。超大结果可按完整记录分组 |
 | `reason` | 是 | 按可见出边搜索有向路径（`find_path`） |
 | `events_for` | 是 | 按实体随机抽样完整事件原文（单次不重复） |
 | `timeline` | 是 | 按时间半开区间和实体筛选事件 |
-| `recall` | 是 | 按记录顺序返回最近写入文档 |
+| `recall` | 是 | 查看来源块、文档目录或段落预览，支持 `view=chunks/catalog/segments` |
 | `read_source` | 是 | 回溯证据；支持 `scope`（`quote`/`context`/`paragraph`/`chunk`/`document`/`lineage`）、`before`/`after`/`start` |
+| `restore` | 查询档案提供 | 用本次查询的 `ref` 恢复已读档案，`offset` 继续读字符或 `group` 切换完整分组 |
 | `learn` | 取决于 `allow_learn` | 原生 `create_agent` 默认 `False`；旧 `llm_*` 参数及 `AgentConfig` 默认 `True` |
 | `revise` | 取决于 `auto_revise` | 默认 `False`（**实验性质**）；仅在 `auto_revise=True` 时暴露并允许基于本轮 `read_source` 证据提出修正建议 |
 
