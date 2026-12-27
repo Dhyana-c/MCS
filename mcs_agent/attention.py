@@ -300,8 +300,9 @@ class Attention:
             "discovered": 1,
             "scanned": 2,
             "read": 3,
-            "verified": 4,
-            "consolidated": 5,
+            "presented": 4,
+            "verified": 5,
+            "consolidated": 6,
         }
         cur = self.ref_states.get(ref)
         if cur is None or order.get(state, 0) >= order.get(cur, 0):
@@ -325,8 +326,12 @@ class Attention:
             out["docs_discovered"] = discovered_only
         if unseen:
             out["docs_unseen"] = unseen[:8]
+            out["docs_unseen_count"] = len(unseen)
         if self.segments_seen:
             out["read_chunks"] = len(self.segments_seen)
+        presented = sum(1 for v in self.ref_states.values() if v == "presented")
+        if presented:
+            out["presented_refs"] = presented
         verified = sum(1 for v in self.ref_states.values() if v == "verified")
         if verified:
             out["verified_refs"] = verified

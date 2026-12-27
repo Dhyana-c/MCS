@@ -17,10 +17,18 @@ def test_verified_state_promotes_monotonically_and_reports_in_coverage():
     att.total_docs = 2
     att.record_doc_meta("R1", {"S1": {"doc": "d1", "doc_seq": 1, "total_docs": 2}}, is_read=True)
     assert att.ref_states["R1"] == "read"
+    assert "presented_refs" not in att.coverage_summary()
     assert "verified_refs" not in att.coverage_summary()
+    att.mark_ref_state("R1", "presented")
+    assert att.ref_states["R1"] == "presented"
+    assert att.coverage_summary()["presented_refs"] == 1
+    assert "verified_refs" not in att.coverage_summary()
+    att.mark_ref_state("R1", "read")
+    assert att.ref_states["R1"] == "presented"
     att.mark_ref_state("R1", "verified")
     assert att.ref_states["R1"] == "verified"
     assert att.coverage_summary()["verified_refs"] == 1
+    assert "presented_refs" not in att.coverage_summary()
     att.mark_ref_state("R1", "read")
     assert att.ref_states["R1"] == "verified"
     att.mark_ref_state("R1", "consolidated")
@@ -238,7 +246,7 @@ def test_metacognition_brakes_redundant_search_and_promotes_verified_with_extern
         agent.memory.shutdown()
 
 
-def test_metacognition_external_answerer_populates_verified_refs_with_catalog():
+def test_metacognition_external_answerer_separates_presented_from_verified():
     captured = {}
     replies = iter([])
 
@@ -265,6 +273,176 @@ def test_metacognition_external_answerer_populates_verified_refs_with_catalog():
         agent.memory.build_catalog()
         replies = iter([action("read_source", node_id=sid), {"content": "Order 99."}])
         agent.chat("Status of order 99?")
-        assert captured["ctx"]["coverage"]["verified_refs"] >= 1
+        cov = captured["ctx"]["coverage"]
+        assert cov["presented_refs"] >= 1
+        assert "verified_refs" not in cov
     finally:
         agent.memory.shutdown()
+
+
+def test_cache_pointer_does_not_advance_raw_presentation_progress():
+    body = "Start marker. " + "".join(f"Routine detail item {i} logged. " for i in range(120)) + "End marker."
+    llm = provider(lambda _: {"content": '{"entities":[],"facts":[],"events":[]}'})
+    agent = create_agent(":memory:", llm=llm, budget=RequestBudget(strict=False), metacognition=True)
+    try:
+        sid = agent.memory.ingest_document(body, "long_doc")[0]["source"]
+        state = QueryState(attention=Attention("End marker"), metacognition=True)
+        read_call = action("read_source", node_id=sid, scope="document")["tool_calls"][0]
+        state.execute(agent, read_call, [], turn=1)
+        root = state.recent[-1]
+        full_len = len(state.records[root].text)
+        assert full_len > 3300
+
+        # Turn 1: only a prefix is actually delivered and admitted.
+        state.project(1600)
+        state.admitted(1)
+        shown_t1 = sum(b - a for a, b in state.shown_intervals[root])
+        assert 0 < shown_t1 < full_len
+        assert root not in state.full_presented
+        assert state.attention.ref_states[root] == "read"
+
+        # Turn 2: repeat read returns a short cache hint; formally admitting ONLY that hint
+        # (without re-projecting full root) MUST NOT advance raw presentation progress!
+        state.recent.clear()
+        state.execute(agent, read_call, [], turn=2)
+        dup1 = state.recent[-1]
+        assert f"offset={shown_t1}" in state.records[dup1].preview()
+        state.project(4000, keys=[dup1])
+        state.admitted(2)
+        assert sum(b - a for a, b in state.shown_intervals[root]) == shown_t1
+        assert root not in state.full_presented
+        assert state.attention.ref_states[root] == "read"
+
+        # Turn 3: third repeat MUST still report the exact remaining offset.
+        state.recent.clear()
+        state.execute(agent, read_call, [], turn=3)
+        dup2 = state.recent[-1]
+        assert f"{shown_t1}/{full_len}" in state.records[dup2].preview()
+        assert f"offset={shown_t1}" in state.records[dup2].preview()
+        proj3 = json.loads(state.project(4000, keys=[dup2]))
+        assert f"offset={shown_t1}" in proj3["read_hint"]
+        assert "already shown in full" not in proj3["read_hint"]
+
+        # Non-contiguous restore leaves middle gap uncovered!
+        tail_off = shown_t1 + 400
+        state.recent.clear()
+        state.execute(agent, action("restore", ref=root, offset=tail_off)["tool_calls"][0], [], turn=4)
+        tail_ref = state.recent[-1]
+        state.project(8000, keys=[tail_ref])
+        state.admitted(4)
+        assert root not in state.full_presented
+        st = state._presentation_status(root)
+        assert st is not None and st[0] == "partial" and st[3] == shown_t1
+
+        # Restore the middle gap [shown_t1, tail_off) and admit -> now full_presented!
+        state.recent.clear()
+        state.execute(agent, action("restore", ref=root, offset=shown_t1)["tool_calls"][0], [], turn=5)
+        gap_ref = state.recent[-1]
+        state.project(8000, keys=[gap_ref])
+        state.admitted(5)
+        assert root in state.full_presented
+        assert state.attention.ref_states[root] == "presented"
+    finally:
+        agent.memory.shutdown()
+
+
+def test_partial_overlap_and_folded_views_do_not_falsely_complete_raw_presentation():
+    repeated = "Start. " + ("Repeated log line entry. " * 140) + "Finish."
+    llm = provider(lambda _: {"content": '{"entities":[],"facts":[],"events":[]}'})
+    agent = create_agent(":memory:", llm=llm, budget=RequestBudget(strict=False), metacognition=True)
+    try:
+        sid_fold = agent.memory.ingest_document(repeated, "folded_doc")[0]["source"]
+        state = QueryState(attention=Attention("Finish"), metacognition=True)
+        read_fold = action("read_source", node_id=sid_fold, scope="document")["tool_calls"][0]
+        state.execute(agent, read_fold, [], turn=1)
+        rf = state.recent[-1]
+        assert state.records[rf].preview() != state.records[rf].text
+        state.project(4000)
+        state.admitted(1)
+        # Folded display was shown, but raw unmodified offsets were NOT literally delivered.
+        assert rf not in state.full_presented
+        assert rf in state.folded_presented
+        assert state.attention.ref_states[rf] == "read"
+        state.execute(agent, read_fold, [], turn=2)
+        dup_f = state.recent[-1]
+        assert "folded form" in state.records[dup_f].preview()
+
+        # Partial overlap read_source returns a synthetic delta display (`rec.display != None`).
+        long_text = "".join(f"Segment sentence number {i} with distinct content. " for i in range(110))
+        sid_ov = agent.memory.ingest_document(long_text, "ov_doc")[0]["source"]
+        state.recent.clear()
+        c1 = action("read_source", node_id=sid_ov, scope="document", start=0)["tool_calls"][0]
+        state.execute(agent, c1, [], turn=3)
+        r1 = state.recent[-1]
+        state.project(1200, keys=[r1])
+        state.admitted(3)
+        assert r1 not in state.full_presented
+        shown_r1 = sum(b - a for a, b in state.shown_intervals[r1])
+
+        # Fully covered overlap_dedup pointer must keep r1 partial when admitted alone.
+        state.recent.clear()
+        c2 = action("read_source", node_id=sid_ov, scope="document", start=200)["tool_calls"][0]
+        state.execute(agent, c2, [], turn=4)
+        r2 = state.recent[-1]
+        assert r2 != r1
+        state.project(4000, keys=[r2])
+        state.admitted(4)
+        assert r2 not in state.full_presented
+        assert r1 not in state.full_presented
+        assert sum(b - a for a, b in state.shown_intervals[r1]) == shown_r1
+        assert state.attention.ref_states[r1] == "read"
+
+        # True partial-overlap delta display (`rec.display != None`) must not stamp full_presented.
+        state.recent.clear()
+        c3 = action("read_source", node_id=sid_ov, scope="document", start=2500)["tool_calls"][0]
+        state.execute(agent, c3, [], turn=5)
+        r3 = state.recent[-1]
+        if state.records[r3].display is not None:
+            state.project(8000, keys=[r3])
+            state.admitted(5)
+            assert r3 not in state.full_presented
+            assert r1 not in state.full_presented
+    finally:
+        agent.memory.shutdown()
+
+
+def test_project_has_no_side_effect_across_toolarge_retries():
+    body = "Alpha record. " + "".join(f"Distinct padding clause number {i}. " for i in range(110)) + "Tail record."
+    llm = provider(lambda _: {"content": '{"entities":[],"facts":[],"events":[]}'})
+    agent = create_agent(":memory:", llm=llm, budget=RequestBudget(strict=False), metacognition=True)
+    try:
+        sid = agent.memory.ingest_document(body, "retry_doc")[0]["source"]
+        state = QueryState(attention=Attention("Tail record"), metacognition=True)
+        read_call = action("read_source", node_id=sid, scope="document")["tool_calls"][0]
+        state.execute(agent, read_call, [], turn=1)
+        root = state.recent[-1]
+        state.prepare_review(final=True)
+
+        # Discarded large projection must NOT mutate ref_states or shown_intervals.
+        state.project(12000)
+        assert state.attention.ref_states[root] == "read"
+        assert root not in state.full_presented
+        assert root not in state.shown_intervals
+
+        # Retried smaller projection actually fits only a prefix and is accepted.
+        state.project(1600)
+        state.admitted(1)
+        assert state.attention.ref_states[root] == "read"
+        assert root not in state.full_presented
+        covered = sum(b - a for a, b in state.shown_intervals[root])
+        assert 0 < covered < len(state.records[root].text)
+    finally:
+        agent.memory.shutdown()
+
+
+def test_coverage_and_self_check_report_untruncated_unseen_doc_count():
+    att = Attention("compare all stages")
+    att.total_docs = 15
+    att.record_doc_meta("R1", {"S1": {"doc": "d1", "doc_seq": 1, "total_docs": 15}}, is_read=True)
+    cov = att.coverage_summary()
+    assert len(cov["docs_unseen"]) == 8
+    assert cov["docs_unseen_count"] == 14
+    state = QueryState(attention=att, metacognition=True)
+    state.records["R1"] = type("DummyRec", (), {"duplicate_read": False})()
+    sc = state.self_check_summary()
+    assert sc["unseen_docs"] == 14

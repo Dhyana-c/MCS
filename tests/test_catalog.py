@@ -239,6 +239,7 @@ def test_attention_coverage_ledger_and_compact_frame_doc_seq():
         "docs_scanned": [2],
         "docs_discovered": [4],
         "docs_unseen": [4],
+        "docs_unseen_count": 1,
         "read_chunks": 2,
     }
     att.mark_ref_state("R1", "consolidated")

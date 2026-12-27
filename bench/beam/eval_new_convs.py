@@ -235,6 +235,7 @@ def run_suite(spec: str, out_root: Path, args, prompt_template: str) -> dict:
             "prefs_count": len(payload.preferences),
             "conclusions_nonempty": bool(ctx_obj.get("conclusions")),
             "multi_focus": len(foci) > 1 or bool(ctx_obj.get("other_focus")),
+            "presented_refs": (ctx_obj.get("coverage") or {}).get("presented_refs", 0),
             "verified_refs": (ctx_obj.get("coverage") or {}).get("verified_refs", 0),
             "dup_read_streak_events": sum(1 for e in tr.context_events if e.kind == "dup_read_streak"),
             "reads": rc["reads"],

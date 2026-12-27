@@ -107,6 +107,7 @@ class Record:
     duplicate_read: bool = False
     turn: int | None = None
     units: dict = field(default_factory=dict)
+    restore_range: tuple[str, int, int] | None = None
 
     def split(self, ref, target, keywords):
         """Use the persisted layout, or regroup a legacy view for the current budget."""
@@ -231,6 +232,11 @@ class QueryState:
     candidates: dict[str, list[dict]] = field(default_factory=dict)
     flow: list[dict] = field(default_factory=list)
     visible: dict[str, int] = field(default_factory=dict)
+    candidate_raw: dict[str, tuple[str, int, int]] = field(default_factory=dict)
+    candidate_folded: set[str] = field(default_factory=set)
+    shown_intervals: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    full_presented: set[str] = field(default_factory=set)
+    folded_presented: set[str] = field(default_factory=set)
     last_visible: set[str] = field(default_factory=set)
     codec: QueryCodec = field(default_factory=QueryCodec)
     covered_spans: dict[str, list[tuple[int, int, str]]] = field(default_factory=dict)
@@ -563,7 +569,7 @@ class QueryState:
             gaps.append((cursor, end))
         return gaps, cover_ref
 
-    def _dedup_read_display(self, memory, ref: str, rec: Record) -> tuple[str | None, bool]:
+    def _dedup_read_display(self, memory, ref: str, rec: Record) -> tuple[str | None, bool, str | None]:
         """Build a compact pointer or delta display when spans overlap prior reads.
 
         Never alters ``rec.text`` or ``rec.observation``, so ``restore(ref)`` always
@@ -571,7 +577,7 @@ class QueryState:
         """
         spans = rec.spans()
         if not spans:
-            return None, False
+            return None, False, None
         resolved = [(sp, *self._abs_span(memory, sp)) for sp in spans]
         all_covered = True
         first_cover_ref = None
@@ -607,10 +613,11 @@ class QueryState:
                 f"[already read verbatim in {first_cover_ref} ({first_doc} {first_range[0]}-{first_range[1]}); "
                 f"call restore(ref='{first_cover_ref}') to view again]",
                 True,
+                first_cover_ref,
             )
         if delta_parts:
-            return "\n".join(delta_parts), False
-        return None, False
+            return "\n".join(delta_parts), False, first_cover_ref
+        return None, False, first_cover_ref
 
     def hints(self):
         """Rank unseen documents by uncovered query terms, then focus and original rank."""
@@ -667,6 +674,66 @@ class QueryState:
         for ref, length in self.visible.items():
             self.flow.append(dict(turn=turn, ref=ref, action="shown", chars=length))
         self.last_visible = current
+        self.commit_presentation()
+
+    @staticmethod
+    def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        merged: list[tuple[int, int]] = []
+        for a, b in sorted((x, y) for x, y in intervals if y > x):
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        return merged
+
+    def commit_presentation(self) -> None:
+        """Commit strictly literal raw source coordinates after a projection is accepted.
+
+        Cache pointers, overlap notices, summaries, and folded views never advance
+        raw presentation intervals or ``full_presented``.
+        """
+        touched: set[str] = set()
+        for root, start, end in self.candidate_raw.values():
+            if end <= start:
+                continue
+            cur = self.shown_intervals.get(root, [])
+            cur.append((start, end))
+            self.shown_intervals[root] = self._merge_intervals(cur)
+            touched.add(root)
+        for root in touched:
+            orig = self.records.get(root)
+            if not orig or not orig.label.startswith("read_source "):
+                continue
+            gaps, _ = self._uncovered_parts(
+                0,
+                len(orig.text),
+                [(a, b, root) for a, b in self.shown_intervals[root]],
+            )
+            if not gaps:
+                self.full_presented.add(root)
+                if self.metacognition:
+                    self.attention.mark_ref_state(root, "presented")
+        self.folded_presented.update(self.candidate_folded)
+
+    def _presentation_status(self, ref: str) -> tuple[str, str, int, int, int] | None:
+        """Return ``(kind, root, covered, first_gap, total)`` for a ``read_source`` ref."""
+        rec = self.records.get(ref)
+        if rec is None:
+            return None
+        root = rec.copied_from or ref
+        orig = self.records.get(root)
+        if not orig or not orig.label.startswith("read_source "):
+            return None
+        total = len(orig.text)
+        if root in self.full_presented:
+            return ("full", root, total, total, total)
+        intervals = self.shown_intervals.get(root, [])
+        covered = sum(b - a for a, b in intervals)
+        gaps, _ = self._uncovered_parts(0, total, [(a, b, root) for a, b in intervals])
+        first_gap = gaps[0][0] if gaps else total
+        if root in self.folded_presented:
+            return ("folded", root, covered, first_gap, total)
+        return ("partial", root, covered, first_gap, total)
 
     def update(self, args):
         conclusion = args.pop("conclude", None)
@@ -1018,8 +1085,19 @@ class QueryState:
             except Exception as exc:
                 logger.warning("Source suggestions unavailable: %s", type(exc).__name__)
         if name == "restore" and not result.startswith("[error]") and args.get("ref"):
+            target_ref = args["ref"]
+            target_rec = self.records.get(target_ref)
+            if (
+                target_rec
+                and "group" not in args
+                and target_rec.label.startswith("read_source ")
+            ):
+                root_ref = target_rec.copied_from or target_ref
+                start_off = max(0, int(args.get("offset", 0)))
+                _, _, slice_body = result.partition("\n")
+                rec.restore_range = (root_ref, start_off, start_off + len(slice_body))
             self.flow.append(
-                dict(ref=args["ref"], action="restored", via=ref, offset=args.get("offset", 0))
+                dict(ref=target_ref, action="restored", via=ref, offset=args.get("offset", 0))
             )
         self.records[ref] = rec
         doc_meta: dict[str, dict] = {}
@@ -1096,22 +1174,56 @@ class QueryState:
                     if self.metacognition:
                         self.attention.mark_ref_state(original.copied_from or args["ref"], "verified")
                 if len(original.text) <= 3000 and original.label.startswith("read_source "):
-                    rec.display = result.partition("\n")[0] + "\n" + original.preview()
+                    folded = original.preview()
+                    if folded != original.text:
+                        rec.display = result.partition("\n")[0] + "\n" + folded
             if name == "events_for":
                 rec.display = self.attention.sample(result)
             duplicate_read = False
             if exact_cache_hit:
-                rec.display = (
-                    f"[already read verbatim in {exact_cache_hit}; "
-                    f"call restore(ref='{exact_cache_hit}') to view again]"
-                )
+                status = self._presentation_status(exact_cache_hit) if self.metacognition else None
+                if status and status[0] == "partial":
+                    _, root, covered, first_gap, total = status
+                    rec.display = (
+                        f"[already retrieved in {root}, but only {covered}/{total} raw chars shown so far; "
+                        f"call restore(ref='{root}', offset={first_gap}) for the rest]"
+                    )
+                elif status and status[0] == "folded":
+                    _, root, covered, first_gap, total = status
+                    rec.display = (
+                        f"[already shown in folded form in {root} ({covered}/{total} raw chars literal); "
+                        f"call restore(ref='{root}', offset={first_gap}) only if raw unmodified text is needed]"
+                    )
+                else:
+                    rec.display = (
+                        f"[already read verbatim in {exact_cache_hit}; "
+                        f"call restore(ref='{exact_cache_hit}') to view again]"
+                    )
                 duplicate_read = True
             elif name == "read_source" and rec.spans():
-                dedup_view, fully_covered = self._dedup_read_display(agent.memory, ref, rec)
+                dedup_view, fully_covered, cover_ref = self._dedup_read_display(
+                    agent.memory, ref, rec
+                )
                 if dedup_view is not None:
                     rec.display = dedup_view
                 if fully_covered:
                     duplicate_read = True
+                    if cover_ref and cover_ref in self.records:
+                        rec.copied_from = self.records[cover_ref].copied_from or cover_ref
+                        if self.metacognition:
+                            status = self._presentation_status(rec.copied_from)
+                            if status and status[0] == "partial":
+                                _, root, covered, first_gap, total = status
+                                rec.display = (
+                                    f"[already retrieved in {root}, but only {covered}/{total} raw chars shown so far; "
+                                    f"call restore(ref='{root}', offset={first_gap}) for the rest]"
+                                )
+                            elif status and status[0] == "folded":
+                                _, root, covered, first_gap, total = status
+                                rec.display = (
+                                    f"[already shown in folded form in {root} ({covered}/{total} raw chars literal); "
+                                    f"call restore(ref='{root}', offset={first_gap}) only if raw unmodified text is needed]"
+                                )
                     self.events.append(ContextEvent("overlap_dedup", detail=ref))
             rec.duplicate_read = duplicate_read
             if name == "read_source" and duplicate_read:
@@ -1352,6 +1464,8 @@ class QueryState:
             return None
         cov = self.attention.coverage_summary() or {}
         unseen = cov.get("docs_unseen") or []
+        unseen_count = int(cov.get("docs_unseen_count", len(unseen)))
+        presented_n = sum(1 for v in self.attention.ref_states.values() if v == "presented")
         verified_n = sum(1 for v in self.attention.ref_states.values() if v == "verified")
         concluded_n = len(self.conclusions)
         pending_n = len(self.attention.pending)
@@ -1359,20 +1473,20 @@ class QueryState:
             status = "stalled_repeat"
             action = (
                 f"check unseen docs {unseen[:3]} or unread leads"
-                if unseen
+                if unseen_count
                 else "stop re-reading; read an uncovered lead or answer now"
             )
         elif self.search_no_new_streak >= 2:
             status = "stalled_search"
             action = (
                 f"stop searching; read uncovered sources or unseen docs {unseen[:3]}"
-                if (unseen or self.hints())
+                if (unseen_count or self.hints())
                 else "stop searching; deliver cited final answer now"
             )
         elif (
             self.attention.sources
             and not pending_n
-            and not unseen
+            and not unseen_count
             and self.no_evidence_turns >= 3
         ):
             status = "ready_to_synthesize"
@@ -1387,12 +1501,14 @@ class QueryState:
             "pending": pending_n,
             "no_new_ev_turns": self.no_evidence_turns,
         }
+        if presented_n:
+            out["presented"] = presented_n
         if verified_n:
             out["verified"] = verified_n
         if concluded_n:
             out["concluded"] = concluded_n
         if cov.get("docs_total"):
-            out["unseen_docs"] = len(unseen)
+            out["unseen_docs"] = unseen_count
         if action:
             out["action"] = action
         return out
@@ -1400,6 +1516,8 @@ class QueryState:
     def project(self, limit, keys=None):
         self.visible.clear()
         self.presented.clear()
+        self.candidate_raw.clear()
+        self.candidate_folded.clear()
         if keys is None:
             keys = self.ranked_refs()
         # Mandatory node data is outside the optional history cap. The adapter
@@ -1522,6 +1640,23 @@ class QueryState:
             if rec.spans():
                 # Folding changes offsets. Record only the exact prefix actually shown.
                 self.visible[ref] = len(text) if rec.text.startswith(text) else 0
+            if not rec.duplicate_read and rec.display is None:
+                root = rec.copied_from or ref
+                if rec.label.startswith("read_source "):
+                    if view == rec.text and rec.text.startswith(text) and text:
+                        self.candidate_raw[ref] = (root, 0, len(text))
+                    elif view != rec.text and len(text) == len(view):
+                        self.candidate_folded.add(root)
+                elif rec.restore_range is not None and view == rec.text and rec.text.startswith(text):
+                    orig_root, start_off, full_end = rec.restore_range
+                    hdr_len = len(rec.text.partition("\n")[0]) + 1
+                    shown_body = max(0, len(text) - hdr_len)
+                    if shown_body > 0:
+                        self.candidate_raw[ref] = (
+                            orig_root,
+                            start_off,
+                            min(full_end, start_off + shown_body),
+                        )
             if ref in self.reviewing:
                 self.presented[ref] = len(view) - len(text)
             item_frame = compact_frame(self.attention.source_frames.get(ref))
@@ -1546,14 +1681,6 @@ class QueryState:
             remaining -= max(128, len(compact_txt) + len(compact_lbl) + extract_cost + 80)
             if len(items) >= 10:
                 break
-        if self.metacognition and (self.finalizing or self.reviewing):
-            for ref, omitted in self.presented.items():
-                if (
-                    omitted == 0
-                    and ref in self.records
-                    and self.records[ref].label.startswith("read_source ")
-                ):
-                    self.attention.mark_ref_state(self.records[ref].copied_from or ref, "verified")
         active_frame = self.attention.frame_summary() if limit >= 512 else None
         coverage = self.attention.coverage_summary() if limit >= 1024 else None
         lanes: dict[str, list[str]] = {}
@@ -1605,15 +1732,30 @@ class QueryState:
         read_hint = ""
         if repeated:
             if self.metacognition:
-                has_tail = any(
-                    len(self.records[self.records[r].copied_from or r].preview()) > 8000
+                statuses = [
+                    st
                     for r in dup_recent
-                )
-                read_hint = (
-                    "Range already read (see already_read); advance start/offset or read an uncovered source instead of repeating."
-                    if has_tail
-                    else "Range already read in full (see already_read); do NOT re-read or restore it. Read an uncovered source, explore graph links, or answer."
-                )
+                    if (st := self._presentation_status(r)) is not None
+                ]
+                partials = [st for st in statuses if st[0] == "partial"]
+                folded = [st for st in statuses if st[0] == "folded"]
+                if partials:
+                    _, root, covered, first_gap, total = partials[0]
+                    read_hint = (
+                        f"Range already retrieved in {root}, but only {covered}/{total} raw chars were shown; "
+                        f"call restore(ref='{root}', offset={first_gap}) to read the rest instead of repeating read_source."
+                    )
+                elif folded:
+                    _, root, covered, first_gap, total = folded[0]
+                    read_hint = (
+                        f"Range already shown in folded form in {root} ({covered}/{total} raw chars literal); "
+                        f"call restore(ref='{root}', offset={first_gap}) only if raw unmodified text is needed."
+                    )
+                else:
+                    read_hint = (
+                        "Range already shown in full (see already_read); do NOT re-read or restore it. "
+                        "Read an uncovered source, explore graph links, or answer."
+                    )
             else:
                 read_hint = "Repeated range. Use restore(ref=R...) to recheck, seek new evidence or answer."
         self_check = (
@@ -1860,6 +2002,8 @@ def _run_focus(agent, question, budget):
                 if final and agent.answerer is not None:
                     cap = next(projections(state, [], budget, agent.context_budget), (0, [], True))[0]
                     final_context = state.project(cap, keys) if state.records else ""
+                    if state.records:
+                        state.commit_presentation()
                     stop = "finalized"
                     answer_via_external = True
                     break
@@ -1995,8 +2139,6 @@ def _run_focus(agent, question, budget):
                     ContextEvent("projection", detail=f"{turn}:{cap}:{ledger.spent}")
                 )
                 for ref, omitted in state.presented.items():
-                    if state.metacognition and omitted == 0 and ref in state.records and state.records[ref].label.startswith("read_source "):
-                        state.attention.mark_ref_state(state.records[ref].copied_from or ref, "verified")
                     state.events.append(
                         ContextEvent(
                             "auto_restore" if not omitted else "partial_restore", detail=ref
@@ -2083,6 +2225,8 @@ def _run_focus(agent, question, budget):
                                 if state.records
                                 else ""
                             )
+                            if state.records:
+                                state.commit_presentation()
                             draft = clean
                             answer_via_external = True
                     break
