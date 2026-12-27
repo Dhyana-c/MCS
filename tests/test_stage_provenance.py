@@ -214,3 +214,16 @@ def test_stale_conclusion_reopens_its_topic(library):
     state.restore({"ref": "R1"}, agent.memory.verify_source)
     assert "harvest" not in state.conclusions
     assert "harvest" in state.attention.pending
+
+
+def test_final_review_does_not_count_a_cache_pointer_as_an_original(library):
+    agent, (sid, *_) = library
+    state = QueryState()
+    execute(agent, state, "read_source", node_id=sid)
+    execute(agent, state, "read_source", node_id=sid)
+    assert "already read" in state.records["R2"].preview()
+    state.prepare_review(final=True)
+    payload = json.loads(state.project(2000))
+    assert payload["evidence_lanes"]["originals"] == ["R1"]
+    assert [item["ref"] for item in payload["observations"]] == ["R1"]
+    assert state.records["R2"].text == state.records["R1"].text

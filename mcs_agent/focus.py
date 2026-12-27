@@ -15,7 +15,7 @@ from itertools import groupby
 from mcs.core import audit, provenance
 from mcs.core.capacity import line_bytes, partition
 from mcs.core.llms import OutputTruncated, bounded_chat
-from mcs.core.ranking import STOPWORDS, rank_documents
+from mcs.core.ranking import STOPWORDS, rank_documents, rerank_complementary
 from mcs.core.request_budget import (
     BudgetError,
     RequestBudget,
@@ -93,6 +93,7 @@ class Record:
     groups: list[provenance.Observation] = field(default_factory=list)
     navigation: dict | None = None
     copied_from: str | None = None
+    duplicate_read: bool = False
 
     def split(self, ref, target, keywords):
         """Use the persisted layout, or regroup a legacy view for the current budget."""
@@ -160,6 +161,13 @@ class Record:
 
     def spans(self):
         return self.observation.spans if self.observation else []
+
+    def passages(self):
+        """Yield exact body slices without presentation headers or navigation."""
+        for span in self.spans():
+            offset = span["offset"]
+            if provenance.matches(span, self.text, offset):
+                yield span, self.text[offset : offset + span["end"] - span["start"]]
 
     def preview(self):
         # Only fold identical adjacent sentences in document views. restore offsets
@@ -230,12 +238,7 @@ class QueryState:
         # One response may contain many unrelated documents. Only use bindings
         # captured by the renderer, never tags parsed from a user's text.
         if kind == "read":
-            passages = []
-            for span in rec.spans():
-                offset = span["offset"]
-                if provenance.matches(span, rec.text, offset):
-                    body = rec.text[offset : offset + span["end"] - span["start"]]
-                    passages.append((span["source"], span["document"], body))
+            passages = [(sp["source"], sp["document"], body) for sp, body in rec.passages()]
         else:
             passages = [(sid, "", text) for sid, text in rec.observation.previews]
 
@@ -1080,6 +1083,7 @@ class QueryState:
                 if fully_covered:
                     duplicate_read = True
                     self.events.append(ContextEvent("overlap_dedup", detail=ref))
+            rec.duplicate_read = duplicate_read
             if not duplicate_read and self.attention.observe(name, args, ref, rec, self.events):
                 self.stalled = 0
             if name == "read_source" and not duplicate_read:
@@ -1125,31 +1129,24 @@ class QueryState:
         self.reviewing.clear()
         self.finalizing = bool(final)
         refs = list(dict.fromkeys(self.cache.values()))
-        if len(refs) < 2:
+        if final:
+            refs = [r for r in refs if not self.records[r].duplicate_read]
+        if not refs or (not final and len(refs) < 2):
             return
         candidates = [r for r in refs if final or r not in self.attention.reviewed]
 
-        # Reuse the same lexical scorer as document retrieval. Rank only material
-        # already read, never fetch unseen text into the request.
-        ranked = rank_documents(
-            {
-                r: dict(title="", texts=[self.records[r].preview()[:16000]], rank=0)
-                for r in candidates
-            },
-            self.attention.question,
-        )
-        order = {key: -i for i, key in enumerate(ranked)}
         protected = {r for item in self.conclusions.values() for r in item["evidence"]}
-        ranked_refs = sorted(
-            candidates,
-            key=lambda r: (
-                r in self.keep or (self.guidance and r in protected),
-                r == refs[0],
-                self.attention.priority(r, self.records[r].focus, self.keep)[:-1],
-                order[r],
-            ),
-            reverse=True,
-        )
+        if final:
+            # A pinned cache hit points to its original. Keep mid-search review
+            # independent of final packaging, including its review/restore order.
+            protected.update(self.keep)
+            for ref in list(protected):
+                rec = self.records.get(ref)
+                if rec and rec.duplicate_read and rec.copied_from:
+                    protected.add(rec.copied_from)
+            ranked_refs = self._final_order(candidates, protected)
+        else:
+            ranked_refs = self._search_order(candidates, refs[0], protected)
         if not self.guidance:
             self.reviewing = ranked_refs[:4]
             return
@@ -1170,6 +1167,61 @@ class QueryState:
         cover = list(dict.fromkeys([*pinned, *topics.values(), *docs.values(), *stages.values()]))
         limit = min(8, max(4, len(cover)))
         self.reviewing = list(dict.fromkeys([*cover, *ranked_refs]))[:limit]
+        if final:
+            # Coverage chooses the set. Spend the earliest slots on the most
+            # complementary members even when they share a document.
+            selected = set(self.reviewing)
+            self.reviewing = [r for r in ranked_refs if r in selected]
+
+    def _search_order(self, candidates, first, protected):
+        ranked = rank_documents(
+            {
+                r: dict(title="", texts=[self.records[r].preview()[:16000]], rank=0)
+                for r in candidates
+            },
+            self.attention.question,
+        )
+        order = {key: -i for i, key in enumerate(ranked)}
+        return sorted(
+            candidates,
+            key=lambda r: (
+                r in self.keep or (self.guidance and r in protected),
+                r == first,
+                self.attention.priority(r, self.records[r].focus, self.keep)[:-1],
+                order[r],
+            ),
+            reverse=True,
+        )
+
+    def _final_order(self, refs, protected):
+        # Use the old attention order for ties and questions with no lexical
+        # anchors. Only score originals already present in the query archive.
+        ordered = sorted(
+            refs,
+            key=lambda r: (
+                r in self.keep,
+                r in protected,
+                r == refs[0],
+                self.attention.priority(r, self.records[r].focus, self.keep),
+            ),
+            reverse=True,
+        )
+
+        def body(ref):
+            rec = self.records[ref]
+            if not rec.spans():
+                return rec.preview()
+            return "\n".join(text for _, text in rec.passages())
+
+        head = rerank_complementary(
+            self.attention.question,
+            ordered,
+            body,
+            top_k=8 if self.guidance else 4,
+            fixed_prefix=sum(r in protected for r in refs),
+        )
+        # Topic/document coverage can still select a source outside the head.
+        return list(dict.fromkeys([*head, *ordered]))
 
     def ranked_refs(self):
         # Keep the latest observations, then explicitly protected evidence, then this focus.
@@ -1186,6 +1238,50 @@ class QueryState:
                 ),
             ]
         )
+
+    def _review_slice(self, rec, view, budget):
+        """Budget compact headers but return a prefix in raw restore coordinates."""
+        passages = list(rec.passages())
+        if not passages:
+            return view[:budget], {}
+        # Spans come from the renderer. Never infer a header from user prose.
+        headers = []
+        for span, _ in passages:
+            end = span["offset"]
+            if view != rec.text and not view.startswith(rec.text[:end]):
+                break  # Folding or overlap removal shifted subsequent headers.
+            start = view.rfind("\n", 0, max(0, end - 1)) + 1
+            header = view[start:end]
+            if header.startswith("[id:") and header.endswith("\n"):
+                headers.append((start, end, len(self.codec.compact_text(header))))
+
+        def prefix(room):
+            for start, end, size in headers:
+                if room <= start:
+                    break
+                if room < start + size:
+                    return view[:start]
+                room += end - start - size
+            return view[:room]
+
+        text = prefix(budget)
+        if len(text) == len(view):
+            return text, {}
+        # Select an extract inside a single verified span. Never splice across
+        # originals or count the extract as a continuously visible prefix.
+        keywords = self.attention.keywords - STOPWORDS
+        body = max((body for _, body in passages), key=lambda t: len(terms(t) & keywords))
+        size = min(budget // 2, 240)
+        tail = excerpt(body, keywords, size, relevance_first=True)
+        # Logs and tables may have no sentence boundaries. Recover a literal
+        # window if clipping the best sentence left out all the question terms.
+        if keywords and keywords.isdisjoint(terms(tail)) and terms(body) & keywords:
+            windows = (body[i : i + size] for i in range(0, len(body), size // 2))
+            best = max(windows, key=lambda w: len(terms(w) & keywords))
+            tail = f"…{best}…"
+        if tail.strip("…") in text or (view != rec.text and tail.strip("…") not in view):
+            return text, {}
+        return prefix(budget - len(tail)), {"relevant_excerpt": tail}
 
     def project(self, limit, keys=None):
         self.visible.clear()
@@ -1220,6 +1316,8 @@ class QueryState:
         # A few short, complete source views can travel across focus changes.
         sources = {}
         for ref, rec in reversed(self.records.items()):
+            if self.finalizing and rec.duplicate_read:
+                continue
             if not rec.label.startswith("read_source ") or rec.focus in sources:
                 continue
             view = rec.preview() if limit >= 512 and ref not in self.recent else ""
@@ -1263,6 +1361,8 @@ class QueryState:
         remaining = limit
         for ref in keys:
             rec = self.records[ref]
+            if self.finalizing and rec.duplicate_read:
+                continue
             if rec.atomic and (
                 ref == self.incoming or len(rec.text) > remaining or len(rec.text) > 3000
             ):
@@ -1272,6 +1372,9 @@ class QueryState:
             n = min(remaining, 8000 if rec.label.startswith("read_source ") else 3000)
             if ref in self.reviewing:
                 n = min(n, max(128, remaining // max(1, len(self.reviewing) - len(items))))
+                if self.finalizing:
+                    # Reserve the same label and wrapper allowance charged below.
+                    n = max(64, n - len(self.codec.compact_text(rec.label)) - 80)
             if len(items) == 0 and self.keep and remaining > 1024:
                 n = min(n, remaining // 2)
             view = rec.preview()
@@ -1280,6 +1383,13 @@ class QueryState:
             text = view[:n]
             extra = {}
             if (
+                self.finalizing
+                and rec.label.startswith("read_source ")
+                and rec.spans()
+                and not rec.atomic
+            ):
+                text, extra = self._review_slice(rec, view, n)
+            elif (
                 len(view) > n
                 and not rec.atomic
                 and rec.label.startswith(("read_source ", "restore "))
@@ -1316,7 +1426,8 @@ class QueryState:
                     **extra,
                 }
             )
-            remaining -= max(128, len(compact_txt) + len(compact_lbl) + 80)
+            extract_cost = len(extra.get("relevant_excerpt", "")) if self.finalizing else 0
+            remaining -= max(128, len(compact_txt) + len(compact_lbl) + extract_cost + 80)
             if len(items) >= 10:
                 break
         active_frame = self.attention.frame_summary() if limit >= 512 else None
