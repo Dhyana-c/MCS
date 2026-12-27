@@ -167,6 +167,7 @@ class MemoryAgent:
         on_trace: Callable[[ChatTrace], None] | None = None,
         request_budget: RequestBudget | None = None,
         evidence_guidance: bool = False,
+        read_guidance: bool = False,
         context_budget: int | None = None,
         fold_after_turns: int = 2,
         pin_cap_ratio: float = 0.7,
@@ -201,6 +202,7 @@ class MemoryAgent:
         self.summary_budget = summary_budget
         self.on_trace = on_trace
         self.evidence_guidance = evidence_guidance
+        self.read_guidance = read_guidance
         self.context_budget = context_budget
         self.fold_after_turns = fold_after_turns
         self.pin_cap_ratio = pin_cap_ratio

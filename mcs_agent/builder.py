@@ -108,6 +108,7 @@ class AgentConfig:
     evidence_guidance: bool = False
     citation_memory: bool = True
     checkpoint_mode: str = "final"
+    read_guidance: bool = False
 
     @classmethod
     def from_file(cls, path: str) -> AgentConfig:
@@ -167,6 +168,7 @@ class AgentConfig:
             trace_path=data.get("trace_path"),
             allow_learn=data.get("allow_learn", True),
             evidence_guidance=data.get("evidence_guidance", False),
+            read_guidance=data.get("read_guidance", False),
             citation_memory=data.get("citation_memory", True),
             request_budget=(
                 RequestBudget(**data["request_budget"])
@@ -271,6 +273,7 @@ class AgentBuilder:
                 context_budget=cfg.context_budget,
                 request_budget=budget,
                 evidence_guidance=cfg.evidence_guidance,
+                read_guidance=cfg.read_guidance,
                 system_prompt=cfg.system_prompt,
                 max_turns=cfg.max_turns,
                 summary_budget=cfg.summary_budget,
@@ -318,6 +321,7 @@ def create_agent(
     view_bytes: int | None = None,
     allow_learn: bool | None = None,
     evidence_guidance: bool = False,
+    read_guidance: bool = False,
     citation_memory: bool = True,
     budget: RequestBudget | None = None,
     storage: str | None = None,
@@ -373,6 +377,7 @@ def create_agent(
         trace_path=trace_path,
         allow_learn=writable,
         evidence_guidance=evidence_guidance,
+        read_guidance=read_guidance,
         citation_memory=citation_memory,
         view_bytes=view_bytes,
         mcs_config=mcs_config,

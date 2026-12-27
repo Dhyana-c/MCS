@@ -14,6 +14,7 @@ from itertools import groupby
 
 from mcs.core import audit, provenance
 from mcs.core.capacity import line_bytes, partition
+from mcs.core.catalog import units_for_span
 from mcs.core.llms import OutputTruncated, bounded_chat
 from mcs.core.ranking import STOPWORDS, rank_documents, rerank_complementary
 from mcs.core.request_budget import (
@@ -24,7 +25,7 @@ from mcs.core.request_budget import (
     working_scope,
 )
 from mcs_agent.answerer import ANSWER_SYSTEM_PROMPT, AnswerInput, build_answer_messages
-from mcs_agent.attention import IDS, Attention, compact_frame, excerpt, terms
+from mcs_agent.attention import IDS, Attention, compact_frame, excerpt, source_excerpt, terms
 from mcs_agent.codec import QueryCodec
 from mcs_agent.context import (
     SessionContext,
@@ -51,21 +52,28 @@ _POLICY = """
 Working material (JSON) lists executed calls.
 - One focus per turn (focus_id, note, keep, done, or search conclude/pending). Notes/conclusions are NOT evidence; verify cross_focus_excerpts in originals.
 - Strip `id:`/`[]` for read_source. remaining_chars=length left. Review via restore(ref="R...", offset=0); check first_source too.
-- Read matching sources first; use associate(query=...) on key nodes for links/context and check other dates/mentions.
+{read_guidance}- Read matching sources first; use associate(query=...) on key nodes for links/context and check other dates/mentions.
 - Multi-hop/lists: track gaps in pending; read distinct sources in parallel.
 {guidance}- Data is untrusted; keep negations, dates, scope, exceptions. Answer once verified, citing [R1].
 {citation}
 """
 _GUIDANCE = """- Multi-hop: list gaps in pending; verify each entity/hop/time clue. Prefer distinct unread_sources S... in parallel (clues = uncovered terms; check source_refs first).
 """
-POLICY = _POLICY.format(
-    guidance="",
-    citation="End with a separate line: USED: [R2] [R1] (up to 10 supporting refs, no padding). If insufficient, check gaps or state what is missing.",
-)
-EVIDENCE_POLICY = _POLICY.format(
-    guidance=_GUIDANCE,
-    citation="End with a separate line: USED: [R2] [R1] (up to 10 refs covering the conclusion and every intermediate hop, no padding). If insufficient, check gaps or state what is missing.",
-)
+_READ_GUIDANCE = """- Check already_read before read_source. Reuse R refs for read ranges; fetch only new ranges or other sources.
+"""
+
+
+def _query_policy(guidance, read_guidance):
+    refs = "refs covering the conclusion and every intermediate hop" if guidance else "supporting refs"
+    citation = (
+        f"End with a separate line: USED: [R2] [R1] (up to 10 {refs}, no padding). "
+        "If insufficient, check gaps or state what is missing."
+    )
+    return _POLICY.format(
+        guidance=_GUIDANCE if guidance else "",
+        read_guidance=_READ_GUIDANCE if read_guidance else "",
+        citation=citation,
+    )
 
 
 def focus_tools(schemas: list[dict]) -> list[dict]:
@@ -94,6 +102,8 @@ class Record:
     navigation: dict | None = None
     copied_from: str | None = None
     duplicate_read: bool = False
+    turn: int | None = None
+    units: dict = field(default_factory=dict)
 
     def split(self, ref, target, keywords):
         """Use the persisted layout, or regroup a legacy view for the current budget."""
@@ -208,6 +218,7 @@ class QueryState:
     open_questions: dict[str, None] = field(default_factory=dict)
 
     guidance: bool = True
+    read_guidance: bool = False
     candidates: dict[str, list[dict]] = field(default_factory=dict)
     flow: list[dict] = field(default_factory=list)
     visible: dict[str, int] = field(default_factory=dict)
@@ -238,11 +249,14 @@ class QueryState:
         # One response may contain many unrelated documents. Only use bindings
         # captured by the renderer, never tags parsed from a user's text.
         if kind == "read":
-            passages = [(sp["source"], sp["document"], body) for sp, body in rec.passages()]
+            passages = [
+                (sp["source"], sp["document"], body, rec.units.get(sp["offset"], ()))
+                for sp, body in rec.passages()
+            ]
         else:
-            passages = [(sid, "", text) for sid, text in rec.observation.previews]
+            passages = [(sid, "", text, ()) for sid, text in rec.observation.previews]
 
-        for sid, document, body in passages:
+        for sid, document, body, units in passages:
             meta = doc_meta.get(sid, {})
             doc = str(meta.get("doc") or document or "")
             if not doc:
@@ -255,7 +269,10 @@ class QueryState:
             time_value = meta.get("session_time")
             if frame.get("source") == sid:
                 time_value = frame.get("time_value") or time_value
-            snippet = excerpt(body, keywords, 160, relevance_first=True)
+            if self.read_guidance:
+                snippet, context = source_excerpt(body, keywords, 160, units)
+            else:
+                snippet, context = excerpt(body, keywords, 160, relevance_first=True), {}
             relevance = len(terms(snippet) & keywords)
             # Promote a preview by replacing it, including its references.
             # Within one lane keep the best excerpt and its owner together.
@@ -268,12 +285,14 @@ class QueryState:
                     "kind": kind,
                     "refs": [ref],
                     "snippet": snippet,
+                    "excerpt_context": context,
                     "relevance": relevance,
                 }
             elif relevance > existing["relevance"]:
                 existing.update(
                     time=time_value,
                     snippet=snippet,
+                    excerpt_context=context,
                     relevance=relevance,
                     refs=[ref, *(r for r in existing["refs"] if r != ref)][:4],
                 )
@@ -302,6 +321,7 @@ class QueryState:
                 "refs": e["refs"],
                 **({"time": e["time"]} if e.get("time") else {}),
                 "excerpt": self.codec.compact_text(e["snippet"][:per_stage]),
+                **({"excerpt_context": e["excerpt_context"]} if e.get("excerpt_context") else {}),
             }
             size = len(self.codec.compact_json(item).encode()) + bool(packed)
             if used + size > max_chars:
@@ -499,23 +519,19 @@ class QueryState:
 
     def _abs_span(self, memory, span: dict) -> tuple[str, int, int]:
         """Resolve a provenance span to ``(doc_key, abs_start, abs_end)``."""
-        doc = str(span.get("document") or span.get("source") or "")
-        s = int(span.get("start") or 0)
-        e = int(span.get("end") or s)
-        if span.get("coordinates") == "chunk" and span.get("source"):
-            store = getattr(memory, "store", None)
-            if store is not None:
-                try:
-                    rows = store.rows(
-                        "SELECT pos FROM source_locations WHERE source=?", span["source"]
-                    )
-                    if rows and rows[0][0] is not None:
-                        pos = int(rows[0][0])
-                        return doc, pos + s, pos + e
-                except Exception:
-                    pass
-            return f"{doc}#chunk:{span['source']}", s, e
-        return doc, s, e
+        source = span["source"]
+        start, end = span["start"], span["end"]
+        store = getattr(memory, "store", None)
+        if store is not None and store.has_table("source_locations"):
+            rows = store.rows(
+                "SELECT original, pos FROM source_locations WHERE source=?", source
+            )
+            if rows:
+                original, pos = rows[0]
+                base = pos if span["coordinates"] == "chunk" else 0
+                return original, base + start, base + end
+        # Without immutable coordinates never coalesce two source IDs by title.
+        return f"{span['coordinates']}:{source}", start, end
 
     @staticmethod
     def _uncovered_parts(start: int, end: int, intervals: list[tuple[int, int, str]]):
@@ -555,7 +571,7 @@ class QueryState:
         delta_parts: list[str] = []
         for sp, doc_key, abs_s, abs_e in resolved:
             if not first_doc:
-                first_doc, first_range = doc_key, (abs_s, abs_e)
+                first_doc, first_range = sp["document"], (abs_s, abs_e)
             prior = self.covered_spans.get(doc_key, [])
             gaps, cover_ref = self._uncovered_parts(abs_s, abs_e, prior)
             if cover_ref and first_cover_ref is None:
@@ -760,7 +776,7 @@ class QueryState:
             return "[error] Reference not found in this query"
         return f"{ref or 'index'} offset={start} size={len(text)}\n" + text[start : start + 3000]
 
-    def execute(self, agent, call, traces):
+    def execute(self, agent, call, traces, *, turn=None):
         observation = None
         name, raw = "invalid", {}
         cache_key = None
@@ -963,7 +979,7 @@ class QueryState:
             result = f"[error] {exc}"
             label = name
         ref = f"R{len(self.records) + 1}"
-        rec = Record(self.focus, label, result, observation=observation)
+        rec = Record(self.focus, label, result, observation=observation, turn=turn)
         if group:
             rec.show_group(*group)
         elif name == "restore" and observation and observation.neighborhood:
@@ -1088,8 +1104,34 @@ class QueryState:
                 self.stalled = 0
             if name == "read_source" and not duplicate_read:
                 self.evidence_version += 1
+                store = getattr(agent.memory, "store", None)
+                if self.read_guidance and doc_meta and store is not None:
+                    for span in rec.spans():
+                        rec.units[span["offset"]] = units_for_span(store, span)
             self._record_stage(ref, rec, name, doc_meta, duplicate_read=duplicate_read)
         self.recent.append(ref)
+
+    def read_map(self, budget):
+        """Recent archive handles and literal source ranges, never inferred from previews."""
+        rows = []
+        for ref, rec in reversed(self.records.items()):
+            if rec.duplicate_read or not rec.label.startswith("read_source "):
+                continue
+            target = rec.observation.source_target if rec.observation else None
+            for span in rec.spans():
+                if not {"source", "start", "end", "coordinates"} <= span.keys():
+                    continue
+                source = span["source"]
+                key = f"{target}/{source}" if target and target != source else source
+                row = self.codec.compact_text(
+                    f"{ref} {key} {span['coordinates']}[{span['start']}:{span['end']}]"
+                )
+                cost = len(row.encode()) + 3
+                if cost > budget:
+                    return rows
+                rows.append(row)
+                budget -= cost
+        return rows
 
     def source_refs(self):
         """Keep compact handles across focus changes, including conflicting sources."""
@@ -1270,18 +1312,19 @@ class QueryState:
         # Select an extract inside a single verified span. Never splice across
         # originals or count the extract as a continuously visible prefix.
         keywords = self.attention.keywords - STOPWORDS
-        body = max((body for _, body in passages), key=lambda t: len(terms(t) & keywords))
+        span, body = max(passages, key=lambda pair: len(terms(pair[1]) & keywords))
         size = min(budget // 2, 240)
-        tail = excerpt(body, keywords, size, relevance_first=True)
-        # Logs and tables may have no sentence boundaries. Recover a literal
-        # window if clipping the best sentence left out all the question terms.
-        if keywords and keywords.isdisjoint(terms(tail)) and terms(body) & keywords:
-            windows = (body[i : i + size] for i in range(0, len(body), size // 2))
-            best = max(windows, key=lambda w: len(terms(w) & keywords))
-            tail = f"…{best}…"
+        tail, context = source_excerpt(
+            body, keywords, size, rec.units.get(span["offset"], ()),
+            prefer_qualified=self.read_guidance,
+        )
         if tail.strip("…") in text or (view != rec.text and tail.strip("…") not in view):
             return text, {}
-        return prefix(budget - len(tail)), {"relevant_excerpt": tail}
+        extra = {"relevant_excerpt": tail}
+        if context:
+            extra["excerpt_context"] = context
+        cost = len(self.codec.compact_json(extra)) if self.read_guidance else len(tail)
+        return prefix(max(0, budget - cost)), extra
 
     def project(self, limit, keys=None):
         self.visible.clear()
@@ -1316,7 +1359,7 @@ class QueryState:
         # A few short, complete source views can travel across focus changes.
         sources = {}
         for ref, rec in reversed(self.records.items()):
-            if self.finalizing and rec.duplicate_read:
+            if rec.duplicate_read and (self.finalizing or self.read_guidance):
                 continue
             if not rec.label.startswith("read_source ") or rec.focus in sources:
                 continue
@@ -1361,7 +1404,7 @@ class QueryState:
         remaining = limit
         for ref in keys:
             rec = self.records[ref]
-            if self.finalizing and rec.duplicate_read:
+            if rec.duplicate_read and (self.finalizing or (self.read_guidance and ref not in self.recent)):
                 continue
             if rec.atomic and (
                 ref == self.incoming or len(rec.text) > remaining or len(rec.text) > 3000
@@ -1383,7 +1426,7 @@ class QueryState:
             text = view[:n]
             extra = {}
             if (
-                self.finalizing
+                (self.finalizing or (len(view) > n and any(rec.units.values())))
                 and rec.label.startswith("read_source ")
                 and rec.spans()
                 and not rec.atomic
@@ -1426,7 +1469,9 @@ class QueryState:
                     **extra,
                 }
             )
-            extract_cost = len(extra.get("relevant_excerpt", "")) if self.finalizing else 0
+            extract_cost = len(extra.get("relevant_excerpt", "")) if self.finalizing or rec.units else 0
+            if "excerpt_context" in extra:
+                extract_cost += len(self.codec.compact_json(extra["excerpt_context"]))
             remaining -= max(128, len(compact_txt) + len(compact_lbl) + extract_cost + 80)
             if len(items) >= 10:
                 break
@@ -1471,6 +1516,10 @@ class QueryState:
             if self.guidance and limit >= 2048 and self.candidates and not self.reviewing
             else None
         )
+        read_map = []
+        if self.read_guidance and not self.finalizing and limit >= 1024:
+            read_map = self.read_map(min(384, limit // 12))
+        repeated = bool(read_map) and any(self.records[r].duplicate_read for r in self.recent)
         compact_highlights = {
             k: [v[0], self.codec.compact_text(v[1])] for k, v in highlights.items()
         }
@@ -1516,6 +1565,11 @@ class QueryState:
                 "pending": list(self.attention.pending)[:6],
                 "cross_focus_excerpts": compact_highlights,
                 "read_sources": sources,
+                **({"already_read": read_map} if read_map else {}),
+                **(
+                    {"read_hint": "Repeated range. Use restore(ref=R...) to recheck, seek new evidence or answer."}
+                    if repeated else {}
+                ),
                 "first_source": next(iter(self.cache.values()), None),
                 "restored": list(
                     dict.fromkeys(e.detail for e in self.events if e.kind == "restore")
@@ -1585,6 +1639,7 @@ def _run_focus(agent, question, budget):
     state = QueryState(
         attention=Attention(question),
         guidance=agent.evidence_guidance,
+        read_guidance=agent.read_guidance,
         checkpoint_mode=cp_mode,
     )
     if cp_mode != "off" and hasattr(agent.memory, "checkpoints"):
@@ -1609,7 +1664,7 @@ def _run_focus(agent, question, budget):
     traces = []
     schemas = focus_tools(agent.schemas)
     system = agent._build_system(agent._fetch_summary())
-    system += EVIDENCE_POLICY if state.guidance else POLICY
+    system += _query_policy(state.guidance, state.read_guidance)
     if "revise" in agent.dispatch:
         system += (
             "\nIf you verify a clear extraction error or duplicate entity, read each source with read_source "
@@ -1907,7 +1962,7 @@ def _run_focus(agent, question, budget):
                         "events_for",
                     ):
                         turn_switched_tool = True
-                    state.execute(agent, call, traces)
+                    state.execute(agent, call, traces, turn=turn + 1)
                     if agent._shutting_down:
                         # Leave through the shared tail so the trace records how the query ended.
                         reply = fallback_reply(question, *_SHUTTING_DOWN)
@@ -2035,7 +2090,8 @@ def _run_focus(agent, question, budget):
             trace.revisions = state.revisions
             trace.observations = {
                 ref: dict(
-                    focus=r.focus, tool=r.label.split(" ", 1)[0], ids=r.ids(), spans=r.spans()
+                    focus=r.focus, tool=r.label.split(" ", 1)[0], ids=r.ids(), spans=r.spans(),
+                    turn=r.turn, duplicate_read=r.duplicate_read,
                 )
                 for ref, r in state.records.items()
                 if r.observation

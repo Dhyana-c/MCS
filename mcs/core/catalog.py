@@ -19,6 +19,7 @@ from mcs.stores.graph_store import REALITY, digest
 from .adapters import (
     GenericTextAdapter,
     SourceAdapter,
+    SourceUnit,
     make_preview,
     natural_key,
     reconstruct_document,
@@ -282,6 +283,39 @@ def catalog_summary(store, universe: str = REALITY) -> list[dict]:
             "original": r[7],
         }
         for r in rows
+    ]
+
+
+def units_for_span(store, span: dict) -> list[SourceUnit]:
+    """Clip catalog units to an observed body. Return only relative offsets and metadata."""
+    if not store.has_table("source_segments"):
+        return []
+    rows = store.rows(
+        """SELECT d.universe, d.doc, l.pos FROM documents d
+           LEFT JOIN source_locations l ON l.source=d.id WHERE d.id=?""",
+        span["source"],
+    )
+    if not rows:
+        return []
+    universe, doc, pos = rows[0]
+    if span["coordinates"] == "chunk" and pos is None:
+        return []  # No trusted chunk-to-document translation.
+    base = pos if span["coordinates"] == "chunk" else 0
+    start, end = base + span["start"], base + span["end"]
+    return [
+        SourceUnit(
+            start=max(start, a) - start,
+            end=min(end, b) - start,
+            role=speaker,
+            seq_id=turn,
+            anchor_time=stamp if mode != "unknown" else None,
+        )
+        for a, b, speaker, turn, stamp, mode in store.rows(
+            """SELECT char_start, char_end, speaker, turn_id, session_time, time_mode
+               FROM source_segments WHERE universe=? AND doc=? AND char_end>? AND char_start<?
+               ORDER BY char_start""",
+            universe, doc, start, end,
+        )
     ]
 
 

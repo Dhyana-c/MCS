@@ -27,7 +27,15 @@ def terms(text):
     }
 
 
-def excerpt(text, keywords, limit=140, *, relevance_first=False):
+def _source_priority(text, keywords):
+    hits = len(terms(text) & keywords)
+    qualified = bool(EXCEPTION.search(text))
+    # Break a near tie in favor of a relevant qualification. A completely
+    # unrelated exception must never overtake a literal question match.
+    return hits + int(qualified and hits > 0), qualified
+
+
+def excerpt(text, keywords, limit=140, *, relevance_first=False, prefer_qualified=False):
     """An extract, never a generated assertion. Prefer qualifications and query terms."""
     if len(text) <= limit:
         return text
@@ -36,6 +44,8 @@ def excerpt(text, keywords, limit=140, *, relevance_first=False):
     if not spans:
         return text[:limit] + "…"
     def priority(sentence):
+        if prefer_qualified:
+            return _source_priority(sentence, keywords)
         qualified = bool(EXCEPTION.search(sentence))
         hits = len(terms(sentence) & keywords)
         return (hits, qualified) if relevance_first else (qualified, hits)
@@ -49,6 +59,38 @@ def excerpt(text, keywords, limit=140, *, relevance_first=False):
         + text[start : start + limit]
         + ("…" if start + limit < len(text) else "")
     )
+
+
+def source_excerpt(body, keywords, limit, units=(), *, prefer_qualified=True):
+    """Choose a literal extract within one catalog unit, with separate attribution."""
+    choices = []
+    for unit in units:
+        text = body[unit.start : unit.end]
+        if text.strip():
+            choices.append((text, unit))
+    if not choices or (len(body) <= limit and len(choices) > 1):
+        choices = [(body, None)]
+
+    def candidate(pair):
+        text, unit = pair
+        quote = excerpt(text, keywords, limit, relevance_first=True, prefer_qualified=prefer_qualified)
+        # Unpunctuated logs may have the only hit beyond the clipped prefix.
+        if keywords and keywords.isdisjoint(terms(quote)) and terms(text) & keywords:
+            windows = (text[i : i + limit] for i in range(0, len(text), max(1, limit // 2)))
+            best = max(windows, key=lambda w: len(terms(w) & keywords))
+            quote = f"…{best}…"
+        return _source_priority(quote, keywords), quote, unit
+
+    _, quote, unit = max(map(candidate, choices), key=lambda item: item[0])
+    meta = {}
+    if unit:
+        if unit.role:
+            meta["speaker"] = unit.role[:80]
+        if unit.seq_id is not None:
+            meta["turn"] = unit.seq_id
+        if unit.anchor_time:
+            meta["time"] = unit.anchor_time[:64]
+    return quote, meta
 
 
 def compact_frame(frame: dict | None) -> str:

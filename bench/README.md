@@ -4,6 +4,8 @@
 
 ## 跨语料配对报告
 
+[已读区间与摘录归属](reports/read-coverage-20261227.md) · [逐题指标与调用统计](reports/read-coverage-20261227.csv)
+
 [末轮复核对比](reports/review-20261227.md) · [逐题指标](reports/review-pairs-20261227.csv) · [BEAM 六组对比](beam/reports/beam-paired-20261227.md)
 
 ## 目录结构
