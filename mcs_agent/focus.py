@@ -92,6 +92,7 @@ class Record:
 
     groups: list[provenance.Observation] = field(default_factory=list)
     navigation: dict | None = None
+    copied_from: str | None = None
 
     def split(self, ref, target, keywords):
         """Use the persisted layout, or regroup a legacy view for the current budget."""
@@ -221,66 +222,60 @@ class QueryState:
         duplicate_read: bool = False,
     ) -> None:
         """Keep a compact, ordered per-document rollup that survives the 10-item window."""
-        if name not in ("read_source", "recall"):
-            return
-        if name == "read_source" and duplicate_read:
+        if duplicate_read or rec.observation is None or name not in ("read_source", "recall"):
             return
         kind = "read" if name == "read_source" else "preview"
         frame = self.attention.source_frames.get(ref) or {}
-        entries: list[tuple[str, int, str, str | None]] = []
-        if doc_meta:
-            for meta in doc_meta.values():
-                doc_name = str(meta.get("doc") or "")
-                seq = meta.get("doc_seq")
-                if seq is not None:
-                    seq_i = int(seq)
-                    key = f"doc:{seq_i}"
-                elif doc_name:
-                    seq_i = 0
-                    key = doc_name
-                else:
-                    continue
-                t_val = frame.get("time_value") or meta.get("session_time")
-                entries.append((key, seq_i, doc_name or key, t_val))
-        elif name == "read_source" and rec.spans():
-            doc_name = str(rec.spans()[0].get("document") or rec.spans()[0].get("source") or "")
-            if doc_name:
-                entries.append((doc_name, 0, doc_name, frame.get("time_value")))
-        if not entries:
-            return
-        # Deduplicate entries while keeping doc ordering intact.
-        seen_keys: set[str] = set()
-        raw_view = rec.preview()
-        snippet = excerpt(raw_view, self.attention.keywords, 160) if raw_view else ""
-        for key, seq_i, doc_name, t_val in entries:
-            if key in seen_keys:
+        keywords = self.attention.keywords - STOPWORDS
+        # One response may contain many unrelated documents. Only use bindings
+        # captured by the renderer, never tags parsed from a user's text.
+        if kind == "read":
+            passages = []
+            for span in rec.spans():
+                offset = span["offset"]
+                if provenance.matches(span, rec.text, offset):
+                    body = rec.text[offset : offset + span["end"] - span["start"]]
+                    passages.append((span["source"], span["document"], body))
+        else:
+            passages = [(sid, "", text) for sid, text in rec.observation.previews]
+
+        for sid, document, body in passages:
+            meta = doc_meta.get(sid, {})
+            doc = str(meta.get("doc") or document or "")
+            if not doc:
                 continue
-            seen_keys.add(key)
+            seq = int(meta.get("doc_seq") or 0)
+            key = f"doc:{seq}" if seq else doc
             existing = self.stage_ledger.get(key)
-            if existing is None:
+            if existing and existing["kind"] == "read" and kind == "preview":
+                continue
+            time_value = meta.get("session_time")
+            if frame.get("source") == sid:
+                time_value = frame.get("time_value") or time_value
+            snippet = excerpt(body, keywords, 160, relevance_first=True)
+            relevance = len(terms(snippet) & keywords)
+            # Promote a preview by replacing it, including its references.
+            # Within one lane keep the best excerpt and its owner together.
+            if not existing or existing["kind"] != kind:
                 self.stage_ledger[key] = {
                     "key": key,
-                    "doc_seq": seq_i,
-                    "doc": doc_name,
-                    "time": t_val,
+                    "doc_seq": seq,
+                    "doc": doc,
+                    "time": time_value,
                     "kind": kind,
                     "refs": [ref],
                     "snippet": snippet,
+                    "relevance": relevance,
                 }
-                continue
-            if kind == "read":
-                if existing["kind"] != "read":
-                    existing["kind"] = "read"
-                    existing["snippet"] = snippet
-                    existing["refs"] = [ref, *(r for r in existing["refs"] if r != ref)][:4]
-                elif ref not in existing["refs"]:
-                    existing["refs"] = [*existing["refs"][:3], ref]
-                if t_val and not existing.get("time"):
-                    existing["time"] = t_val
-            elif existing["kind"] != "read" and ref not in existing["refs"]:
+            elif relevance > existing["relevance"]:
+                existing.update(
+                    time=time_value,
+                    snippet=snippet,
+                    relevance=relevance,
+                    refs=[ref, *(r for r in existing["refs"] if r != ref)][:4],
+                )
+            elif ref not in existing["refs"]:
                 existing["refs"] = [*existing["refs"][:3], ref]
-                if t_val and not existing.get("time"):
-                    existing["time"] = t_val
 
     def render_stage_ledger(self, max_chars: int = 1400, per_stage: int = 160) -> list[dict]:
         """Render ordered cross-stage summary entries when 2+ stages were touched."""
@@ -288,11 +283,16 @@ class QueryState:
             return []
         ordered = sorted(
             self.stage_ledger.values(),
-            key=lambda e: (0 if e["doc_seq"] > 0 else 1, e["doc_seq"], e["doc"]),
+            key=lambda e: (e["doc_seq"] <= 0, e["doc_seq"], e["doc"]),
         )
-        out: list[dict] = []
-        used = 0
-        for e in ordered:
+        # Spend scarce space on read evidence first, then restore source order.
+        ranked = sorted(
+            enumerate(ordered),
+            key=lambda x: (x[1]["kind"] != "read", -x[1]["relevance"]),
+        )
+        packed = []
+        used = 2  # JSON array brackets
+        for index, e in ranked:
             item = {
                 "stage": e["key"],
                 "status": e["kind"],
@@ -300,12 +300,12 @@ class QueryState:
                 **({"time": e["time"]} if e.get("time") else {}),
                 "excerpt": self.codec.compact_text(e["snippet"][:per_stage]),
             }
-            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
-            if out and used + size > max_chars:
-                break
-            out.append(item)
+            size = len(self.codec.compact_json(item).encode()) + bool(packed)
+            if used + size > max_chars:
+                continue
+            packed.append((index, item))
             used += size
-        return out
+        return [item for _, item in sorted(packed)]
 
     def render_checkpoints(self, *, finalizing: bool = False, limit: int = 0) -> dict | None:
         """Surface persisted write-time ``checkpoint`` digests as derived navigation leads.
@@ -701,6 +701,35 @@ class QueryState:
                 if isinstance(ref, str) and ref in self.records:
                     self.keep[ref] = None
 
+    def _retire_read(self, ref: str) -> None:
+        """Remove a failed read and its query-local copies from future projections."""
+        root = self.records[ref].copied_from or ref
+        stale = {root} | {r for r, rec in self.records.items() if rec.copied_from == root}
+        self.cache = {k: v for k, v in self.cache.items() if v not in stale}
+        self.covered_spans = {
+            doc: [iv for iv in intervals if iv[2] not in stale]
+            for doc, intervals in self.covered_spans.items()
+        }
+        for key, stage in list(self.stage_ledger.items()):
+            if stage["refs"][0] in stale:
+                del self.stage_ledger[key]
+            else:
+                stage["refs"] = [r for r in stage["refs"] if r not in stale]
+        for topic, conclusion in list(self.conclusions.items()):
+            if stale.intersection(conclusion["evidence"]):
+                del self.conclusions[topic]
+                self.attention.pending[topic] = None
+                self.open_questions[topic] = None
+        for r in stale:
+            self.records[r] = Record(self.records[r].focus, "stale", "[error] stale source")
+            self.attention.highlights.pop(r, None)
+            self.attention.sources.discard(r)
+            self.keep.pop(r, None)
+        self.attention.anchors = {
+            k: v for k, v in self.attention.anchors.items() if v not in stale
+        }
+        self.reviewing = [r for r in self.reviewing if r not in stale]
+
     def restore(self, args, verify=None):
         ref = args.get("ref")
         start = max(0, int(args.get("offset", 0)))
@@ -712,11 +741,7 @@ class QueryState:
                 if not provenance.matches(span, text, span["offset"]) or (
                     verify and not verify(span)
                 ):
-                    self.cache = {k: v for k, v in self.cache.items() if v != ref}
-                    self.covered_spans = {
-                        dk: [iv for iv in ivs if iv[2] != ref]
-                        for dk, ivs in self.covered_spans.items()
-                    }
+                    self._retire_read(ref)
                     return "[error] stale source, call read_source again"
             if text.startswith("[error]"):
                 return "[error] This reference contains no valid evidence"
@@ -978,7 +1003,9 @@ class QueryState:
             )
             if s_ids and hasattr(agent.memory, "doc_meta_for"):
                 try:
-                    doc_meta = agent.memory.doc_meta_for(s_ids[:16])
+                    # Bind every returned preview to its own stage. The graph
+                    # batches this lookup independently of the context budget.
+                    doc_meta = agent.memory.doc_meta_for(s_ids if name == "recall" else s_ids[:16])
                 except Exception as exc:
                     logger.warning("Document catalog metadata unavailable: %s", type(exc).__name__)
                     doc_meta = {}
@@ -1016,6 +1043,9 @@ class QueryState:
             rows = agent.memory.store.rows("SELECT status FROM revisions WHERE id=?", result)
             self.revisions[result] = rows[0][0] if rows else "pending"
         if not result.startswith("[error]"):
+            parent = exact_cache_hit or (args.get("ref") if name == "restore" else None)
+            if parent in self.records:
+                rec.copied_from = self.records[parent].copied_from or parent
             if atomic:
                 rec.atomic = True
                 self.incoming = ref

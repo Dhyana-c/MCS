@@ -20,6 +20,7 @@ class Observation:
     pages: dict[str, int] = field(default_factory=dict)
     heat: dict[str, float] = field(default_factory=dict)
     source_target: str | None = None
+    previews: list[tuple[str, str]] = field(default_factory=list)
 
 
 _active = ContextVar("source_observation", default=None)
@@ -60,6 +61,13 @@ def observed(keys):
     active = _active.get()
     if active is not None:
         active.ids.extend(keys)
+
+
+def record_preview(source: str, text: str) -> None:
+    """Bind a rendered preview to its source without making it citable as a read."""
+    active = _active.get()
+    if active is not None and source and text:
+        active.previews.append((source, text))
 
 
 def record_span(source, document, chunk, coordinates, start, body, offset, version=None):

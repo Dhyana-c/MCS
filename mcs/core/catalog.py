@@ -24,6 +24,7 @@ from .adapters import (
     reconstruct_document,
 )
 from .frames import FrameStack
+from .provenance import record_preview
 from .summaries import list_checkpoints
 
 _TERMS = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+", re.I)
@@ -353,6 +354,7 @@ def format_catalog(
         sid = first[0][0] if first else ""
         if sid:
             obs_ids.append(sid)
+            record_preview(sid, item["title"])
         t_tag = (
             f"time={item['time_mode']}({item['session_time']})"
             if item["session_time"] and item["time_mode"] != "unknown"
@@ -546,6 +548,7 @@ def format_segments(
         page_rows.append(r)
         rendered_lines.append(line)
         obs_ids.append(first_src)
+        record_preview(first_src, tag_str + snippet)
         used += len(line) + 1
     if not page_rows:
         return f"(no segments at offset={offset}; total={total})", []

@@ -27,7 +27,7 @@ def terms(text):
     }
 
 
-def excerpt(text, keywords, limit=140):
+def excerpt(text, keywords, limit=140, *, relevance_first=False):
     """An extract, never a generated assertion. Prefer qualifications and query terms."""
     if len(text) <= limit:
         return text
@@ -35,7 +35,12 @@ def excerpt(text, keywords, limit=140):
     spans = [s for s in re.split(r"(?<=[。！？.!?\n])\s*", text[:16000]) if s]
     if not spans:
         return text[:limit] + "…"
-    best = max(spans, key=lambda s: (bool(EXCEPTION.search(s)), len(terms(s) & keywords)))
+    def priority(sentence):
+        qualified = bool(EXCEPTION.search(sentence))
+        hits = len(terms(sentence) & keywords)
+        return (hits, qualified) if relevance_first else (qualified, hits)
+
+    best = max(spans, key=priority)
     start = text.find(best)
     if len(best) > limit and (match := EXCEPTION.search(best)):
         start += max(0, match.start() - limit // 3)

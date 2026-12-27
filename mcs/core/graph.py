@@ -1163,6 +1163,7 @@ class Graph:
             tag = format_frame_tag(frames.get(source_id))
             prefix = f"{tag} " if tag else ""
             lines.append(f"[id:{source_id}] {recorded} {prefix}{body[:300]}")
+            provenance.record_preview(source_id, body[:300])
         return page(lines + ([""] if len(rows) > limit else []), offset, limit)
 
     def evidence(self, node_id, offset=0, limit=5):
