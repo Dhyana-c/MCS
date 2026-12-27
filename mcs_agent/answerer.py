@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from mcs.core.llms import LLMCallTrace
+from mcs.core.rules import DEFAULT_RULE_COSINE
 
 __all__ = [
     "ANSWER_SYSTEM_PROMPT",
@@ -93,12 +94,14 @@ class GraphPreferenceProvider:
         *,
         max_items: int = 6,
         max_bytes: int = 1800,
-        min_cosine: float = 0.48,
+        min_cosine: float = DEFAULT_RULE_COSINE,
+        on_match: Callable[[dict], None] | None = None,
     ) -> None:
         self.graph = graph
         self.max_items = max_items
         self.max_bytes = max_bytes
         self.min_cosine = min_cosine
+        self.on_match = on_match
 
     def __call__(self, question: str) -> Sequence[str]:
         if not hasattr(self.graph, "match_rules"):
@@ -108,6 +111,7 @@ class GraphPreferenceProvider:
             max_items=self.max_items,
             max_bytes=self.max_bytes,
             min_cosine=self.min_cosine,
+            **({"on_match": self.on_match} if self.on_match else {}),
         )
 
 

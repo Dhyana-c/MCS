@@ -39,3 +39,62 @@ def test_score_event_ordering_combines_coverage_and_order():
     # Single match credits coverage directly.
     one = score_event_ordering([None, 1, None], 3)
     assert one["recall"] == round(1 / 3, 4) and one["score"] == round(1 / 3, 4)
+
+
+def test_rubric_judge_uses_exact_raw_reply_half_credit_and_resumes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bench.beam import official_judge as judge
+    from mcs.core.checkpoint import write
+
+    template = tmp_path / "prompts.py"
+    template.write_text(
+        "raise AssertionError()\nunified_llm_judge_base_prompt = '<rubric_item> | <llm_response>'"
+    )
+    prompt = judge._rubric_prompt(template)
+    calls = []
+
+    def chat(messages, tools):
+        assert len(messages) == 1 and messages[0]["role"] == "user"
+        calls.append(messages[0]["content"])
+        return SimpleNamespace(content='{"score":0.5}' if "first" in calls[-1] else '{"score":1}')
+
+    monkeypatch.setattr(
+        judge, "_make_model", lambda *a, **kw: SimpleNamespace(chat=chat, counts={})
+    )
+    q = dict(id="q-00", ability="event_ordering", question="Sequence?", rubric=["first", "second"])
+    write(tmp_path / "q-00.json", {"question": "Sequence?", "reply": "Text [R1]"})
+    for _ in range(2):
+        report = judge.run_rubric_judge(
+            dict(conversation_id=0, questions=[q]),
+            {"E": tmp_path, "F": tmp_path},
+            tmp_path / "judge",
+            prompt=prompt,
+            model_name="fake",
+            base_url="",
+            workers=1,
+            cap=1000,
+        )
+        assert report["results"]["E"] == report["results"]["F"]
+        assert report["results"]["E"]["llm_judge_score"] == 0.75
+    assert calls == ["first | Text [R1]", "second | Text [R1]"]
+
+
+def test_binary_diagnostic_rejects_half_credit():
+    with pytest.raises(ValueError, match="binary"):
+        score_nuggets([0.5], 1)
+
+
+def test_aligned_event_metric_penalizes_extras_and_uses_union():
+    from bench.beam.official_judge import _align_events, score_aligned_events
+
+    ref = ["a", "b", "c"]
+    assert score_aligned_events(ref, ref)["final_score"] == 1
+    assert score_aligned_events(ref, ref[::-1])["final_score"] == 0
+    assert score_aligned_events(ref, [])["final_score"] == 0
+    extra = _align_events(ref, "A\nX\nC", lambda ref, line: ref == line.lower())
+    assert extra["precision"] == extra["recall"] == extra["f1"] == 2 / 3
+    assert extra["final_score"] < extra["f1"]
+    assert (
+        _align_events(ref, "A\nA\nB", lambda ref, line: ref == line.lower())["precision"] == 2 / 3
+    )

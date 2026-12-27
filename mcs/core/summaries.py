@@ -362,7 +362,7 @@ def _parse_checkpoint_items(raw_items, allowed_sources: set[str]) -> list[dict]:
             if isinstance(raw_srcs, list)
             else []
         )
-        out.append({"text": text, "sources": list(dict.fromkeys(srcs))[:4]})
+        out.append({"text": text, "sources": list(dict.fromkeys(srcs))})
     return out
 
 

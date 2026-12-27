@@ -1,4 +1,4 @@
-"""Official-style BEAM atomic Nugget Evaluation + event-ordering Kendall Tau-b scorer.
+"""Local diagnostic BEAM atomic Nugget Evaluation + event-ordering Kendall Tau-b scorer.
 
 Scores saved candidate answers independently against every atomic rubric item in
 the BEAM dataset (``rubric: list[str]``) rather than collapsing a multi-item
@@ -60,8 +60,7 @@ def kendall_tau_b(gold_ranks: list[int], pred_ranks: list[float | int]) -> float
             dg = gold_ranks[i] - gold_ranks[j]
             dp = pred_ranks[i] - pred_ranks[j]
             if dg == 0 and dp == 0:
-                ties_g += 1
-                ties_p += 1
+                continue  # Tied on both axes contributes to neither denominator.
             elif dg == 0:
                 ties_g += 1
             elif dp == 0:
@@ -82,15 +81,29 @@ def score_nuggets(bits: list[int], expected_len: int) -> dict[str, Any]:
         return {"score": 0.0, "hits": 0, "total": 0, "bits": []}
     if not isinstance(bits, list) or len(bits) != expected_len:
         raise ValueError(f"Expected {expected_len} nugget scores, got {bits!r}")
-    norm = [1 if int(b) == 1 else 0 for b in bits]
+    if any(b not in (0, 1) for b in bits):
+        raise ValueError("Expected binary diagnostic scores")
+    norm = [int(b) for b in bits]
     hits = sum(norm)
-    return {"score": round(hits / expected_len, 4), "hits": hits, "total": expected_len, "bits": norm}
+    return {
+        "score": round(hits / expected_len, 4),
+        "hits": hits,
+        "total": expected_len,
+        "bits": norm,
+    }
 
 
 def score_event_ordering(positions: list[int | float | None], expected_len: int) -> dict[str, Any]:
     """Compute coverage-aware normalized Kendall ``tau_b`` from aligned event positions."""
     if expected_len <= 0:
-        return {"score": 0.0, "recall": 0.0, "tau_b": 0.0, "matched": 0, "total": 0, "positions": []}
+        return {
+            "score": 0.0,
+            "recall": 0.0,
+            "tau_b": 0.0,
+            "matched": 0,
+            "total": 0,
+            "positions": [],
+        }
     if not isinstance(positions, list) or len(positions) != expected_len:
         raise ValueError(f"Expected {expected_len} ordering positions, got {positions!r}")
     gold: list[int] = []
@@ -189,23 +202,40 @@ def run_official_judge(
         is_ordering = q["ability"] == "event_ordering"
         cands = {}
         answer_hashes = {}
+        unique = {}
+        aliases = {}
         for letter, lab in mapping.items():
             rec = json.loads((runs[lab] / f"{q['id']}.json").read_text("utf-8"))
             raw_reply = _strip_citations_for_judge(rec["reply"])
-            if len(raw_reply) > 24000:
-                raw_reply = raw_reply[:24000] + "\n[TRUNCATED]"
-            cands[letter] = raw_reply
             answer_hashes[lab] = _sha256_text(raw_reply)
+            aliases[letter] = unique.setdefault(raw_reply, letter)
+            cands[aliases[letter]] = raw_reply
+        sys_prompt = ORDERING_JUDGE_SYSTEM if is_ordering else NUGGET_JUDGE_SYSTEM
+        judge_sha = _sha256_text(
+            json.dumps(
+                [
+                    "diagnostic-binary-v2",
+                    model_name,
+                    _sha256_text(base_url),
+                    judge_temperature,
+                    q["question"],
+                    q["ability"],
+                    rubric,
+                    sys_prompt,
+                ]
+            )
+        )
         if resume and out_file.exists():
             cached = json.loads(out_file.read_text("utf-8"))
             if (
-                cached.get("answer_hashes") == answer_hashes
+                not cached.get("error")
+                and cached.get("judge_sha") == judge_sha
+                and cached.get("answer_hashes") == answer_hashes
                 and cached.get("order") == mapping
                 and set(cached.get("scores", {}).keys()) == set(labels)
             ):
                 return q["id"], cached
 
-        sys_prompt = ORDERING_JUDGE_SYSTEM if is_ordering else NUGGET_JUDGE_SYSTEM
         payload = {
             "ability": q["ability"],
             "question": q["question"],
@@ -226,6 +256,7 @@ def run_official_judge(
                 raw_map = parsed[key]
                 scores: dict[str, dict[str, Any]] = {}
                 for letter, lab in mapping.items():
+                    letter = aliases[letter]
                     if letter not in raw_map:
                         raise KeyError(f"Missing candidate key {letter!r}")
                     if is_ordering:
@@ -234,6 +265,7 @@ def run_official_judge(
                         scores[lab] = score_nuggets(raw_map[letter], len(rubric))
                 result = {
                     "id": q["id"],
+                    "judge_sha": judge_sha,
                     "ability": q["ability"],
                     "rubric_len": len(rubric),
                     "order": mapping,
@@ -252,7 +284,7 @@ def run_official_judge(
                             f"{base_messages[1]['content']}\n\n"
                             f"Previous output was invalid ({type(exc).__name__}: {str(exc)[:140]}). "
                             f"Return valid JSON with key '{'positions' if is_ordering else 'scores'}' "
-                            f"containing every key in {sorted(mapping)}, each with length {len(rubric)}."
+                            f"containing every key in {sorted(cands)}, each with length {len(rubric)}."
                         ),
                     },
                 ]
@@ -348,6 +380,7 @@ def run_official_judge(
         }
 
     report = {
+        "protocol": "diagnostic-binary-v2",
         "conversation_id": conv["conversation_id"],
         "model": model_name,
         "summary": summary,
@@ -356,3 +389,252 @@ def run_official_judge(
     }
     write(folder / "report.json", report)
     return report
+
+
+def score_aligned_events(reference: list[str], predicted: list[str]) -> dict:
+    """BEAM auxiliary ordering metric after one-to-one event alignment.
+
+    Unmatched lines remain predictions. Missing events tie behind present ones.
+    A degenerate ranking with no comparable pair gets neutral tau (zero).
+    """
+    gold, found = set(reference), set(predicted)
+    matches = len(gold & found)
+    extra = sum(event not in gold for event in predicted)
+    missed = sum(event not in found for event in reference)
+    precision = matches / max(1, matches + extra)
+    recall = matches / max(1, matches + missed)
+    f1 = 2 * matches / max(1, 2 * matches + extra + missed)
+    union = list(dict.fromkeys(reference + predicted))
+
+    def ranks(events):
+        rank = {event: i for i, event in enumerate(events)}
+        return [rank.get(event, len(union)) for event in union]
+
+    tau = kendall_tau_b(ranks(reference), ranks(predicted))
+    return dict(
+        precision=precision,
+        recall=recall,
+        f1=f1,
+        tau_norm=(1 + tau) / 2,
+        final_score=f1 * (1 + tau) / 2,
+    )
+
+
+def _align_events(reference, reply, equivalent):
+    used = set()
+    aligned = []
+    for line in reply.split("\n"):
+        for i, item in enumerate(reference):
+            if i not in used and equivalent(item, line):
+                aligned.append(item)
+                used.add(i)
+                break
+        else:
+            aligned.append(line)
+    return score_aligned_events(reference, aligned)
+
+
+def _rubric_prompt(path: Path) -> str:
+    """Load only the literal upstream template, without executing downloaded code."""
+    import ast
+
+    for node in ast.parse(path.read_text("utf-8")).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "unified_llm_judge_base_prompt"
+            for t in node.targets
+        ):
+            prompt = ast.literal_eval(node.value)
+            if "<rubric_item>" in prompt and "<llm_response>" in prompt:
+                return prompt
+    raise ValueError("Missing BEAM rubric prompt")
+
+
+def _grade_criterion(model, prompt: str) -> dict:
+    """One criterion, one unmodified reply, no other candidates or question metadata."""
+    for attempt in range(3):
+        response = model.chat([{"role": "user", "content": prompt}], [])
+        try:
+            parsed = _strip_json(response.content or "")
+            score = float(parsed["score"])
+            if score not in (0.0, 0.5, 1.0):
+                raise ValueError("Invalid rubric score")
+            return {"score": score, "reason": str(parsed.get("reason", ""))}
+        except (KeyError, TypeError, ValueError):
+            if attempt == 2:
+                raise
+
+
+def run_rubric_judge(
+    conv, runs, folder, *, prompt, model_name, base_url, cap, workers, ordering=False
+):
+    """Reproduce BEAM's separate llm_judge_score, including for event ordering.
+
+    Reference implementation: BEAM src/evaluation/compute_metrics.py @ b2da22e.
+    The auxiliary ordering metric is separate and is not included in this mean.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    cache = folder / "criteria"
+    cache.mkdir(exist_ok=True)
+    model = _make_model(folder, model_name, base_url, cap, 24000, resume=True, temperature=0.0)
+    inputs = {}
+    keys = {}
+    ordering_tasks = {}
+    for q in conv["questions"]:
+        if not q["rubric"]:
+            raise ValueError(f"Missing rubric for {q['id']}")
+        for label, run in runs.items():
+            record = json.loads((run / f"{q['id']}.json").read_text("utf8"))
+            if record["question"] != q["question"] or not record["reply"].strip():
+                raise ValueError(f"Invalid answer for {q['id']} in {label}")
+            if ordering and q["ability"] == "event_ordering":
+                ordering_tasks[label, q["id"]] = (q["rubric"], record["reply"])
+            ids = []
+            for item in q["rubric"]:
+                message = prompt.replace("<rubric_item>", item).replace(
+                    "<llm_response>", record["reply"]
+                )
+                key = _sha256_text(json.dumps(["criterion-v1", model_name, base_url, message]))
+                inputs[key] = message
+                ids.append(key)
+            keys[label, q["id"]] = ids
+
+    def grade(key):
+        path = cache / f"{key}.json"
+        if path.exists():
+            return json.loads(path.read_text("utf8"))["score"]
+        result = _grade_criterion(model, inputs[key])
+        write(path, result)
+        return result["score"]
+
+    def equivalent(ref, line):
+        messages = [
+            {
+                "role": "system",
+                "content": "Judge if both snippets describe the same fact or event. Respond YES or NO only.",
+            },
+            {"role": "user", "content": f"First snippet: {ref}\nSecond snippet: {line}"},
+        ]
+        key = _sha256_text(json.dumps(["alignment-v1", model_name, base_url, messages]))
+        path = cache / f"{key}.json"
+        if path.exists():
+            return json.loads(path.read_text("utf8"))["matched"]
+        answer = (model.chat(messages, []).content or "").strip().upper().rstrip(".")
+        if answer not in {"YES", "NO"}:
+            raise ValueError("Invalid event equivalence verdict")
+        write(path, {"matched": answer == "YES"})
+        return answer == "YES"
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        scores = dict(zip(inputs, pool.map(grade, inputs), strict=True))
+        alignments = {
+            task: pool.submit(_align_events, *task, equivalent)
+            for task in {(tuple(ref), reply) for ref, reply in ordering_tasks.values()}
+        }
+    results = {}
+    for label in runs:
+        rows = {}
+        for q in conv["questions"]:
+            ids = keys[label, q["id"]]
+            values = [scores[key] for key in ids]
+            rows[q["id"]] = {
+                "llm_judge_score": sum(values) / len(values),
+                "criteria": values,
+                "keys": ids,
+                "ability": q["ability"],
+            }
+            if (label, q["id"]) in ordering_tasks:
+                ref, reply = ordering_tasks[label, q["id"]]
+                rows[q["id"]]["ordering"] = alignments[tuple(ref), reply].result()
+        results[label] = {
+            "llm_judge_score": sum(row["llm_judge_score"] for row in rows.values()) / len(rows),
+            "n": len(rows),
+            "per_question": rows,
+        }
+    report = {
+        "protocol": "BEAM llm_judge_score",
+        "auxiliary_ordering": ordering,
+        "model": model_name,
+        "prompt_sha": _sha256_text(prompt),
+        "conversation_id": conv["conversation_id"],
+        "unique_criteria": len(inputs),
+        "cumulative_usage": dict(model.counts),
+        "results": results,
+    }
+    write(folder / "report.json", report)
+    return report
+
+
+def main():
+    """Rescore completed paired runs without touching any graph, query or answer."""
+    import argparse
+
+    from bench.beam.beam_eval import load_conversation
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("--run", type=Path, required=True, help="Paired output directory")
+    parser.add_argument("--prompts", type=Path, required=True, help="BEAM src/prompts.py")
+    parser.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
+    parser.add_argument("--base-url", default="https://www.moyu.cn/v1")
+    parser.add_argument(
+        "--cap", type=int, default=1_500_000, help="Per suite, including prior calls"
+    )
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument(
+        "--ordering", action="store_true", help="Also align event lines with additional LLM calls"
+    )
+    parser.add_argument(
+        "--partial", action="store_true", help="Grade only complete six-way pairs so far"
+    )
+    args = parser.parse_args()
+    prompt = _rubric_prompt(args.prompts)
+    manifests = sorted(args.run.glob("*/manifest.json"))
+    if not manifests:
+        parser.error("--run should contain suite directories with manifest.json files")
+    for manifest in manifests:
+        suite = manifest.parent
+        size, index = suite.name.split("_idx")
+        data = Path(__file__).with_name("data") / f"{size}-00000-of-00001.parquet"
+        conv = load_conversation(data, int(index))
+        if conv["conversation_id"] != json.loads(manifest.read_text("utf8"))["conversation"]:
+            raise ValueError("Conversation mismatch")
+        runs = {p.name: p for p in suite.glob("[A-F]_*") if p.is_dir()}
+        if len(runs) != 6:
+            raise ValueError(f"Expected all six arms in {suite}")
+        if args.partial:
+            conv["questions"] = [
+                q for q in conv["questions"] if (suite / "meta" / f"{q['id']}.json").exists()
+            ]
+            if not conv["questions"]:
+                continue
+        for q in conv["questions"]:
+            ordered = [
+                json.loads((runs[k] / f"{q['id']}.json").read_text("utf8")) for k in sorted(runs)
+            ]
+            for a, b in zip(ordered[::2], ordered[1::2], strict=True):
+                if not a.get("search_sha") or a["search_sha"] != b.get("search_sha"):
+                    raise ValueError(f"Unpaired search inputs for {suite.name}/{q['id']}")
+                for record in (a, b):
+                    digest = _sha256_text(json.dumps(record["reply"], ensure_ascii=False))
+                    if digest != record.get("reply_sha"):
+                        raise ValueError(f"Changed answer for {suite.name}/{q['id']}")
+        report = run_rubric_judge(
+            conv,
+            runs,
+            suite / "rubric_judge",
+            prompt=prompt,
+            model_name=args.model,
+            base_url=args.base_url,
+            cap=args.cap,
+            workers=args.workers,
+            ordering=args.ordering,
+        )
+        print(
+            suite.name,
+            len(conv["questions"]),
+            {label: round(row["llm_judge_score"], 4) for label, row in report["results"].items()},
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()

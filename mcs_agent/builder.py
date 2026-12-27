@@ -107,6 +107,7 @@ class AgentConfig:
     storage: str | None = None
     evidence_guidance: bool = False
     citation_memory: bool = True
+    checkpoint_mode: str = "final"
 
     @classmethod
     def from_file(cls, path: str) -> AgentConfig:
@@ -174,6 +175,7 @@ class AgentConfig:
             ),
             context_budget=data.get("context_budget"),
             max_turns=data.get("max_turns", 8),
+            checkpoint_mode=data.get("checkpoint_mode", "final"),
             summary_budget=data.get("summary_budget", 1000),
             system_prompt=data.get("system_prompt") or None,
         )
@@ -275,6 +277,7 @@ class AgentBuilder:
                 on_trace=cfg.on_trace,
                 answerer=cfg.answerer,
                 preference_provider=cfg.preference_provider,
+                checkpoint_mode=cfg.checkpoint_mode,
             )
             return agent
         except Exception:
@@ -333,6 +336,7 @@ def create_agent(
     on_trace: Callable[[ChatTrace], None] | None = None,
     answerer: Answerer | None = None,
     preference_provider: PreferenceProvider | None = None,
+    checkpoint_mode: str = "final",
 ) -> MemoryAgent:
     """Unified agent entry point. Existing files determine their storage layout."""
     if budget is not None and request_budget is not None and budget != request_budget:
@@ -382,5 +386,6 @@ def create_agent(
         on_trace=on_trace,
         answerer=answerer,
         preference_provider=preference_provider,
+        checkpoint_mode=checkpoint_mode,
     )
     return AgentBuilder(cfg).build()

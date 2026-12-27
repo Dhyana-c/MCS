@@ -39,7 +39,7 @@ from .ranking import (
     rerank_graph_sources,
 )
 from .revisions import Revisions
-from .rules import build_rules, list_rules, match_rules
+from .rules import DEFAULT_RULE_COSINE, build_rules, list_rules, match_rules
 from .summaries import (
     build_checkpoints,
     build_hub_summaries,
@@ -868,7 +868,8 @@ class Graph:
         universe=REALITY,
         max_items=6,
         max_bytes=1800,
-        min_cosine=0.42,
+        min_cosine=DEFAULT_RULE_COSINE,
+        on_match=None,
     ):
         """Retrieve applicable active standing user rules without an extra LLM call."""
         return match_rules(
@@ -878,6 +879,7 @@ class Graph:
             max_items=max_items,
             max_bytes=max_bytes,
             min_cosine=min_cosine,
+            on_match=on_match,
         )
 
     def frame_for(self, source_id):

@@ -261,7 +261,7 @@ class QueryState:
                 self.stage_ledger[key] = {
                     "key": key,
                     "doc_seq": seq_i,
-                    "doc": doc_name[:48],
+                    "doc": doc_name,
                     "time": t_val,
                     "kind": kind,
                     "refs": [ref],
@@ -338,6 +338,7 @@ class QueryState:
         }
         enriched: list[tuple[int, int, str, dict, int, bool, int]] = []
         doc_names: set[str] = set()
+        units_by_index = {}
         for idx, cp in enumerate(self.checkpoints):
             doc = str(cp.get("doc") or "")
             if doc:
@@ -346,7 +347,17 @@ class QueryState:
             seq = int(meta.get("doc_seq") or 0)
             cp_text = f"{cp.get('label') or ''} {cp.get('content') or ''}"
             score = len(terms(cp_text) & q_terms) if q_terms else 0
-            touched = doc in touched_docs or any(doc and td.startswith(doc) for td in touched_docs)
+            # A unit can carry a term that the short checkpoint label/digest omitted.
+            units = [
+                (len(terms(str(it["text"])) & q_terms), ui, it)
+                for ui, it in enumerate(cp.get("items") or [])
+                if isinstance(it, dict) and it.get("text") and it.get("sources")
+            ]
+            units.sort(key=lambda t: (-t[0], t[1]))
+            units_by_index[idx] = units
+            if units:
+                score = max(score, units[0][0])
+            touched = bool(doc and doc in touched_docs)
             enriched.append((0 if seq > 0 else 1, seq, doc, cp, score, touched, idx))
 
         # Sort by document sequence; remember whether the stage had a real doc_seq.
@@ -366,6 +377,7 @@ class QueryState:
         doc_rest.sort(key=lambda t: (t[5], t[4], -(t[1] if t[1] > 0 else t[6])), reverse=True)
         stratified = [*doc_best, *doc_rest]
 
+        navigation = mode in ("both", "nav_verify") and not finalizing
         if finalizing:
             all_small = len(doc_names) <= 8 and len(enriched) <= 60
             if all_small:
@@ -383,7 +395,7 @@ class QueryState:
                 candidates = enriched
                 per_cp = 0  # label-only map during search keeps token cost tiny
             elif len(doc_names) <= 16:
-                max_chars = 1800 if mode == "nav_verify" else 1400
+                max_chars = 1800 if navigation else 1400
                 candidates = doc_best
                 per_cp = 0  # one label per document across the whole history
             elif len(enriched) <= 8:
@@ -404,35 +416,39 @@ class QueryState:
             meta = self.catalog_map.get(doc) or {}
             stage = f"doc:{seq}" if seq > 0 else (doc[:40] or "doc")
             sources = cp.get("sources") or []
-            cp_items = cp.get("items") or []
-            src_handle = None
+            units = units_by_index[idx]
             content = ""
-            if cp_items:
-                # Rank structured semantic units by query overlap while keeping order,
-                # and link directly to the matched item's exact chunk ID.
-                scored_units = [
-                    (len(terms(str(it.get("text") or "")) & q_terms), ui, it)
-                    for ui, it in enumerate(cp_items)
-                    if isinstance(it, dict) and it.get("text")
-                ]
-                scored_units.sort(key=lambda t: (-t[0], t[1]))
-                best_unit = scored_units[0][2] if scored_units else None
-                if best_unit and best_unit.get("sources"):
-                    src_handle = self.codec.shorten(str(best_unit["sources"][0]))
-                if per_cp > 0:
-                    chosen_units: list[tuple[int, dict]] = []
-                    chars_used = 0
-                    for _sc, ui, it in scored_units:
-                        txt_u = " ".join(str(it["text"]).split())
-                        add_len = len(txt_u) + (2 if chosen_units else 0)
-                        if chosen_units and chars_used + add_len > per_cp:
-                            continue
-                        chosen_units.append((ui, it))
-                        chars_used += add_len
-                    chosen_units.sort(key=lambda pair: pair[0])
-                    content = "; ".join(" ".join(str(it["text"]).split()) for _, it in chosen_units)[:per_cp]
-            if src_handle is None and sources and isinstance(sources[0], str):
-                src_handle = self.codec.shorten(str(sources[0]))
+            handles = []
+            if units:
+                # Each excerpt carries its own complete set of chunk handles.
+                # A label-only preview links to the highest-ranked unit.
+                chosen = []
+                chars_used = 0
+                for _, ui, unit in units:
+                    text = " ".join(str(unit["text"]).split())
+                    if chosen and chars_used + len(text) + 2 > per_cp:
+                        continue
+                    ids = list(dict.fromkeys(
+                        self.codec.shorten(s) for s in unit["sources"]
+                        if isinstance(s, str) and s in sources
+                    ))
+                    if not ids:
+                        continue
+                    if not per_cp:
+                        handles = ids
+                        break
+                    if len(text) > per_cp:
+                        text = excerpt(text, q_terms, per_cp)
+                    chosen.append((ui, ids, text))
+                    chars_used += len(text) + 2
+                if len(chosen) == 1:
+                    _, handles, content = chosen[0]
+                elif chosen:
+                    content = " ".join(
+                        f"[{','.join(ids)}] {text}" for _, ids, text in sorted(chosen)
+                    )
+            if not content and not handles and sources and isinstance(sources[0], str):
+                handles = [self.codec.shorten(sources[0])]
             if not content and per_cp > 0:
                 raw_content = " ".join(str(cp.get("content") or "").split())
                 content = (
@@ -448,10 +464,12 @@ class QueryState:
                 item["summary"] = self.codec.compact_text(content)
             if meta.get("session_time") and meta.get("time_mode") != "unknown":
                 item["time"] = meta["session_time"]
-            if src_handle and (finalizing or per_cp > 0 or mode == "nav_verify"):
-                item["source"] = src_handle
+            if handles and (finalizing or per_cp > 0 or navigation):
+                item["source"] = handles[0]
+                if len(handles) > 1:
+                    item["also_read"] = handles[1:]
             size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
-            if packed and used + size > max_chars:
+            if used + size > min(max_chars, limit):
                 continue
             packed.append(((g, seq, doc, idx), item))
             used += size
@@ -460,9 +478,9 @@ class QueryState:
         packed.sort(key=lambda pair: pair[0])
         items = [pair[1] for pair in packed]
         note = (
-            "navigation index only: call read_source on relevant `source` handles (S...) "
-            "to verify details in original text before answering"
-            if mode == "nav_verify" and not finalizing
+            "Navigation only. Verify details with read_source on relevant source, also_read "
+            "and inline [S...] chunk handles. Digests do not count as reads."
+            if navigation
             else (
                 "episodic digests compiled directly from source document chunks "
                 "(originals override on conflicts, exact quotes, or attribution; "
@@ -1573,11 +1591,13 @@ def _run_focus(agent, question, budget):
                         if (recall_streak >= 2 or recall_calls >= 6) and "read_source" in agent.dispatch:
                             content += "\nStop paginating recall blindly: call read_source on the best seg:DOC.SEG or S... chunks already found (or narrow recall with query='<topic>')."
                         if (
-                            cp_mode == "nav_verify"
+                            cp_mode in ("both", "nav_verify")
                             and state.checkpoints
                             and "read_source" in agent.dispatch
                         ):
-                            content += "\nUse `derived_checkpoints` source handles (S...) as navigation leads only; call read_source on relevant originals before answering, because final synthesis sees verified originals only."
+                            content += "\nVerify precise claims with read_source on relevant checkpoint handles (S...)."
+                            if cp_mode == "nav_verify":
+                                content += " The final answerer will not see these digests."
                         if (
                             no_evidence_turns >= 4
                             and state.attention.sources

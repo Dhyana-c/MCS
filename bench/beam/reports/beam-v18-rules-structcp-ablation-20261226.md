@@ -1,5 +1,7 @@
 # BEAM v18 五路配对消融报告：长期规则索引、结构化摘要与精确溯源验证
 
+> **2026-12-27 复核。** 本页保留当时的原始记录。下文“官方”指本地二元批量诊断分。A/B 的 60 组中有 57 组检索用量或工具序列不同，不能将 +5.97 个百分点归因于规则，也不能把未触发规则的 A/B 一概视为同输入重复。用量包含续跑前的历史计数。新实验的输入校验、逐条评分和费用口径见[六组配对复测](beam-paired-20261227.md)。
+>
 > 日期：2026-12-26  
 > 评测脚本：[ablation.py](file:///d:/code/mcs/bench/beam/ablation.py)（已纳入 git 管理，显式要求 `MCS_API_KEY`，无聊天记录回退，使用 `dataclasses.replace` 保留 `preferences`）  
 > 原始结果：[summary.json](file:///d:/code/mcs/bench/beam/outputs/beam-v18-ablation/summary.json)  

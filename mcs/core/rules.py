@@ -15,6 +15,7 @@ Security boundaries:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -25,6 +26,7 @@ from mcs.core.request_budget import request_scope
 from mcs.stores.graph_store import REALITY, uid
 
 logger = logging.getLogger(__name__)
+DEFAULT_RULE_COSINE = 0.48
 
 RULE_CLASSIFY_PROMPT = (
     "You extract DURABLE STANDING USER RULES, formatting requirements, and long-term preferences "
@@ -128,16 +130,15 @@ def _candidate_facts(
         ):
             doc_seq_map[doc] = int(seq)
 
-    rows = store.rows(
+    rows = store.db.execute(
         """SELECT n.id, n.content, e.source, e.start, e.end, d.doc, d.body, l.pos, d.rowid
            FROM nodes n
            JOIN evidence e ON e.obj=n.id
            JOIN documents d ON d.id=e.source
            LEFT JOIN source_locations l ON l.source=d.id
            WHERE n.universe=? AND n.kind='fact' AND d.universe=?
-           ORDER BY COALESCE(l.pos, 0), d.rowid, n.id""",
-        universe,
-        universe,
+           ORDER BY COALESCE(l.pos, 0), d.rowid, e.start, n.id""",
+        (universe, universe),
     )
     seen_facts: set[str] = set()
     out: list[dict] = []
@@ -147,7 +148,9 @@ def _candidate_facts(
         if allowed_set is not None and sid not in allowed_set:
             continue
         text_body = body or ""
-        quote = text_body[int(estart or 0) : int(eend or len(text_body))]
+        if estart is None or eend is None or not 0 <= estart < eend <= len(text_body):
+            continue
+        quote = text_body[estart:eend]
         if source_filter is not None and not source_filter(text_body, quote, content or ""):
             continue
         if prefilter and not _RULE_CUE.search(content or ""):
@@ -158,25 +161,86 @@ def _candidate_facts(
                 "fact_id": fid,
                 "text": content,
                 "source": sid,
-                "quote": (quote or "")[:300],
+                "quote": quote[:300],
+                "quote_sha": hashlib.sha256(quote.encode()).hexdigest(),
+                "offset": estart,
                 "doc": doc or "",
                 "doc_seq": doc_seq_map.get(doc or "", 0),
                 "pos": int(pos) if pos is not None else 0,
                 "rowid": int(d_rowid or 0),
             }
         )
-        if len(out) >= max_facts:
-            break
+        if len(out) > max_facts:
+            raise ValueError(
+                "Rule candidate count exceeds max_facts; raise the limit before refreshing"
+            )
     out.sort(
         key=lambda r: (
             0 if r["doc_seq"] > 0 else 1,
             r["doc_seq"],
             r["pos"],
             r["rowid"],
+            r["offset"],
             r["fact_id"],
         )
     )
     return out
+
+
+def _cached_classifications(store, universe):
+    """Keep negative decisions as hashes only. Positive decisions live on the rule rows."""
+    cached = {}
+    for scope, meta_json, text, dirty in store.rows(
+        "SELECT scope,covers_json,content,dirty FROM summaries "
+        "WHERE universe=? AND scope IN ('rule','rule_cache') ORDER BY rowid",
+        universe,
+    ):
+        meta = json.loads(meta_json or "{}")
+        if scope == "rule_cache":
+            cached.update({key: [] for key in meta.get("negative", [])})
+        elif meta.get("input_sha") and not dirty and meta.get("trust") == "user_explicit":
+            cached.setdefault(meta["input_sha"], []).append(
+                {
+                    "trigger": meta["trigger"],
+                    "instruction": text,
+                    "subject": meta["subject"],
+                    "status": meta["initial_status"],
+                }
+            )
+    return cached
+
+
+def _classify(graph, batch):
+    payload = json.dumps(
+        {"facts": [{k: c[k] for k in ("fact_id", "text", "quote", "doc_seq")} for c in batch]},
+        ensure_ascii=False,
+    )
+    for attempt in range(2):
+        try:
+            with request_scope(graph.budget):
+                parsed = graph.writer.ask(RULE_CLASSIFY_PROMPT, payload)
+            if not isinstance(parsed.get("rules"), list):
+                raise ValueError("Expected rules list")
+            decisions = {c["fact_id"]: [] for c in batch}
+            for item in parsed["rules"]:
+                fid = item["fact_id"].strip()
+                trigger = item["trigger"].strip()[:160]
+                instruction = item["instruction"].strip()[:320]
+                status = item.get("status", "active").lower().strip()
+                if not trigger or not instruction or status not in ("active", "revoked"):
+                    raise ValueError("Invalid rule")
+                decisions[fid].append(
+                    {
+                        "trigger": trigger,
+                        "instruction": instruction,
+                        "status": status,
+                        "subject": str(item.get("subject") or "user").strip()[:40],
+                    }
+                )
+            return decisions
+        except Exception as exc:
+            if attempt:
+                raise RuntimeError("Rule classification failed; prior index preserved") from exc
 
 
 def build_rules(
@@ -204,107 +268,73 @@ def build_rules(
     if source_filter is None and trusted_sources is None:
         return {"skipped": True, "reason": "explicit source_filter or trusted_sources required"}
 
-    with graph.lock:
+    if batch_size <= 0 or max_facts <= 0:
+        raise ValueError("batch_size and max_facts must be positive")
+    if graph.writer.llm is None:
+        return {"skipped": True, "reason": "rule classification requires a writer"}
+    fp = _model_fingerprint(graph, model_fp)
+    with graph.lock, graph.store.lock:
+        store = graph.store
+        revision = (store.db.total_changes, store.rows("PRAGMA data_version")[0][0])
+        cached = _cached_classifications(store, universe) if fp else {}
         candidates = _candidate_facts(
-            graph.store,
+            store,
             universe,
             source_filter=source_filter,
             trusted_sources=trusted_sources,
             prefilter=prefilter,
             max_facts=max_facts,
         )
-    if not candidates:
-        with graph.lock, graph.store.write() as db:
-            db.execute("DELETE FROM summaries WHERE universe=? AND scope='rule'", (universe,))
-        return {"candidates": 0, "batches": 0, "saved": 0}
-
-    fp = _model_fingerprint(graph, model_fp)
-    by_fid = {c["fact_id"]: c for c in candidates}
-    extracted: list[dict] = []
-    batches = [candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)]
-
-    if graph.writer.llm:
-        for bi, batch in enumerate(batches):
-            payload = json.dumps(
-                {
-                    "facts": [
-                        {
-                            "fact_id": c["fact_id"],
-                            "text": c["text"],
-                            "quote": c["quote"],
-                            "doc_seq": c["doc_seq"],
-                        }
-                        for c in batch
-                    ]
-                },
-                ensure_ascii=False,
-            )
-            for _ in range(2):
-                try:
-                    with request_scope(graph.budget):
-                        parsed = graph.writer.ask(RULE_CLASSIFY_PROMPT, payload)
-                    if isinstance(parsed, dict) and isinstance(parsed.get("rules"), list):
-                        for item in parsed["rules"]:
-                            if not isinstance(item, dict):
-                                continue
-                            fid = str(item.get("fact_id") or "").strip()
-                            trigger = str(item.get("trigger") or "").strip()[:160]
-                            instruction = str(item.get("instruction") or "").strip()[:320]
-                            status = str(item.get("status") or "active").strip().lower()
-                            if status not in ("active", "revoked"):
-                                status = "active"
-                            if fid in by_fid and trigger and instruction:
-                                src = by_fid[fid]
-                                extracted.append(
-                                    {
-                                        "fact_id": fid,
-                                        "source": src["source"],
-                                        "doc": src["doc"],
-                                        "doc_seq": src["doc_seq"],
-                                        "pos": src["pos"],
-                                        "rowid": src["rowid"],
-                                        "subject": str(item.get("subject") or "user").strip()[:40],
-                                        "trigger": trigger,
-                                        "instruction": instruction,
-                                        "status": status,
-                                    }
-                                )
-                        break
-                except Exception as exc:
-                    logger.warning(
-                        "Rule classification failed for batch %d: %s",
-                        bi + 1,
-                        type(exc).__name__,
-                    )
-
+    # Revalidate trust every run, but pay for inference only on changed facts.
+    # Replay raw decisions in source order so deleting a revocation can restore a rule.
+    for c in candidates:
+        serialized = json.dumps([fp, RULE_CLASSIFY_PROMPT, c], sort_keys=True)
+        c["input_sha"] = hashlib.sha256(serialized.encode()).hexdigest()
+    pending = [c for c in candidates if c["input_sha"] not in cached]
+    for start in range(0, len(pending), batch_size):
+        batch = pending[start : start + batch_size]
+        decisions = _classify(graph, batch)
+        for c in batch:
+            cached[c["input_sha"]] = decisions[c["fact_id"]]
+    extracted = [
+        {**c, **decision, "initial_status": decision["status"]}
+        for c in candidates
+        for decision in cached[c["input_sha"]]
+    ]
     # Mark earlier rules as superseded/revoked only on explicit revocation or
     # when both trigger and instruction substantially overlap (allowing complementary
     # rules sharing the same trigger topic to coexist).
-    extracted.sort(
-        key=lambda r: (
-            0 if r["doc_seq"] > 0 else 1,
-            r["doc_seq"],
-            r["pos"],
-            r.get("rowid", 0),
-            r["fact_id"],
-        )
-    )
     kept: list[dict] = []
     for cur in extracted:
         cur_t = _terms(cur["trigger"])
         cur_i = _terms(cur["instruction"])
         for prev in kept:
-            if prev["status"] != "active":
+            if prev["status"] != "active" or prev["subject"] != cur["subject"]:
                 continue
             trig_sim = _jaccard(cur_t, _terms(prev["trigger"]))
             if cur["status"] == "revoked" and trig_sim >= 0.55:
                 prev["status"] = "revoked"
-            elif cur["status"] == "active" and trig_sim >= 0.70 and _jaccard(cur_i, _terms(prev["instruction"])) >= 0.55:
+            elif (
+                cur["status"] == "active"
+                and trig_sim >= 0.70
+                and _jaccard(cur_i, _terms(prev["instruction"])) >= 0.55
+            ):
                 prev["status"] = "superseded"
         kept.append(cur)
 
-    with graph.lock, graph.store.write() as db:
-        db.execute("DELETE FROM summaries WHERE universe=? AND scope='rule'", (universe,))
+    with graph.lock, store.write() as db:
+        if revision != (db.total_changes, store.rows("PRAGMA data_version")[0][0]):
+            raise RuntimeError("Graph changed during rule refresh; retry on the latest graph")
+        db.execute(
+            "DELETE FROM summaries WHERE universe=? AND scope IN ('rule','rule_cache')", (universe,)
+        )
+        negatives = [c["input_sha"] for c in candidates if not cached[c["input_sha"]]]
+        if negatives and fp:
+            db.execute(
+                "INSERT INTO summaries(id,universe,scope,level,label,content,covers_json,model_fp) "
+                "VALUES(?,?,'rule_cache',0,'','',?,?)",
+                (uid("RC"), universe, json.dumps({"negative": negatives}), fp),
+            )
         for r in kept:
             rid = uid("RL")
             covers_json = json.dumps(
@@ -317,6 +347,8 @@ def build_rules(
                     "subject": r["subject"],
                     "trigger": r["trigger"],
                     "status": r["status"],
+                    "initial_status": r["initial_status"],
+                    "input_sha": r["input_sha"],
                     "trust": "user_explicit",
                 },
                 ensure_ascii=False,
@@ -330,7 +362,8 @@ def build_rules(
     active_count = sum(1 for r in kept if r["status"] == "active")
     return {
         "candidates": len(candidates),
-        "batches": len(batches),
+        "batches": (len(pending) + batch_size - 1) // batch_size,
+        "reused": len(candidates) - len(pending),
         "saved": len(kept),
         "active": active_count,
     }
@@ -393,7 +426,8 @@ def match_rules(
     universe: str = REALITY,
     max_items: int = 6,
     max_bytes: int = 1800,
-    min_cosine: float = 0.48,
+    min_cosine: float = DEFAULT_RULE_COSINE,
+    on_match: Callable[[dict], None] | None = None,
 ) -> list[str]:
     """Retrieve applicable active standing user rules without an extra LLM call.
 
@@ -402,44 +436,68 @@ def match_rules(
     an independent UTF-8 byte budget.
     """
     rules = list_rules(graph.store, universe=universe, include_inactive=False)
-    if not rules or not (question or "").strip():
+    if max_items <= 0 or max_bytes <= 0 or not rules or not (question or "").strip():
         return []
     q_terms = _terms(question)
     cos_scores: list[float] = [0.0] * len(rules)
     encoder = getattr(getattr(graph, "index", None), "encoder", None)
     if encoder is not None:
         try:
-            texts = [question, *(f"{r['trigger']}. {r['instruction']}" for r in rules)]
-            vecs = graph.index.query_vectors(texts)
+            # Dynamic quantization can change scores depending on which other
+            # texts share the batch. Match the warm search path on cold lookup.
+            query = graph.index.query_vectors([question])
+            texts = [f"{r['trigger']}. {r['instruction']}" for r in rules]
+            vecs = graph.index.query_vectors(texts) if query is not None else None
             if vecs is not None and len(vecs) == len(texts):
-                qv = vecs[0]
-                for i, rv in enumerate(vecs[1:]):
-                    cos_scores[i] = float(qv @ rv)
+                for i, rv in enumerate(vecs):
+                    cos_scores[i] = float(query[0] @ rv)
         except Exception as exc:
             logger.warning("Rule vector scoring unavailable: %s", type(exc).__name__)
 
-    scored: list[tuple[float, dict]] = []
+    # Apply a relative floor only to dense-only hits. Related conditions can
+    # have multiple complementary instructions, so admit those as a group.
+    dense_floor = max(min_cosine, max(cos_scores) - 0.05)
+    admitted = {
+        (r["subject"], r["trigger"].casefold())
+        for r, cos in zip(rules, cos_scores, strict=True)
+        if cos >= dense_floor or q_terms & _terms(r["trigger"])
+    }
+    scored = []
     for i, r in enumerate(rules):
         trig_hits = len(q_terms & _terms(r["trigger"]))
         inst_hits = len(q_terms & _terms(r["instruction"]))
         cos = cos_scores[i]
-        # Admit a rule only when semantically relevant or matching its trigger.
-        if cos < min_cosine and trig_hits == 0:
+        if (r["subject"], r["trigger"].casefold()) not in admitted:
             continue
         score = cos + 0.20 * trig_hits + 0.08 * inst_hits
-        scored.append((score, r))
+        scored.append((score, r, cos, trig_hits, inst_hits))
     scored.sort(key=lambda pair: (-pair[0], -pair[1]["doc_seq"], -pair[1]["pos"]))
 
     out: list[str] = []
     used = 0
-    for _score, r in scored[:max_items]:
+    for score, r, cos, trig_hits, inst_hits in scored:
+        if len(out) >= max_items:
+            break
         fid_tag = r["fact_id"][:10] if r["fact_id"] else r["id"][:10]
         src_tag = r["source"][:10] if r["source"] else ""
         prov = f"rule:{fid_tag}" + (f"/{src_tag}" if src_tag else "")
         line = f"[{prov}] When '{r['trigger']}': {r['instruction']}"
         size = len(line.encode("utf-8")) + 1
-        if out and used + size > max_bytes:
-            break
+        if used + size > max_bytes:
+            continue
+        if on_match:
+            on_match(
+                dict(
+                    id=r["id"],
+                    fact_id=r["fact_id"],
+                    source=r["source"],
+                    score=score,
+                    cosine=cos,
+                    trigger_hits=trig_hits,
+                    instruction_hits=inst_hits,
+                    dense_floor=dense_floor,
+                )
+            )
         out.append(line)
         used += size
     return out

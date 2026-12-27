@@ -1,4 +1,4 @@
-"""Formal, reproducible BEAM ablation runner (v18: rules + structured checkpoints + nav_verify).
+"""Formal, reproducible BEAM ablation runner (paired rules, structured checkpoints and navigation).
 
 Security:
 - Requires explicit ``MCS_API_KEY`` environment variable; never reads transcripts or saves keys.
@@ -13,22 +13,24 @@ import collections
 import hashlib
 import json
 import os
-import shutil
+import re
 import sqlite3
 import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 from bench.beam.beam_eval import (
     BeamCappedModel,
+    _check_or_write_manifest,
     _healthcheck_meter,
     _usage_tokens,
     load_conversation,
 )
 from bench.beam.official_judge import run_official_judge
+from mcs.core.checkpoint import read, write
 from mcs.core.graph import Graph
 from mcs.core.request_budget import RequestBudget, request_scope
 from mcs_agent.answerer import (
@@ -51,16 +53,18 @@ def _is_trusted_user_turn(doc_body: str, quote: str, _fact: str) -> bool:
     """Dialogue-adapter trust boundary: allow only quotes located inside a User turn."""
     if not quote or not doc_body:
         return False
-    pos = doc_body.find(quote[:80])
-    if pos < 0:
-        pos = doc_body.lower().find(quote[:80].lower())
-    if pos < 0:
+    # Ambiguous repeated quotations and spans crossing speakers are untrusted.
+    pos = doc_body.find(quote)
+    if pos < 0 or doc_body.find(quote, pos + 1) >= 0:
         return False
-    # Inspect the nearest preceding turn speaker marker.
-    prefix = doc_body[: pos + 1]
-    last_user = max(prefix.rfind("User:"), prefix.rfind("] User:"))
-    last_asst = max(prefix.rfind("Assistant:"), prefix.rfind("] Assistant:"))
-    return last_user >= 0 and last_user > last_asst
+    marker = re.compile(r"(?m)^(?:\[Time Anchor: [^\n]*?\] )?\[Turn \d+\] (\w+):")
+    turns = list(marker.finditer(doc_body))
+    return any(
+        turn[1] == "User"
+        and turn.start() <= pos
+        and pos + len(quote) <= (turns[i + 1].start() if i + 1 < len(turns) else len(doc_body))
+        for i, turn in enumerate(turns)
+    )
 
 
 def _strip_checkpoints(context: str) -> str:
@@ -77,6 +81,122 @@ def _strip_checkpoints(context: str) -> str:
             separators=(",", ":"),
         )
     return context
+
+
+def _fingerprint(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _source_sha(db: Path) -> str:
+    # Include any committed WAL pages. The benchmark source must be quiescent.
+    digest = hashlib.sha256()
+    for path in (db, db.with_name(db.name + "-wal")):
+        if path != db and not path.exists():
+            continue
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _code_sha() -> str:
+    files = [Path(__file__), Path(__file__).with_name("beam_eval.py")]
+    for folder in ("mcs", "mcs_agent"):
+        files.extend(sorted((ROOT / folder).rglob("*.py")))
+    return _fingerprint(
+        [(str(p.relative_to(ROOT)), hashlib.sha256(p.read_bytes()).hexdigest()) for p in files]
+    )
+
+
+def _usage_snapshot(folder):
+    stages = (
+        "layer_flat_usage",
+        "layer_struct_usage",
+        "search_usage",
+        "ans_usage",
+        "official_judge",
+    )
+    rows = {}
+    for stage in stages:
+        path = folder / stage / "usage.json"
+        counts = read(path) if path.exists() else {}
+        rows[stage] = {
+            "charged": counts.get("charged", 0),
+            "reported": sum(v for k, v in counts.items() if k.endswith(("_input", "_output"))),
+        }
+    return rows
+
+
+def _cached(path):
+    try:
+        obj = read(path)
+        return obj if isinstance(obj, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _run_group(folder, q, arms, identity, capture, generate, *, repeat_control=False):
+    """Commit search input first. A partial resume never pairs two different searches."""
+    name = "-".join(a[0] for a in arms)
+    path = folder / "inputs" / name / f"{q['id']}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = _fingerprint([identity, q["id"], q["question"], name])
+    saved = _cached(path)
+    if (
+        saved.get("key") != key
+        or not saved.get("snapshot")
+        or saved.get("search_sha") != _fingerprint(saved["snapshot"])
+    ):
+        payload, trace = capture()
+        if payload.question != q["question"]:
+            raise ValueError("Captured search input belongs to another question")
+        snapshot = {"payload": asdict(payload), "trace": trace}
+        saved = {"key": key, "snapshot": snapshot, "search_sha": _fingerprint(snapshot)}
+        write(path, saved)
+    raw = saved["snapshot"]["payload"]
+    trace = saved["snapshot"]["trace"]
+    payload = AnswerInput(**{**raw, "preferences": tuple(raw["preferences"])})
+    records = {}
+    for arm in arms:
+        current = replace(payload, preferences=()) if arm in ("A_base", "C_struct_cp") else payload
+        if arm == "E_exact_nav_verify":
+            current = replace(current, context=_strip_checkpoints(current.context))
+        messages = build_answer_messages(current)
+        msg_sha = _fingerprint(messages)
+        signature = _fingerprint([key, saved["search_sha"], msg_sha, arm, repeat_control])
+        target = folder / arm / path.name
+        first = next(iter(records.values()), None)
+        if first and not repeat_control and msg_sha == first["messages_sha"]:
+            record = {**first, "reused_from": arms[0], "signature": signature}
+        else:
+            record = _cached(target)
+            if (
+                record.get("signature") == signature
+                and record.get("reply")
+                and record.get("reply_sha") == _fingerprint(record["reply"])
+            ):
+                records[arm] = record
+                continue
+            result = generate(messages)
+            if not result["reply"].strip():
+                raise RuntimeError(f"Empty answer for {arm}/{q['id']}")
+            record = {
+                "id": q["id"],
+                "ability": q["ability"],
+                "question": q["question"],
+                "search_sha": saved["search_sha"],
+                "messages_sha": msg_sha,
+                "signature": signature,
+                "search_tokens": trace["tokens"],
+                "tools": trace["tools"],
+                "preferences_count": len(current.preferences),
+                "reply_sha": _fingerprint(result["reply"]),
+                **result,
+            }
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write(target, record)
+        records[arm] = record
+    return records
 
 
 def _mk_model(
@@ -129,16 +249,24 @@ def _prepare_derived_layers(
     cap: int,
 ) -> dict:
     dst_db.parent.mkdir(parents=True, exist_ok=True)
-    if not dst_db.exists():
-        shutil.copy2(src_db, dst_db)
+    # Recreate incomplete copies from the same immutable input on resume.
     # Per-DB sidecar metadata prevents flat_rules.db and struct_rules.db from aliasing.
     meta_file = dst_db.with_suffix(".derived.json")
-    if meta_file.exists():
+    if meta_file.exists() and dst_db.exists():
         cached = json.loads(meta_file.read_text("utf-8"))
         if cached.get("summaries_sha") == _summaries_sha(dst_db) and (
             not rebuild_checkpoints or int(cached.get("checkpoint_items") or 0) > 0
         ):
             return cached
+    source = sqlite3.connect(src_db.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        dest = sqlite3.connect(dst_db)
+        try:
+            source.backup(dest)
+        finally:
+            dest.close()
+    finally:
+        source.close()
     lm = _mk_model(
         usage_dir,
         model=model_name,
@@ -172,14 +300,12 @@ def _prepare_derived_layers(
             info["checkpoint_count"] = len(cps)
             info["checkpoint_items"] = sum(len(c.get("items") or []) for c in cps)
             if info["checkpoint_items"] == 0:
-                raise RuntimeError(
-                    f"Structured checkpoint rebuild produced 0 items in {dst_db}"
-                )
+                raise RuntimeError(f"Structured checkpoint rebuild produced 0 items in {dst_db}")
         info["usage"] = dict(lm.counts)
     finally:
         g.shutdown()
     info["summaries_sha"] = _summaries_sha(dst_db)
-    meta_file.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    write(meta_file, info)
     return info
 
 
@@ -197,41 +323,60 @@ def run_suite(
     search_cap: int = 12_000_000,
     ans_cap: int = 5_000_000,
     judge_cap: int = 3_500_000,
+    repeat_control: bool = False,
+    existing_layers: Path | None = None,
+    max_questions: int | None = None,
 ) -> dict:
     conv = load_conversation(parquet, conv_index)
     out_dir.mkdir(parents=True, exist_ok=True)
     meter = _healthcheck_meter()
 
-    # Copy 1: existing flat checkpoints + new derived standing rules (for A_base, B_rules).
-    flat_db = out_dir / "dbs" / "flat_rules.db"
-    flat_info = _prepare_derived_layers(
-        flat_src_db,
-        flat_db,
-        model_name=model_name,
-        base_url=base_url,
-        meter=meter,
-        usage_dir=out_dir / "layer_flat_usage",
-        rebuild_checkpoints=False,
-        build_rules=True,
-        cap=layer_cap,
-    )
-    print(f"[v18 {suite_name}] flat+rules ready: {flat_info}", flush=True)
+    before = _usage_snapshot(out_dir)
+    manifest = {
+        "schema": 2,
+        "suite": suite_name,
+        "conversation": conv["conversation_id"],
+        "questions_sha": _fingerprint(conv["questions"]),
+        "code_sha": _code_sha(),
+        "source_sha": _source_sha(flat_src_db)
+        if existing_layers is None
+        else {k: _source_sha(existing_layers / f"{k}_rules.db") for k in ("flat", "struct")},
+        "model": model_name,
+        "endpoint_sha": _fingerprint(base_url),
+        "embedding": meter.fingerprint,
+        "repeat_control": repeat_control,
+    }
+    manifest_path = out_dir / "manifest.json"
+    if not manifest_path.exists() and any(out_dir.iterdir()):
+        raise ValueError("Legacy output directory without manifest. Select a fresh --out.")
+    _check_or_write_manifest(manifest_path, manifest, resume=True)
+    if max_questions:
+        conv["questions"] = conv["questions"][:max_questions]
 
-    # Copy 2: structured items[].sources checkpoints + standing rules (for C, D, E).
-    struct_db = out_dir / "dbs" / "struct_rules.db"
-    struct_info = _prepare_derived_layers(
-        flat_db,
-        struct_db,
-        model_name=model_name,
-        base_url=base_url,
-        meter=meter,
-        usage_dir=out_dir / "layer_struct_usage",
-        rebuild_checkpoints=True,
-        build_rules=False,
-        cap=layer_cap,
-    )
-    print(f"[v18 {suite_name}] struct+rules ready: {struct_info}", flush=True)
+    def prepare(name, source_db):
+        if existing_layers:
+            db = existing_layers / f"{name}_rules.db"
+            info = read(db.with_suffix(".derived.json"))
+            if info["summaries_sha"] != _summaries_sha(db):
+                raise ValueError(f"Derived layer mismatch: {db}")
+            return db, {**info, "reused": True}
+        db = out_dir / "dbs" / f"{name}_rules.db"
+        info = _prepare_derived_layers(
+            source_db,
+            db,
+            model_name=model_name,
+            base_url=base_url,
+            meter=meter,
+            usage_dir=out_dir / f"layer_{name}_usage",
+            rebuild_checkpoints=name == "struct",
+            build_rules=name == "flat",
+            cap=layer_cap,
+        )
+        return db, info
 
+    flat_db, flat_info = prepare("flat", flat_src_db)
+    struct_db, struct_info = prepare("struct", flat_db)
+    identity = _fingerprint([manifest, flat_info["summaries_sha"], struct_info["summaries_sha"]])
     # Pre-flight assertion: structured DB must contain real items and differ from flat DB.
     if _summaries_sha(flat_db) == _summaries_sha(struct_db):
         raise RuntimeError(f"[{suite_name}] struct_rules.db identical to flat_rules.db")
@@ -242,23 +387,38 @@ def run_suite(
     ans_budget = RequestBudget(window=80000, strict=False, output=16384)
     tools = ToolsetConfig(enabled=list(DEFAULT_NATIVE_READ_TOOLS))
     search_model = _mk_model(
-        out_dir / "search_usage", model=model_name, base_url=base_url, thinking="disabled", cap=search_cap, window=50000
+        out_dir / "search_usage",
+        model=model_name,
+        base_url=base_url,
+        thinking="disabled",
+        cap=search_cap,
+        window=50000,
     )
     ans_model = _mk_model(
-        out_dir / "ans_usage", model=model_name, base_url=base_url, thinking="enabled", cap=ans_cap, window=80000, output=16384
+        out_dir / "ans_usage",
+        model=model_name,
+        base_url=base_url,
+        thinking="enabled",
+        cap=ans_cap,
+        window=80000,
+        output=16384,
     )
 
-    arms = ("A_base", "B_rules", "C_struct_cp", "D_both", "E_exact_nav_verify")
+    groups = (
+        ("A/B", ("A_base", "B_rules"), flat_db, "final"),
+        ("C/D", ("C_struct_cp", "D_both"), struct_db, "final"),
+        ("E/F", ("E_exact_nav_verify", "F_nav_final"), struct_db, "both"),
+    )
+    arms = [arm for _, pair, _, _ in groups for arm in pair]
     for arm in (*arms, "meta"):
         (out_dir / arm).mkdir(parents=True, exist_ok=True)
 
     def run_q(q: dict) -> dict:
         qid = q["id"]
         meta_f = out_dir / "meta" / f"{qid}.json"
-        if meta_f.exists() and all((out_dir / a / f"{qid}.json").exists() for a in arms):
-            return json.loads(meta_f.read_text("utf-8"))
 
-        def search_capture(db_path: Path, *, mode: str, with_prefs: bool):
+        def search_capture(db_path: Path, mode: str):
+            matches = []
             captured: dict = {}
 
             def cap_ans(payload: AnswerInput):
@@ -266,10 +426,12 @@ def run_suite(
                 return AnswerResult(text="[captured]", trace=None)
 
             cap_ans.manages_budget = True
-            g = Graph(str(db_path), readonly=True, embedding=meter, budget=budget, citation_memory=False)
+            g = Graph(
+                str(db_path), readonly=True, embedding=meter, budget=budget, citation_memory=False
+            )
             traces = []
             try:
-                pref_fn = GraphPreferenceProvider(g) if with_prefs else None
+                pref_fn = GraphPreferenceProvider(g, on_match=matches.append)
                 agent = MemoryAgent(
                     g,
                     search_model,
@@ -286,85 +448,57 @@ def run_suite(
                 g.shutdown()
             tr = traces[0]
             s_tok = sum(_usage_tokens(c.token_usage) for c in tr.llm_calls)
-            return captured["payload"], s_tok, [t.tool_name for t in tr.tool_calls]
+            if tr.termination == "error" or any(
+                e.kind == "preference_failed" for e in tr.context_events
+            ):
+                raise RuntimeError(f"Search or preference lookup failed for {qid}")
+            return captured["payload"], {
+                "tokens": s_tok,
+                "tools": [t.tool_name for t in tr.tool_calls],
+                "calls": [asdict(t) for t in tr.tool_calls],
+                "source_flow": tr.source_flow,
+                "observations": tr.observations,
+                "matches": matches,
+            }
 
-        def answer(arm: str, payload: AnswerInput, s_tok: int, tool_list: list[str]) -> dict:
-            out_f = out_dir / arm / f"{qid}.json"
-            if out_f.exists():
-                return json.loads(out_f.read_text("utf-8"))
-            msgs = build_answer_messages(payload)
+        def answer(msgs):
             with request_scope(ans_budget):
                 resp = bounded_chat(ans_model, msgs, [], ans_budget)
-            rec = {
-                "id": qid,
-                "ability": q["ability"],
-                "question": q["question"],
+            return {
                 "reply": (resp.content or "").strip(),
                 "tokens": _usage_tokens(resp.trace.token_usage) if resp.trace else 0,
-                "reasoning_tokens": int(getattr(resp.trace.token_usage, "reasoning_tokens", 0) or 0) if resp.trace else 0,
-                "search_tokens": s_tok,
-                "preferences_count": len(payload.preferences),
-                "tools": tool_list,
+                "reasoning_tokens": int(getattr(resp.trace.token_usage, "reasoning_tokens", 0) or 0)
+                if resp.trace
+                else 0,
             }
-            out_f.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
-            return rec
 
         t0 = time.monotonic()
-        # Shared search 1 (flat DB, mode='final', with_prefs=True): A drops prefs, B keeps prefs.
-        a_exists = (out_dir / "A_base" / f"{qid}.json").exists()
-        b_exists = (out_dir / "B_rules" / f"{qid}.json").exists()
-        if a_exists and b_exists:
-            rec_a = json.loads((out_dir / "A_base" / f"{qid}.json").read_text("utf-8"))
-            rec_b = json.loads((out_dir / "B_rules" / f"{qid}.json").read_text("utf-8"))
-            tok_ab = int(rec_a.get("search_tokens") or 0)
-            tl_ab = list(rec_a.get("tools") or [])
-            prefs_matched = int(rec_b.get("preferences_count") or 0)
-        else:
-            p_ab, tok_ab, tl_ab = search_capture(flat_db, mode="final", with_prefs=True)
-            p_a = replace(p_ab, preferences=())
-            rec_a = answer("A_base", p_a, tok_ab, tl_ab)
-            rec_b = answer("B_rules", p_ab, tok_ab, tl_ab)
-            prefs_matched = len(p_ab.preferences)
-
-        # Shared search 2 (struct DB, mode='final', with_prefs=True): C drops prefs, D keeps prefs.
-        c_exists = (out_dir / "C_struct_cp" / f"{qid}.json").exists()
-        d_exists = (out_dir / "D_both" / f"{qid}.json").exists()
-        if c_exists and d_exists:
-            rec_c = json.loads((out_dir / "C_struct_cp" / f"{qid}.json").read_text("utf-8"))
-            rec_d = json.loads((out_dir / "D_both" / f"{qid}.json").read_text("utf-8"))
-            tok_cd = int(rec_c.get("search_tokens") or 0)
-        else:
-            p_cd, tok_cd, tl_cd = search_capture(struct_db, mode="final", with_prefs=True)
-            p_c = replace(p_cd, preferences=())
-            rec_c = answer("C_struct_cp", p_c, tok_cd, tl_cd)
-            rec_d = answer("D_both", p_cd, tok_cd, tl_cd)
-
-        # Search 3 (struct DB, exact-source nav_verify + rules).
-        e_exists = (out_dir / "E_exact_nav_verify" / f"{qid}.json").exists()
-        if e_exists:
-            rec_e = json.loads((out_dir / "E_exact_nav_verify" / f"{qid}.json").read_text("utf-8"))
-            tok_e = int(rec_e.get("search_tokens") or 0)
-        else:
-            p_e, tok_e, tl_e = search_capture(struct_db, mode="nav_verify", with_prefs=True)
-            rec_e = answer("E_exact_nav_verify", p_e, tok_e, tl_e)
-
+        records = {}
+        for _, pair, db, mode in groups:
+            records.update(
+                _run_group(
+                    out_dir,
+                    q,
+                    pair,
+                    [identity, mode],
+                    lambda db=db, mode=mode: search_capture(db, mode),
+                    answer,
+                    repeat_control=repeat_control,
+                )
+            )
         meta = {
             "id": qid,
             "ability": q["ability"],
             "seconds": round(time.monotonic() - t0, 1),
-            "prefs_matched": prefs_matched,
-            "search_tokens": {"A/B": tok_ab, "C/D": tok_cd, "E": tok_e},
-            "ans_tokens": {
-                "A": rec_a["tokens"], "B": rec_b["tokens"], "C": rec_c["tokens"],
-                "D": rec_d["tokens"], "E": rec_e["tokens"],
-            },
-            "tools": dict(collections.Counter(tl_ab)),
+            "prefs_matched": records["B_rules"]["preferences_count"],
+            "search_tokens": {k: records[pair[0]]["search_tokens"] for k, pair, _, _ in groups},
+            "ans_tokens": {a[0]: records[a]["tokens"] for a in arms},
+            "reused": [a for a in arms if "reused_from" in records[a]],
+            "tools": dict(collections.Counter(records["A_base"]["tools"])),
         }
-        meta_f.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        write(meta_f, meta)
         print(
-            f"[v18 {suite_name}] {qid} ({q['ability']}) prefs={meta['prefs_matched']} "
-            f"tok(AB/CD/E)={tok_ab}/{tok_cd}/{tok_e} dt={meta['seconds']}s",
-            flush=True,
+            f"[{suite_name}] {qid} prefs={meta['prefs_matched']} dt={meta['seconds']}s", flush=True
         )
         return meta
 
@@ -384,34 +518,55 @@ def run_suite(
         seed=42,
         resume=True,
     )
+    after = _usage_snapshot(out_dir)
     summary = {
         "suite": suite_name,
+        "usage": {
+            "before": before,
+            "cumulative": after,
+            "this_invocation": {
+                k: {m: n - before[k][m] for m, n in row.items()} for k, row in after.items()
+            },
+        },
+        "identical_answers_reused": sum(len(m["reused"]) for m in metas),
         "layers": {"flat": flat_info, "struct": struct_info},
         "efficiency": {
             "n": len(metas),
             "prefs_triggered_qs": sum(1 for m in metas if m["prefs_matched"] > 0),
             "avg_search_tokens": {
                 k: round(statistics.mean(m["search_tokens"][k] for m in metas), 1)
-                for k in ("A/B", "C/D", "E")
+                for k, _, _, _ in groups
             },
             "avg_total_tokens": {
-                "A_base": round(statistics.mean(m["search_tokens"]["A/B"] + m["ans_tokens"]["A"] for m in metas), 1),
-                "B_rules": round(statistics.mean(m["search_tokens"]["A/B"] + m["ans_tokens"]["B"] for m in metas), 1),
-                "C_struct_cp": round(statistics.mean(m["search_tokens"]["C/D"] + m["ans_tokens"]["C"] for m in metas), 1),
-                "D_both": round(statistics.mean(m["search_tokens"]["C/D"] + m["ans_tokens"]["D"] for m in metas), 1),
-                "E_exact_nav_verify": round(statistics.mean(m["search_tokens"]["E"] + m["ans_tokens"]["E"] for m in metas), 1),
+                a: round(
+                    statistics.mean(m["search_tokens"][k] + m["ans_tokens"][a[0]] for m in metas), 1
+                )
+                for k, pair, _, _ in groups
+                for a in pair
             },
         },
-        "official": j_rep["summary"],
+        "protocol": j_rep["protocol"],
+        "diagnostic": j_rep["summary"],
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"=== [v18 {suite_name}] ===", {k: v["official_score"] for k, v in j_rep["summary"].items()}, flush=True)
+    write(out_dir / "summary.json", summary)
+    print(
+        f"=== [paired {suite_name}] ===",
+        {k: v["official_score"] for k, v in j_rep["summary"].items()},
+        flush=True,
+    )
     return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=BEAM_OUT / "beam-v18-ablation")
+    parser.add_argument("--out", type=Path, default=BEAM_OUT / "beam-paired-ablation")
+    parser.add_argument(
+        "--reuse-layers", type=Path, help="Read verified per-suite DBs from a previous run"
+    )
+    parser.add_argument(
+        "--repeat-control", action="store_true", help="Resample identical answer inputs"
+    )
+    parser.add_argument("--max-questions", type=int, help="Smoke-test a prefix of each suite")
     parser.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
     parser.add_argument("--base-url", default="https://www.moyu.cn/v1")
     parser.add_argument("--workers", type=int, default=6)
@@ -421,9 +576,24 @@ def main() -> None:
         raise SystemExit("MCS_API_KEY environment variable is required")
 
     specs = [
-        ("100K_idx17", DATA_DIR / "100K-00000-of-00001.parquet", 17, BEAM_OUT / "beam-100k-v14-checkpoints/idx17/graph.db"),
-        ("500K_idx0", DATA_DIR / "500K-00000-of-00001.parquet", 0, BEAM_OUT / "beam-500k-v15-idx0/graph.db"),
-        ("1M_idx0", DATA_DIR / "1M-00000-of-00001.parquet", 0, BEAM_OUT / "beam-1m-v15-idx0/graph.db"),
+        (
+            "100K_idx17",
+            DATA_DIR / "100K-00000-of-00001.parquet",
+            17,
+            BEAM_OUT / "beam-100k-v14-checkpoints/idx17/graph.db",
+        ),
+        (
+            "500K_idx0",
+            DATA_DIR / "500K-00000-of-00001.parquet",
+            0,
+            BEAM_OUT / "beam-500k-v15-idx0/graph.db",
+        ),
+        (
+            "1M_idx0",
+            DATA_DIR / "1M-00000-of-00001.parquet",
+            0,
+            BEAM_OUT / "beam-1m-v15-idx0/graph.db",
+        ),
     ]
     results = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -438,6 +608,9 @@ def main() -> None:
                 model_name=args.model,
                 base_url=args.base_url,
                 workers=args.workers,
+                repeat_control=args.repeat_control,
+                max_questions=args.max_questions,
+                existing_layers=args.reuse_layers / name / "dbs" if args.reuse_layers else None,
             ): name
             for name, pq, idx, src_db in specs
         }
@@ -446,10 +619,10 @@ def main() -> None:
             results[k] = fut.result()
 
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "summary.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("=== v18 ABLATION COMPLETE ===", flush=True)
+    write(args.out / "summary.json", results)
+    print("=== PAIRED DIAGNOSTIC COMPLETE ===", flush=True)
     for k, v in results.items():
-        print(k, {a: s["official_score"] for a, s in v["official"].items()}, flush=True)
+        print(k, {a: s["official_score"] for a, s in v["diagnostic"].items()}, flush=True)
 
 
 if __name__ == "__main__":
