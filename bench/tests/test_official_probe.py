@@ -100,5 +100,11 @@ def test_retrieval_lists_preserves_document_pages_and_upgrades_contained_spans()
         assert len(excerpts[0]["text"]) == 4000
         assert excerpts[1]["text"] == full_doc[4000:]
         assert {c["source"] for c in chunks} == {s[0] for s in sibs}
+        tail_words = " ".join(full_doc[4000:].split()[:6])
+        ranked_ex, ranked_ch = retrieval_lists(
+            graph, SimpleNamespace(observations=obs), query=tail_words
+        )
+        assert ranked_ex[0]["text"] == full_doc[4000:]
+        assert len(ranked_ch) == len(chunks)
     finally:
         graph.shutdown()
