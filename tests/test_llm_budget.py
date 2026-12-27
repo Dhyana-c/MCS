@@ -73,8 +73,8 @@ def test_request_timeout_defaults_and_env_override(monkeypatch):
 
 
 def test_clients_are_built_with_the_explicit_timeout(monkeypatch):
-    import anthropic
-    import openai
+    import sys
+    from types import SimpleNamespace
 
     seen = {}
 
@@ -86,8 +86,8 @@ def test_clients_are_built_with_the_explicit_timeout(monkeypatch):
         def __init__(self, **kwargs):
             seen["anthropic"] = kwargs
 
-    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
-    monkeypatch.setattr(anthropic, "Anthropic", FakeAnthropic)
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=FakeAnthropic))
     OpenAIAgentLLM("model", api_key="key", timeout=42)._get_client()
     AnthropicAgentLLM("model", api_key="key", timeout=42)._get_client()
     assert seen["openai"]["timeout"] == 42.0
