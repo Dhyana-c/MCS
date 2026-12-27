@@ -1,5 +1,55 @@
 # LoCoMo 对话记忆评测
 
+## 原始 LoCoMo-10 的盲评
+
+`native_eval`、`eval_existing_graph` 和 `full_context_eval` 读取
+[`locomo10.json`](https://github.com/snap-research/locomo/blob/main/data/locomo10.json)。
+10 段对话共有 1,986 题，其中第 1–4 类共 1,540 题，第 5 类有 446 道对抗题。
+下文的 1,922 题属于另一份 V2 数据。
+
+### 生成答案
+
+三个入口默认保留原始回答。仅在需要单独研究表达格式时使用
+`--answer-format postprocess`，它会多调用一次模型。示例使用现有图库，目录名与会话 ID 对应。
+只有建图采用时间戳发言行时才加 `--turn-lines`。额度按实际用量设置，示例中的上限按单个会话计算。
+
+```powershell
+python -m bench.locomo.eval_existing_graph outputs/state/conv-30 --sample conv-30 --source-db graphs/conv-30/graph.db --turn-lines --metacognition-mode state --exclude-adversarial --count 1540 --cap 15000000
+```
+
+`--count` 是单个会话的上限。抽样会按类别轮流取题。全量实验应对每个会话使用同一代码、模型和配置，
+分别写到 `outputs/state/<sample_id>`。复现实验使用新目录，断点续跑使用原命令加 `--resume`。
+不要直接复用旧版本的 off 组作为新版本的消融对照。
+
+### 评分与复核
+
+先离线验证。以下命令假设已设置裁判的模型名和服务地址。实际评分时移除 `--validate-only`，
+并为评分进程设置对应服务的 `MCS_API_KEY`。不要把密钥写入命令行或报告。
+
+```powershell
+python -m bench.locomo.judge_eval outputs/judge --all-conversations --run state=outputs/state --model $env:JUDGE_MODEL --base-url $env:JUDGE_URL --cap 5000000 --validate-only
+```
+
+- `--all-conversations` 逐会话检查数据集中的全部非对抗题，按题目汇总。原始题号跨会话会重复，报告使用
+  `sample_id/题号`。可重复传入 `--run 标签=根目录`。全量模式拒绝异版本对照和同名裁判模型，
+  服务端模型别名和底层家族仍需实验者核实。
+- 单会话用 `--sample conv-30 --run state=outputs/state/conv-30`，默认按该目录的 `config.json`
+  检查题号。用 `--all-non-adversarial` 要求该会话的全部非对抗题，`--require-independent`
+  要求不同模型名。仅历史诊断可用 `--allow-mixed-code`，报告记录版本差异。
+- 默认协议 `mcs-strict` 为项目自定义语义评分。只有完整正确计 1 分。盲评和
+  [原始 F1 规则](https://github.com/snap-research/locomo/blob/main/task_eval/evaluation.py)
+  使用相同的 `--field raw_reply`。选择 `--field reply` 可评估插件后的答案。以前报告中的
+  F1 可能来自插件短答，不能直接和新报告中的原始答案 F1 比较。
+- 复用外部二分类裁判时用 `--judge-template path/to/template.json`。JSON 中可选 `system`，
+  必填 `user`，后者必须包含 `{question}`、`{gold_answer}`、`{candidate_answer}`。
+  每题一次独立判定，返回 `{"label":"CORRECT"}` 或 `{"label":"WRONG"}`，只支持非对抗题。
+  报告会记录模板摘要。比较其他项目时同时核对裁判、模板、投票次数、答题模型和题目范围。
+- 评分中断后重新执行相同命令即可。成功项从 `verdicts/` 读取，失败项重新判分。
+  `--cap` 是输出目录累计额度，续跑可提高。核对 `progress.json` 已完成后再使用
+  `report.json`。更换数据、模型、答案、评分代码或模板须使用新目录。
+
+## V2 数据与旧版双轨评测
+
 > LoCoMo（ACL 2024, arXiv:2402.17753）面向**长期对话记忆**的评测基准。10 个虚构人物对
 > 的多轮对话（272 会话 / 5882 轮 / ~182K token）+ 1922 道 QA，覆盖 5 类能力。设计依据见
 > `openspec/changes/conversational-memory-bench/`（proposal / design / specs）。

@@ -85,6 +85,97 @@ def test_binary_diagnostic_rejects_half_credit():
         score_nuggets([0.5], 1)
 
 
+@pytest.fixture
+def beam_case(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bench.beam import official_judge as judge
+    from mcs.core.checkpoint import write
+
+    q = dict(id="q-00", ability="recall", question="Which?", rubric=["Correct color"])
+    record = dict(id="q-00", ability="recall", question="Which?", reply="Green")
+    write(tmp_path / "q-00.json", record)
+    model = SimpleNamespace(counts={}, chat=lambda *_: SimpleNamespace(content='{"score":1}'))
+    monkeypatch.setattr(judge, "_make_model", lambda *a, **kw: model)
+    conv = dict(conversation_id="c", questions=[q])
+
+    def run(diagnostic=False):
+        args = (conv, {"arm": tmp_path}, tmp_path / "judge")
+        if diagnostic:
+            return judge.run_official_judge(*args, workers=1)
+        return judge.run_rubric_judge(
+            *args,
+            prompt="<rubric_item> / <llm_response>",
+            model_name="mock",
+            base_url="",
+            cap=10000,
+            workers=1,
+        )
+
+    return run, record, model, conv
+
+
+@pytest.mark.parametrize("field", ["id", "ability", "question", "reply_sha", "duplicate"])
+def test_beam_does_not_accept_mismatched_answer_or_duplicate_question(beam_case, tmp_path, field):
+    from mcs.core.checkpoint import write
+
+    run, record, _, conv = beam_case
+    if field == "duplicate":
+        conv["questions"] *= 2
+    else:
+        record[field] = "wrong"
+    write(tmp_path / "q-00.json", record)
+    with pytest.raises(ValueError):
+        run()
+
+
+@pytest.mark.parametrize("bad", [2, True, "bad", "1", "1.0"])
+def test_beam_rejects_bad_cached_score(beam_case, tmp_path, bad):
+    from mcs.core.checkpoint import write
+
+    run, *_ = beam_case
+    run()
+    path = next((tmp_path / "judge/criteria").glob("*.json"))
+    write(path, {"score": bad})
+    with pytest.raises(ValueError):
+        run()
+
+
+def test_beam_diagnostic_does_not_publish_without_every_verdict(beam_case, tmp_path):
+    run, *_ = beam_case
+    with pytest.raises(RuntimeError, match="incomplete"):
+        run(diagnostic=True)
+    assert not (tmp_path / "judge/report.json").exists()
+
+
+def test_beam_diagnostic_rejects_missing_question(beam_case, tmp_path):
+    from mcs.core.checkpoint import write
+
+    run, *_ = beam_case
+    write(tmp_path / "q-00.json", {"reply": "Green"})
+    with pytest.raises(ValueError):
+        run(diagnostic=True)
+
+
+@pytest.mark.parametrize("term", ["error", "budget", "truncated", "shutting_down"])
+def test_beam_rejects_non_answer_termination(beam_case, tmp_path, term):
+    from mcs.core.checkpoint import write
+
+    run, record, _, _ = beam_case
+    write(tmp_path / "q-00.json", dict(record, termination=term))
+    with pytest.raises(ValueError):
+        run()
+
+
+def test_beam_criterion_retains_original_output(beam_case, tmp_path):
+    from mcs.core.checkpoint import read
+
+    run, *_ = beam_case
+    run()
+    data = read(next((tmp_path / "judge/criteria").glob("*.json")))
+    assert data["raw"] == '{"score":1}'
+
+
 def test_aligned_event_metric_penalizes_extras_and_uses_union():
     from bench.beam.official_judge import _align_events, score_aligned_events
 

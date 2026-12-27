@@ -160,8 +160,13 @@ def sessions(record, *, speaker_identity=False, chunk_chars=1400, layouts=None):
             yield key, format_session_text(session), turns
 
 
-def select_questions(record, count, seed):
-    rows = list(enumerate(record["qa"]))
+def select_questions(record, count, seed, *, exclude_adversarial=False):
+    if count is not None and count < 1:
+        raise ValueError("Question count must be positive")
+    rows = [
+        (i, q) for i, q in enumerate(record["qa"])
+        if not exclude_adversarial or q["category"] != 5
+    ]
     if count is None or count >= len(rows):
         return rows
     rng = random.Random(seed)
@@ -320,7 +325,7 @@ def main():
         type=Path,
         help="Reuse verified extraction cache without copying the graph",
     )
-    p.add_argument("--answer-format", choices=("default", "postprocess"), default="postprocess")
+    p.add_argument("--answer-format", choices=("default", "postprocess"), default="default")
     p.add_argument(
         "--source-run", type=Path, help="Copy an already complete graph for the same conversation"
     )

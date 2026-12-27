@@ -100,7 +100,7 @@ def test_judge_deduplicates_and_invalidates_changed_rubric(tmp_path, monkeypatch
     runs = {arm: tmp_path / arm for arm in ARMS}
     for folder in runs.values():
         folder.mkdir()
-        write(folder / "q-00.json", {"reply": "same"})
+        write(folder / "q-00.json", dict(Q, reply="same"))
     for rubric in ("update", "update", "new rubric"):
         conv = dict(conversation_id="test", questions=[dict(Q, rubric=[rubric])])
         result = official_judge.run_official_judge(conv, runs, tmp_path / "judge")

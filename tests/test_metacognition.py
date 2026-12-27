@@ -443,7 +443,7 @@ def test_coverage_and_self_check_report_untruncated_unseen_doc_count():
     assert len(cov["docs_unseen"]) == 8
     assert cov["docs_unseen_count"] == 14
     state = QueryState(attention=att, metacognition=True)
-    state.records["R1"] = type("DummyRec", (), {"duplicate_read": False})()
+    state.records["R1"] = type("DummyRec", (), {"duplicate_read": False, "label": "search "})()
     sc = state.self_check_summary()
     assert sc["unseen_docs"] == 14
 
@@ -533,3 +533,15 @@ def test_metacognition_state_hint_policy_separation():
         assert "memory_state" not in requests[1]
     finally:
         agent_p.memory.shutdown()
+
+
+def test_memory_state_reports_untruncated_unread_candidates():
+    state = QueryState(attention=Attention("alpha beta"), metacognition_mode="state")
+    state.records["R1"] = type("DummyRec", (), {"duplicate_read": False, "label": "search "})()
+    state.candidates["main"] = [
+        {"source": f"S{i}", "document": f"doc_{i}", "preview": f"alpha beta item {i}"}
+        for i in range(7)
+    ]
+    assert len(state.hints()) == 4
+    ms = state.memory_state_summary()
+    assert ms is not None and ms["unread_candidates"] == 7

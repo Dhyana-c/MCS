@@ -667,7 +667,7 @@ class QueryState:
             return "\n".join(delta_parts), False, first_cover_ref
         return None, False, first_cover_ref
 
-    def hints(self):
+    def hints(self, limit: int | None = 4):
         """Rank unseen documents by uncovered query terms, then focus and original rank."""
         read = set()
         seen = set()
@@ -711,7 +711,7 @@ class QueryState:
                 preview=item["preview"][:110],
                 clues=sorted(hits & missing)[:5],
             )
-            for _, item, hits in ordered[:4]
+            for _, item, hits in ordered[:limit]
         ]
 
     def admitted(self, turn):
@@ -1555,7 +1555,7 @@ class QueryState:
             "duplicate_read_streak": self.dup_read_streak,
             "new_evidence_last_turn": self.new_evidence_last_turn,
             "turns_without_new_evidence": self.no_evidence_turns,
-            "unread_candidates": len(self.hints()),
+            "unread_candidates": len(self.hints(limit=None)),
             "pending_count": len(self.attention.pending),
             "open_foci": len(self.open_questions),
         }

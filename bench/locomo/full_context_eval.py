@@ -18,7 +18,7 @@ from pathlib import Path
 from statistics import mean
 from types import SimpleNamespace
 
-from bench.locomo.answer_format import LoCoMoAnswerFormatter
+from bench.locomo.answer_format import FORMAT_ONLY_PROMPT, LoCoMoAnswerFormatter
 from bench.locomo.native_eval import DEFAULT_DATA, official_score, select_questions, sessions
 from bench.multihop_rag.full_eval import CappedModel
 from bench.multihop_rag.official_probe import run_lock
@@ -60,6 +60,8 @@ def main():
     p.add_argument("--data", type=Path, default=DEFAULT_DATA)
     p.add_argument("--sample", required=True)
     p.add_argument("--count", type=int, default=20)
+    p.add_argument("--exclude-adversarial", action="store_true")
+    p.add_argument("--answer-format", choices=("default", "postprocess"), default="default")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
@@ -78,8 +80,14 @@ def run(args):
     raw = args.data.read_bytes()
     record = next(d for d in json.loads(raw) if d["sample_id"] == args.sample)
     transcript = transcript_for_record(record)
-    selected = select_questions(record, args.count, args.seed)
+    selected = select_questions(
+        record, args.count, args.seed, exclude_adversarial=args.exclude_adversarial
+    )
     config = dict(
+        data_sha=hashlib.sha256(raw).hexdigest(),
+        runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        answer_format=args.answer_format,
+        answer_prompt=FORMAT_ONLY_PROMPT if args.answer_format == "postprocess" else None,
         sample=args.sample,
         ids=[i for i, _ in selected],
         transcript_chars=len(transcript),
@@ -89,7 +97,14 @@ def run(args):
         cap=args.cap,
         system_sha=hashlib.sha256(FC_SYSTEM.encode()).hexdigest(),
     )
-    write(args.folder / "config.json", config)
+    manifest = args.folder / "config.json"
+    if manifest.exists():
+        if read(manifest) != config:
+            raise ValueError("Full-context resume requires the same data, code and configuration")
+    elif any(args.folder.glob("q-*.json")):
+        raise ValueError("Cannot reuse answers without a manifest")
+    else:
+        write(manifest, config)
 
     model = CappedModel(
         SimpleNamespace(
@@ -101,7 +116,10 @@ def run(args):
             window=64000,
         )
     )
-    formatter = LoCoMoAnswerFormatter(model, RequestBudget(window=16000, strict=False, output=1024))
+    formatter = (
+        LoCoMoAnswerFormatter(model, RequestBudget(window=16000, strict=False, output=1024))
+        if args.answer_format == "postprocess" else None
+    )
     rows = {}
     for i, _q in selected:
         p = args.folder / f"q-{i}.json"
@@ -118,7 +136,7 @@ def run(args):
         reply = resp.content or ""
         usage = resp.trace.token_usage if resp.trace else None
         tok = (usage.prompt_tokens or 0) + (usage.completion_tokens or 0) if usage else 0
-        formatted, fmt_tok = formatter(q["question"], reply)
+        formatted, fmt_tok = formatter(q["question"], reply) if formatter else (reply, 0)
         row = {
             "id": i,
             "question": q["question"],

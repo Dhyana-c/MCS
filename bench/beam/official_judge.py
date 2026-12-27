@@ -160,6 +160,30 @@ def _rubric_list(q: dict[str, Any]) -> list[str]:
     return [ref] if ref else []
 
 
+def _checked_answers(questions, runs):
+    if not questions or not runs or len({q["id"] for q in questions}) != len(questions):
+        raise ValueError("Expected nonempty runs with unique BEAM questions")
+    answers = {}
+    for q in questions:
+        for label, run in runs.items():
+            row = json.loads((run / f"{q['id']}.json").read_text("utf8"))
+            reply = row.get("reply")
+            # Older paired artifacts only carry the question and raw reply.
+            if (
+                row.get("question") != q["question"]
+                or any(k in row and row[k] != q[k] for k in ("id", "ability"))
+                or not isinstance(reply, str)
+                or not reply.strip()
+                or row.get("termination") in ("error", "budget", "truncated", "shutting_down")
+                or ("reply_sha" in row and row["reply_sha"] != _sha256_text(
+                    json.dumps(reply, ensure_ascii=False)
+                ))
+            ):
+                raise ValueError(f"Invalid answer for {q['id']} in {label}")
+            answers[label, q["id"]] = reply
+    return answers
+
+
 def run_official_judge(
     conv: dict[str, Any],
     runs: dict[str, Path],
@@ -176,6 +200,7 @@ def run_official_judge(
     """Run shuffled blind atomic Nugget + Kendall Tau-b evaluation on saved BEAM runs."""
     folder.mkdir(parents=True, exist_ok=True)
     questions = conv["questions"]
+    answers = _checked_answers(questions, runs)
     labels = sorted(runs.keys())
     rng = random.Random(seed)
     letters = "ABCDEFGHIJ"
@@ -205,8 +230,7 @@ def run_official_judge(
         unique = {}
         aliases = {}
         for letter, lab in mapping.items():
-            rec = json.loads((runs[lab] / f"{q['id']}.json").read_text("utf-8"))
-            raw_reply = _strip_citations_for_judge(rec["reply"])
+            raw_reply = _strip_citations_for_judge(answers[lab, q["id"]])
             answer_hashes[lab] = _sha256_text(raw_reply)
             aliases[letter] = unique.setdefault(raw_reply, letter)
             cands[aliases[letter]] = raw_reply
@@ -330,21 +354,19 @@ def run_official_judge(
             qid, res = fut.result()
             per_q[qid] = res
 
+    failed = [qid for qid, row in per_q.items() if row.get("error")
+              or any(s.get("error") for s in row["scores"].values())]
+    if failed:
+        raise RuntimeError(f"BEAM diagnostic incomplete, rerun with resume for {failed}")
+
     summary: dict[str, Any] = {}
     for lab in labels:
-        errors = 0
         total_score = 0.0
-        n_valid = 0
         by_ab: dict[str, dict[str, Any]] = {}
         counts = Counter()
         for q in questions:
             item = per_q[q["id"]]
             sc = item["scores"][lab]
-            if sc.get("error"):
-                errors += 1
-                counts["ERROR"] += 1
-                continue
-            n_valid += 1
             total_score += float(sc["score"])
             if sc["score"] >= 0.999:
                 counts["FULL"] += 1
@@ -372,9 +394,9 @@ def run_official_judge(
                 entry["tau_b"] = round(slot["tau_sum"] / max(1, slot["n"]), 4)
             ab_out[ab] = entry
         summary[lab] = {
-            "n": n_valid,
-            "errors": errors,
-            "official_score": round(total_score / max(1, n_valid), 4),
+            "n": len(questions),
+            "errors": 0,
+            "official_score": round(total_score / len(questions), 4),
             "counts": dict(counts),
             "by_ability": ab_out,
         }
@@ -449,16 +471,24 @@ def _rubric_prompt(path: Path) -> str:
     raise ValueError("Missing BEAM rubric prompt")
 
 
+def _criterion_score(value) -> float:
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or float(value) not in (0.0, 0.5, 1.0)
+    ):
+        raise ValueError("Invalid rubric score")
+    return float(value)
+
+
 def _grade_criterion(model, prompt: str) -> dict:
     """One criterion, one unmodified reply, no other candidates or question metadata."""
     for attempt in range(3):
         response = model.chat([{"role": "user", "content": prompt}], [])
         try:
             parsed = _strip_json(response.content or "")
-            score = float(parsed["score"])
-            if score not in (0.0, 0.5, 1.0):
-                raise ValueError("Invalid rubric score")
-            return {"score": score, "reason": str(parsed.get("reason", ""))}
+            score = _criterion_score(parsed["score"])
+            return {"score": score, "reason": str(parsed.get("reason", "")), "raw": response.content}
         except (KeyError, TypeError, ValueError):
             if attempt == 2:
                 raise
@@ -475,23 +505,24 @@ def run_rubric_judge(
     folder.mkdir(parents=True, exist_ok=True)
     cache = folder / "criteria"
     cache.mkdir(exist_ok=True)
+    answers = _checked_answers(conv["questions"], runs)
     model = _make_model(folder, model_name, base_url, cap, 24000, resume=True, temperature=0.0)
     inputs = {}
     keys = {}
     ordering_tasks = {}
     for q in conv["questions"]:
-        if not q["rubric"]:
+        if not isinstance(q["rubric"], list) or not q["rubric"] or any(
+            not isinstance(item, str) or not item.strip() for item in q["rubric"]
+        ):
             raise ValueError(f"Missing rubric for {q['id']}")
-        for label, run in runs.items():
-            record = json.loads((run / f"{q['id']}.json").read_text("utf8"))
-            if record["question"] != q["question"] or not record["reply"].strip():
-                raise ValueError(f"Invalid answer for {q['id']} in {label}")
+        for label in runs:
+            reply = answers[label, q["id"]]
             if ordering and q["ability"] == "event_ordering":
-                ordering_tasks[label, q["id"]] = (q["rubric"], record["reply"])
+                ordering_tasks[label, q["id"]] = (q["rubric"], reply)
             ids = []
             for item in q["rubric"]:
                 message = prompt.replace("<rubric_item>", item).replace(
-                    "<llm_response>", record["reply"]
+                    "<llm_response>", reply
                 )
                 key = _sha256_text(json.dumps(["criterion-v1", model_name, base_url, message]))
                 inputs[key] = message
@@ -501,7 +532,11 @@ def run_rubric_judge(
     def grade(key):
         path = cache / f"{key}.json"
         if path.exists():
-            return json.loads(path.read_text("utf8"))["score"]
+            saved = json.loads(path.read_text("utf8"))
+            score = _criterion_score(saved["score"])
+            if "raw" in saved and _criterion_score(_strip_json(saved["raw"])["score"]) != score:
+                raise ValueError(f"Cached verdict disagrees with raw response in {path}")
+            return score
         result = _grade_criterion(model, inputs[key])
         write(path, result)
         return result["score"]
@@ -517,7 +552,10 @@ def run_rubric_judge(
         key = _sha256_text(json.dumps(["alignment-v1", model_name, base_url, messages]))
         path = cache / f"{key}.json"
         if path.exists():
-            return json.loads(path.read_text("utf8"))["matched"]
+            matched = json.loads(path.read_text("utf8"))["matched"]
+            if type(matched) is not bool:
+                raise ValueError(f"Invalid event alignment in {path}")
+            return matched
         answer = (model.chat(messages, []).content or "").strip().upper().rstrip(".")
         if answer not in {"YES", "NO"}:
             raise ValueError("Invalid event equivalence verdict")

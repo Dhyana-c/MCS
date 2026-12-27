@@ -58,6 +58,7 @@ def main():
     p.add_argument("--thinking", choices=("disabled", "enabled"), default="disabled")
     p.add_argument("--temperature", type=float, default=None)
     p.add_argument("--answer-model", default=None)
+    p.add_argument("--answer-format", choices=("default", "postprocess"), default="default")
     p.add_argument("--answer-thinking", choices=("disabled", "enabled"), default="disabled")
     p.add_argument("--answer-cap", type=int, default=1_500_000)
     p.add_argument("--ensure-derived", action="store_true")
@@ -105,13 +106,9 @@ def evaluate(args):
         docs = list(
             sessions(record, speaker_identity=args.speaker_identity, chunk_chars=args.chunk)
         )
-    if args.exclude_adversarial:
-        filtered = dict(record, qa=[q for q in record["qa"] if q["category"] != 5])
-        orig_pos = [idx for idx, q in enumerate(record["qa"]) if q["category"] != 5]
-        picked = select_questions(filtered, args.count, args.seed)
-        selected = [(orig_pos[i], q) for i, q in picked]
-    else:
-        selected = select_questions(record, args.count, args.seed)
+    selected = select_questions(
+        record, args.count, args.seed, exclude_adversarial=args.exclude_adversarial
+    )
     config = dict(
         source_db=str(args.source_db.resolve()),
         data_sha=hashlib.sha256(raw).hexdigest(),
@@ -134,7 +131,8 @@ def evaluate(args):
         exclude_adversarial=args.exclude_adversarial,
         window=args.window,
         cap=args.cap,
-        answer_prompt=FORMAT_ONLY_PROMPT,
+        answer_format=args.answer_format,
+        answer_prompt=FORMAT_ONLY_PROMPT if args.answer_format == "postprocess" else None,
         code=code_fingerprint(),
         runner=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     )
@@ -196,7 +194,7 @@ def evaluate(args):
         metacognition_mode=args.metacognition_mode,
     )
     fmt_model = model
-    if args.thinking == "enabled":
+    if args.answer_format == "postprocess" and args.thinking == "enabled":
         fmt_model = CappedModel(
             SimpleNamespace(
                 model=args.model,
@@ -209,8 +207,9 @@ def evaluate(args):
             )
         )
         fmt_model.path.parent.mkdir(parents=True, exist_ok=True)
-    formatter = LoCoMoAnswerFormatter(
-        fmt_model, RequestBudget(window=args.window, strict=False, output=1024)
+    formatter = (
+        LoCoMoAnswerFormatter(fmt_model, RequestBudget(window=args.window, strict=False, output=1024))
+        if args.answer_format == "postprocess" else None
     )
     graph = agent.memory
     if args.ensure_derived:
@@ -257,7 +256,7 @@ def evaluate(args):
             if trace.termination == "error":
                 raise RuntimeError("Query error")
             actual, full = read_turn_ids(graph, trace, turns)
-            formatted, fmt_tokens = formatter(q["question"], reply)
+            formatted, fmt_tokens = formatter(q["question"], reply) if formatter else (reply, 0)
             row = dict(
                 id=i,
                 question=q["question"],
