@@ -62,6 +62,7 @@ def main():
     p.add_argument("--ensure-derived", action="store_true")
     p.add_argument("--summarize-hubs", action="store_true")
     p.add_argument("--checkpoints", action="store_true")
+    p.add_argument("--metacognition", action="store_true")
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--cap", type=int, default=3_000_000)
     p.add_argument("--resume", action="store_true")
@@ -111,6 +112,7 @@ def evaluate(args):
         ensure_derived=args.ensure_derived,
         summarize_hubs=args.summarize_hubs,
         checkpoints=args.checkpoints,
+        metacognition=args.metacognition,
         window=args.window,
         cap=args.cap,
         answer_prompt=FORMAT_ONLY_PROMPT,
@@ -171,6 +173,7 @@ def evaluate(args):
         budget=RequestBudget(window=args.window, strict=False, output=8192),
         allow_learn=False,
         answerer=answerer_fn,
+        metacognition=args.metacognition,
     )
     fmt_model = model
     if args.thinking == "enabled":

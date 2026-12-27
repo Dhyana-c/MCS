@@ -296,7 +296,13 @@ class Attention:
 
     def mark_ref_state(self, ref: str, state: str) -> None:
         """Monotonically promote a reference's knowledge state."""
-        order = {"discovered": 1, "scanned": 2, "read": 3, "consolidated": 4}
+        order = {
+            "discovered": 1,
+            "scanned": 2,
+            "read": 3,
+            "verified": 4,
+            "consolidated": 5,
+        }
         cur = self.ref_states.get(ref)
         if cur is None or order.get(state, 0) >= order.get(cur, 0):
             self.ref_states[ref] = state
@@ -321,6 +327,9 @@ class Attention:
             out["docs_unseen"] = unseen[:8]
         if self.segments_seen:
             out["read_chunks"] = len(self.segments_seen)
+        verified = sum(1 for v in self.ref_states.values() if v == "verified")
+        if verified:
+            out["verified_refs"] = verified
         consolidated = sum(1 for v in self.ref_states.values() if v == "consolidated")
         if consolidated:
             out["consolidated_refs"] = consolidated

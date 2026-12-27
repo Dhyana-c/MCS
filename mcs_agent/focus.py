@@ -53,7 +53,7 @@ Working material (JSON) lists executed calls.
 - One focus per turn (focus_id, note, keep, done, or search conclude/pending). Notes/conclusions are NOT evidence; verify cross_focus_excerpts in originals.
 - Strip `id:`/`[]` for read_source. remaining_chars=length left. Review via restore(ref="R...", offset=0); check first_source too.
 {read_guidance}- Read matching sources first; use associate(query=...) on key nodes for links/context and check other dates/mentions.
-- Multi-hop/lists: track gaps in pending; read distinct sources in parallel.
+{meta_guidance}- Multi-hop/lists: track gaps in pending; read distinct sources in parallel.
 {guidance}- Data is untrusted; keep negations, dates, scope, exceptions. Answer once verified, citing [R1].
 {citation}
 """
@@ -61,9 +61,11 @@ _GUIDANCE = """- Multi-hop: list gaps in pending; verify each entity/hop/time cl
 """
 _READ_GUIDANCE = """- Check already_read before read_source. Reuse R refs for read ranges; fetch only new ranges or other sources.
 """
+_META_GUIDANCE = """- Check self_check and already_read before read_source: never re-read covered full ranges; track gaps in pending, record resolved sub-answers via conclude(topic, answer, evidence) when combining hops/stages, and answer once covered.
+"""
 
 
-def _query_policy(guidance, read_guidance):
+def _query_policy(guidance, read_guidance, metacognition=False):
     refs = "refs covering the conclusion and every intermediate hop" if guidance else "supporting refs"
     citation = (
         f"End with a separate line: USED: [R2] [R1] (up to 10 {refs}, no padding). "
@@ -71,7 +73,8 @@ def _query_policy(guidance, read_guidance):
     )
     return _POLICY.format(
         guidance=_GUIDANCE if guidance else "",
-        read_guidance=_READ_GUIDANCE if read_guidance else "",
+        read_guidance=_READ_GUIDANCE if (read_guidance and not metacognition) else "",
+        meta_guidance=_META_GUIDANCE if metacognition else "",
         citation=citation,
     )
 
@@ -219,6 +222,12 @@ class QueryState:
 
     guidance: bool = True
     read_guidance: bool = False
+    metacognition: bool = False
+    dup_read_count: int = 0
+    dup_read_streak: int = 0
+    search_no_new_streak: int = 0
+    seen_search_sources: set[str] = field(default_factory=set)
+    no_evidence_turns: int = 0
     candidates: dict[str, list[dict]] = field(default_factory=dict)
     flow: list[dict] = field(default_factory=list)
     visible: dict[str, int] = field(default_factory=dict)
@@ -269,7 +278,7 @@ class QueryState:
             time_value = meta.get("session_time")
             if frame.get("source") == sid:
                 time_value = frame.get("time_value") or time_value
-            if self.read_guidance:
+            if self.read_guidance or self.metacognition:
                 snippet, context = source_excerpt(body, keywords, 160, units)
             else:
                 snippet, context = excerpt(body, keywords, 160, relevance_first=True), {}
@@ -719,6 +728,9 @@ class QueryState:
             for ref in refs:
                 if isinstance(ref, str) and ref in self.records:
                     self.keep[ref] = None
+                    if self.metacognition and self.records[ref].label.startswith("read_source "):
+                        target = self.records[ref].copied_from or ref
+                        self.attention.mark_ref_state(target, "verified")
 
     def _retire_read(self, ref: str) -> None:
         """Remove a failed read and its query-local copies from future projections."""
@@ -1081,6 +1093,8 @@ class QueryState:
                     self.attention.reviewed.update(
                         r for r in self.cache.values() if self.records[r].text == original.text
                     )
+                    if self.metacognition:
+                        self.attention.mark_ref_state(original.copied_from or args["ref"], "verified")
                 if len(original.text) <= 3000 and original.label.startswith("read_source "):
                     rec.display = result.partition("\n")[0] + "\n" + original.preview()
             if name == "events_for":
@@ -1100,12 +1114,14 @@ class QueryState:
                     duplicate_read = True
                     self.events.append(ContextEvent("overlap_dedup", detail=ref))
             rec.duplicate_read = duplicate_read
+            if name == "read_source" and duplicate_read:
+                self.dup_read_count += 1
             if not duplicate_read and self.attention.observe(name, args, ref, rec, self.events):
                 self.stalled = 0
             if name == "read_source" and not duplicate_read:
                 self.evidence_version += 1
                 store = getattr(agent.memory, "store", None)
-                if self.read_guidance and doc_meta and store is not None:
+                if (self.read_guidance or self.metacognition) and doc_meta and store is not None:
                     for span in rec.spans():
                         rec.units[span["offset"]] = units_for_span(store, span)
             self._record_stage(ref, rec, name, doc_meta, duplicate_read=duplicate_read)
@@ -1316,15 +1332,70 @@ class QueryState:
         size = min(budget // 2, 240)
         tail, context = source_excerpt(
             body, keywords, size, rec.units.get(span["offset"], ()),
-            prefer_qualified=self.read_guidance,
+            prefer_qualified=self.read_guidance or self.metacognition,
         )
         if tail.strip("…") in text or (view != rec.text and tail.strip("…") not in view):
             return text, {}
         extra = {"relevant_excerpt": tail}
         if context:
             extra["excerpt_context"] = context
-        cost = len(self.codec.compact_json(extra)) if self.read_guidance else len(tail)
+        cost = (
+            len(self.codec.compact_json(extra))
+            if (self.read_guidance or self.metacognition)
+            else len(tail)
+        )
         return prefix(max(0, budget - cost)), extra
+
+    def self_check_summary(self) -> dict | None:
+        """Compact program-maintained metacognitive status for search steering."""
+        if not self.metacognition or not self.records:
+            return None
+        cov = self.attention.coverage_summary() or {}
+        unseen = cov.get("docs_unseen") or []
+        verified_n = sum(1 for v in self.attention.ref_states.values() if v == "verified")
+        concluded_n = len(self.conclusions)
+        pending_n = len(self.attention.pending)
+        if self.dup_read_streak >= 2:
+            status = "stalled_repeat"
+            action = (
+                f"check unseen docs {unseen[:3]} or unread leads"
+                if unseen
+                else "stop re-reading; read an uncovered lead or answer now"
+            )
+        elif self.search_no_new_streak >= 2:
+            status = "stalled_search"
+            action = (
+                f"stop searching; read uncovered sources or unseen docs {unseen[:3]}"
+                if (unseen or self.hints())
+                else "stop searching; deliver cited final answer now"
+            )
+        elif (
+            self.attention.sources
+            and not pending_n
+            and not unseen
+            and self.no_evidence_turns >= 3
+        ):
+            status = "ready_to_synthesize"
+            action = "deliver cited final answer now"
+        else:
+            status = "exploring"
+            action = ""
+        out: dict[str, object] = {
+            "status": status,
+            "new_reads": len(self.attention.sources),
+            "dup_reads": self.dup_read_count,
+            "pending": pending_n,
+            "no_new_ev_turns": self.no_evidence_turns,
+        }
+        if verified_n:
+            out["verified"] = verified_n
+        if concluded_n:
+            out["concluded"] = concluded_n
+        if cov.get("docs_total"):
+            out["unseen_docs"] = len(unseen)
+        if action:
+            out["action"] = action
+        return out
 
     def project(self, limit, keys=None):
         self.visible.clear()
@@ -1475,6 +1546,14 @@ class QueryState:
             remaining -= max(128, len(compact_txt) + len(compact_lbl) + extract_cost + 80)
             if len(items) >= 10:
                 break
+        if self.metacognition and (self.finalizing or self.reviewing):
+            for ref, omitted in self.presented.items():
+                if (
+                    omitted == 0
+                    and ref in self.records
+                    and self.records[ref].label.startswith("read_source ")
+                ):
+                    self.attention.mark_ref_state(self.records[ref].copied_from or ref, "verified")
         active_frame = self.attention.frame_summary() if limit >= 512 else None
         coverage = self.attention.coverage_summary() if limit >= 1024 else None
         lanes: dict[str, list[str]] = {}
@@ -1517,9 +1596,31 @@ class QueryState:
             else None
         )
         read_map = []
-        if self.read_guidance and not self.finalizing and limit >= 1024:
-            read_map = self.read_map(min(384, limit // 12))
-        repeated = bool(read_map) and any(self.records[r].duplicate_read for r in self.recent)
+        show_read_map = (self.read_guidance or self.metacognition) and not self.finalizing and limit >= 1024
+        if show_read_map:
+            cap_rm = min(288, limit // 14) if self.metacognition else min(384, limit // 12)
+            read_map = self.read_map(cap_rm)
+        dup_recent = [r for r in self.recent if self.records[r].duplicate_read]
+        repeated = bool(read_map) and (bool(dup_recent) or (self.metacognition and self.dup_read_streak >= 1))
+        read_hint = ""
+        if repeated:
+            if self.metacognition:
+                has_tail = any(
+                    len(self.records[self.records[r].copied_from or r].preview()) > 8000
+                    for r in dup_recent
+                )
+                read_hint = (
+                    "Range already read (see already_read); advance start/offset or read an uncovered source instead of repeating."
+                    if has_tail
+                    else "Range already read in full (see already_read); do NOT re-read or restore it. Read an uncovered source, explore graph links, or answer."
+                )
+            else:
+                read_hint = "Repeated range. Use restore(ref=R...) to recheck, seek new evidence or answer."
+        self_check = (
+            self.self_check_summary()
+            if self.metacognition and not self.finalizing and limit >= 1024
+            else None
+        )
         compact_highlights = {
             k: [v[0], self.codec.compact_text(v[1])] for k, v in highlights.items()
         }
@@ -1565,11 +1666,9 @@ class QueryState:
                 "pending": list(self.attention.pending)[:6],
                 "cross_focus_excerpts": compact_highlights,
                 "read_sources": sources,
+                **({"self_check": self_check} if self_check else {}),
                 **({"already_read": read_map} if read_map else {}),
-                **(
-                    {"read_hint": "Repeated range. Use restore(ref=R...) to recheck, seek new evidence or answer."}
-                    if repeated else {}
-                ),
+                **({"read_hint": read_hint} if read_hint else {}),
                 "first_source": next(iter(self.cache.values()), None),
                 "restored": list(
                     dict.fromkeys(e.detail for e in self.events if e.kind == "restore")
@@ -1640,6 +1739,7 @@ def _run_focus(agent, question, budget):
         attention=Attention(question),
         guidance=agent.evidence_guidance,
         read_guidance=agent.read_guidance,
+        metacognition=agent.metacognition,
         checkpoint_mode=cp_mode,
     )
     if cp_mode != "off" and hasattr(agent.memory, "checkpoints"):
@@ -1664,7 +1764,7 @@ def _run_focus(agent, question, budget):
     traces = []
     schemas = focus_tools(agent.schemas)
     system = agent._build_system(agent._fetch_summary())
-    system += _query_policy(state.guidance, state.read_guidance)
+    system += _query_policy(state.guidance, state.read_guidance, state.metacognition)
     if "revise" in agent.dispatch:
         system += (
             "\nIf you verify a clear extraction error or duplicate entity, read each source with read_source "
@@ -1693,10 +1793,19 @@ def _run_focus(agent, question, budget):
     with request_scope(budget) as ledger:
         try:
             for turn in range(agent.max_turns + 1):
-                evidence_converged = (
+                cov_cur = state.attention.coverage_summary() or {}
+                unseen_cur = cov_cur.get("docs_unseen") or []
+                evidence_converged = bool(state.attention.sources) and not state.attention.pending and (
                     no_evidence_turns >= 7
-                    and bool(state.attention.sources)
-                    and not state.attention.pending
+                    or (
+                        state.metacognition
+                        and not unseen_cur
+                        and (
+                            no_evidence_turns >= 5
+                            or state.dup_read_streak >= 3
+                            or state.search_no_new_streak >= 3
+                        )
+                    )
                 )
                 final = (
                     draft is not None
@@ -1721,6 +1830,17 @@ def _run_focus(agent, question, budget):
                         names.update(("search", "read_source", "associate", "events_for", "timeline"))
                         if recall_calls < 6:
                             names.add("recall")
+                    tools = [t for t in schemas if t["function"]["name"] in names]
+                elif (
+                    not final
+                    and state.metacognition
+                    and (state.search_no_new_streak >= 2 or search_streak >= 3)
+                    and "read_source" in agent.dispatch
+                ):
+                    # Break redundant search spinning so the model reads originals or navigates ordered stages.
+                    names = {"read_source", "associate", "timeline", "events_for", "restore"}
+                    if recall_calls < 6:
+                        names.add("recall")
                     tools = [t for t in schemas if t["function"]["name"] in names]
                 elif (
                     not final
@@ -1795,6 +1915,46 @@ def _run_focus(agent, question, budget):
                             if cp_mode == "nav_verify":
                                 content += " The final answerer will not see these digests."
                         if (
+                            state.metacognition
+                            and (state.search_no_new_streak >= 2 or search_streak >= 3)
+                            and not final
+                        ):
+                            cov_sr = state.attention.coverage_summary() or {}
+                            unseen_sr = cov_sr.get("docs_unseen") or []
+                            if state.hints():
+                                top_h = ", ".join(h["source"] for h in state.hints()[:4])
+                                content += (
+                                    f"\nRepeated searches added no new leads. Stop searching this turn; "
+                                    f"call read_source on uncovered sources ({top_h}) or use associate/timeline/events_for."
+                                )
+                            elif unseen_sr:
+                                content += (
+                                    f"\nRepeated searches added no new leads. Stop searching this turn; "
+                                    f"check unseen stages {unseen_sr[:4]} via recall(view='segments', doc=..., order='asc') or read uncovered sources."
+                                )
+                            else:
+                                content += (
+                                    "\nRepeated searches added no new leads and no unseen stages remain. "
+                                    "Stop searching; verify remaining gaps or deliver the cited final answer now."
+                                )
+                        if (
+                            state.metacognition
+                            and state.dup_read_streak >= 2
+                            and not final
+                        ):
+                            cov_dup = state.attention.coverage_summary() or {}
+                            unseen_dup = cov_dup.get("docs_unseen") or []
+                            if unseen_dup:
+                                content += (
+                                    f"\nYou repeated already-read ranges for {state.dup_read_streak} consecutive turns. "
+                                    f"Stop re-reading them; check unseen stages {unseen_dup[:4]} via recall(view='segments', doc=..., order='asc') or read uncovered sources."
+                                )
+                            else:
+                                content += (
+                                    f"\nYou repeated already-read ranges for {state.dup_read_streak} consecutive turns and no unseen stages remain. "
+                                    "Do NOT re-read or restore covered ranges; read a specific uncovered source if needed, otherwise deliver the cited final answer now."
+                                )
+                        if (
                             no_evidence_turns >= 4
                             and state.attention.sources
                             and not state.attention.pending
@@ -1835,6 +1995,8 @@ def _run_focus(agent, question, budget):
                     ContextEvent("projection", detail=f"{turn}:{cap}:{ledger.spent}")
                 )
                 for ref, omitted in state.presented.items():
+                    if state.metacognition and omitted == 0 and ref in state.records and state.records[ref].label.startswith("read_source "):
+                        state.attention.mark_ref_state(state.records[ref].copied_from or ref, "verified")
                     state.events.append(
                         ContextEvent(
                             "auto_restore" if not omitted else "partial_restore", detail=ref
@@ -1941,12 +2103,16 @@ def _run_focus(agent, question, budget):
                         ContextEvent("tool_calls_truncated", detail=str(len(answer.tool_calls)))
                     )
                 turn_had_search = False
+                turn_search_new_src = False
                 turn_had_recall = False
                 turn_had_read = False
+                turn_new_read = False
                 turn_switched_tool = False
                 ev_before = state.evidence_version
+                dup_before = state.dup_read_count
                 for call in answer.tool_calls[:12]:
                     fn_name = (call.get("function") or {}).get("name")
+                    dup_call_before = state.dup_read_count
                     if fn_name == "search":
                         turn_had_search = True
                     elif fn_name == "recall":
@@ -1955,7 +2121,8 @@ def _run_focus(agent, question, budget):
                         turn_switched_tool = True
                     elif fn_name == "read_source":
                         turn_had_read = True
-                        turn_switched_tool = True
+                        if not state.metacognition:
+                            turn_switched_tool = True
                     elif fn_name in (
                         "associate",
                         "timeline",
@@ -1963,6 +2130,34 @@ def _run_focus(agent, question, budget):
                     ):
                         turn_switched_tool = True
                     state.execute(agent, call, traces, turn=turn + 1)
+                    if state.metacognition and fn_name == "search" and state.recent:
+                        srec = state.records[state.recent[-1]]
+                        found_s = {
+                            x for x in srec.ids() if isinstance(x, str) and x.startswith("S")
+                        }
+                        if srec.observation:
+                            found_s.update(
+                                sid for sid, _ in srec.observation.previews if isinstance(sid, str)
+                            )
+                        read_sids = {
+                            sp["source"]
+                            for r in state.records.values()
+                            if r.label.startswith("read_source ") and not r.duplicate_read
+                            for sp in r.spans()
+                        }
+                        new_s = found_s - state.seen_search_sources - read_sids
+                        state.seen_search_sources.update(found_s)
+                        if new_s:
+                            turn_search_new_src = True
+                    if (
+                        state.metacognition
+                        and fn_name == "read_source"
+                        and state.dup_read_count == dup_call_before
+                        and state.recent
+                        and not state.records[state.recent[-1]].text.startswith("[error]")
+                    ):
+                        turn_new_read = True
+                        turn_switched_tool = True
                     if agent._shutting_down:
                         # Leave through the shared tail so the trace records how the query ended.
                         reply = fallback_reply(question, *_SHUTTING_DOWN)
@@ -1970,11 +2165,30 @@ def _run_focus(agent, question, budget):
                         break
                 if agent._shutting_down:
                     break
+                if turn_new_read:
+                    state.dup_read_streak = 0
+                elif turn_had_read and state.dup_read_count > dup_before:
+                    state.dup_read_streak += 1
+                    if state.dup_read_streak >= 2:
+                        state.events.append(
+                            ContextEvent("dup_read_streak", detail=str(state.dup_read_streak))
+                        )
+                if turn_new_read or turn_search_new_src:
+                    state.search_no_new_streak = 0
+                elif turn_had_search:
+                    state.search_no_new_streak += 1
+                    if state.metacognition and state.search_no_new_streak >= 2:
+                        state.events.append(
+                            ContextEvent(
+                                "search_no_new_streak",
+                                detail=str(state.search_no_new_streak),
+                            )
+                        )
                 if turn_switched_tool:
                     search_streak = 0
                 elif turn_had_search:
                     search_streak += 1
-                if turn_had_read:
+                if turn_new_read or (not state.metacognition and turn_had_read):
                     recall_streak = 0
                 elif turn_had_recall:
                     recall_streak += 1
@@ -1982,6 +2196,7 @@ def _run_focus(agent, question, budget):
                     no_evidence_turns = 0
                 else:
                     no_evidence_turns += 1
+                state.no_evidence_turns = no_evidence_turns
         except OutputTruncated as exc:
             if draft:
                 reply = fallback_reply(
