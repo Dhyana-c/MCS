@@ -9,7 +9,7 @@ Alice was on loan to Marketing while her official position stayed in R&D. Can yo
 **Try the demo without an API key.** Run these commands in a Python 3.10+ virtual environment and open [the local demo](http://127.0.0.1:8000).
 
 ~~~bash
-python -m pip install "mcs-core[agent]==0.2.1"
+python -m pip install "mcs-core[agent]==0.3.0"
 mcs serve --demo
 ~~~
 

@@ -2,6 +2,27 @@
 
 > 所有归档 change 的按时间倒序索引。每个条目链接到对应的 `openspec/changes/archive/` 目录。
 
+## 0.3.0 — 2026-12-27
+
+### Added
+- **Python `Memory` SDK & documentation**: High-level `Memory` facade (`mcs_agent`) plus bilingual system design, memory-layer, retrieval, provenance, and launch documentation.
+- **Host-native keyless MCP & canonical Skill**: Shared `Graph` tool contract and strict schema validation across Agent and MCP, physical read-only `Store`/`Graph` access, four-stage pausable ingest, human-approval `mcs revisions` CLI, canonical Skill, and host installer.
+- **Embedded local embeddings**: Optional `[local]` extra bundling verified BGE-M3 ONNX INT8 downloads and caching.
+- **Derived memory layers**: Plug-in `SourceAdapter` interface, derived source catalog (`source_docs` / segments), multi-axis `ContextFrame` stack, episodic checkpoints (`checkpoint_mode="final"` default), L2 hub summaries, and standing user rules index (`summaries(scope="rule")`).
+- **Pluggable final-turn `Answerer`**: Clean tool-free synthesis turn (`ANSWER_SYSTEM_PROMPT`) with `PreferenceProvider`, `AnswerInput`/`AnswerResult`, and independent answer-model/thinking support.
+- **Context efficiency & honest evidence lifecycle**: Lossless `QueryCodec`, span-level read deduplication, raw-coordinate `shown_intervals` presentation tracking (`discovered < scanned < read < presented < verified < consolidated`), side-effect-free `project()`, untruncated `docs_unseen_count` and `unread_candidates`, and complementary evidence reranking (`mcs.core.ranking.rerank_complementary`).
+- **Explicit metacognition modes**: Split `metacognition_mode` into `"off"` (default), `"state"`, `"hint"`, and `"policy"`.
+- **Benchmark harnesses & strict judges**: Added BEAM harness with official Nugget/Kendall Tau-b judge, LoCoMo adapter and strict/custom-template judge options (defaulting to raw replies), and MultiHop-RAG complementary reranking integration.
+
+### Changed
+- Converted product prompts and tool schemas to concise semantic English; decoupled speaker binding from core ingest.
+- Hardened grounding, transactional neighborhood capacity, `RequestBudget` scoping, and HTTP `/ingest` error handling (400 for ungrounded/malformed inputs).
+- Aligned `ANSWER_SYSTEM_PROMPT` with `_PROMPT_COMMON` to explicitly identify and reject false or mismatched premises, polarity, or actor attributions before stating supported records.
+
+### Fixed
+- Fixed `FrameStack` nested aside popping, checkpoint packing truncation, cache-pointer/partial-overlap presentation tracking bugs, `docs_unseen`/`unread_candidates` count truncation, and judge validation of non-finalized runs and non-numeric criterion scores.
+- Stubbed optional `openai` and `anthropic` modules in client timeout tests for minimal CI environments.
+
 ## 0.2.1 — 2026-12-19
 
 ### Fixed

@@ -9,7 +9,7 @@
 - **经得起核查的全量数据**：在 **MultiHop-RAG 官方全量 2,556 题**（609 篇文章，官方 `retrieval_evaluate.py` 原版算法评分全部 `2,255` 道有答案题）上，单轮窗口锁死 `50K`，**实际回读片段 `Hits@10` 达到 `94.81%`**、**对应固定存储块 `93.04%`**；剔除早期 300 题开发样本后的 **`1,975` 道未见新题**分别为 **`94.48%` / `92.56%`**。
 
 ```bash
-python -m pip install "mcs-core[agent]==0.2.1"
+python -m pip install "mcs-core[agent]==0.3.0"
 mcs serve --demo --lang zh
 # 打开 http://127.0.0.1:8000（零密钥离线体验图谱、原文来源与执行轨迹）
 ```
@@ -68,7 +68,7 @@ flowchart LR
 
 ```bash
 # PyPI（已验证离线演示与核心功能）
-python -m pip install "mcs-core[agent]==0.2.1"
+python -m pip install "mcs-core[agent]==0.3.0"
 
 # 或源码安装
 git clone https://github.com/Dhyana-c/MCS.git
