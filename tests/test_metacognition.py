@@ -446,3 +446,90 @@ def test_coverage_and_self_check_report_untruncated_unseen_doc_count():
     state.records["R1"] = type("DummyRec", (), {"duplicate_read": False})()
     sc = state.self_check_summary()
     assert sc["unseen_docs"] == 14
+
+
+def test_metacognition_state_hint_policy_separation():
+    requests = []
+    seen_tools = []
+    replies = iter([])
+
+    def respond(payload):
+        requests.append(json.dumps(payload, ensure_ascii=False))
+        seen_tools.append([t["function"]["name"] for t in (payload.get("tools") or [])])
+        return next(replies)
+
+    # Mode "state": pure objective memory_state, no legend, no imperatives, no tool gating.
+    agent_s = create_agent(
+        ":memory:",
+        llm=provider(respond),
+        budget=RequestBudget(strict=False),
+        metacognition_mode="state",
+        max_turns=8,
+    )
+    try:
+        sid = agent_s.memory.ingest(
+            "Sealed crate verified at Gate West.",
+            data=dict(entities=[], facts=[], events=[]),
+        )["source"]
+        s_call = action("search", query="crate")
+        r_call = action("read_source", node_id=sid)
+        replies = iter([r_call, s_call, s_call, {"content": "Gate West."}])
+        agent_s.chat("Where is the crate?")
+        assert agent_s.metacognition_mode == "state"
+        assert "memory_state" in requests[1]
+        assert "memory_state reports objective query progress" not in requests[0]
+        assert "self_check" not in requests[3]
+        assert "Stop searching" not in requests[3]
+        assert "do NOT re-read" not in requests[3]
+        assert "search" in seen_tools[3]
+    finally:
+        agent_s.memory.shutdown()
+
+    # Mode "hint": neutral legend added, still no imperatives or tool gating.
+    requests.clear()
+    seen_tools.clear()
+    agent_h = create_agent(
+        ":memory:",
+        llm=provider(respond),
+        budget=RequestBudget(strict=False),
+        metacognition_mode="hint",
+        max_turns=8,
+    )
+    try:
+        sid = agent_h.memory.ingest(
+            "Sealed crate verified at Gate East.",
+            data=dict(entities=[], facts=[], events=[]),
+        )["source"]
+        s_call = action("search", query="crate")
+        r_call = action("read_source", node_id=sid)
+        replies = iter([r_call, s_call, s_call, {"content": "Gate East."}])
+        agent_h.chat("Where is the crate?")
+        assert agent_h.metacognition_mode == "hint"
+        assert "memory_state reports objective query progress" in requests[0]
+        assert "memory_state" in requests[1]
+        assert "Stop searching" not in requests[3]
+        assert "search" in seen_tools[3]
+    finally:
+        agent_h.memory.shutdown()
+
+    # Legacy bool metacognition=True maps cleanly to "policy".
+    requests.clear()
+    agent_p = create_agent(
+        ":memory:",
+        llm=provider(respond),
+        budget=RequestBudget(strict=False),
+        metacognition=True,
+        max_turns=6,
+    )
+    try:
+        assert agent_p.metacognition_mode == "policy"
+        sid = agent_p.memory.ingest(
+            "Crate at Gate North.",
+            data=dict(entities=[], facts=[], events=[]),
+        )["source"]
+        replies = iter([action("read_source", node_id=sid), {"content": "Gate North."}])
+        agent_p.chat("Crate?")
+        assert "self_check" in requests[1]
+        assert "memory_state" not in requests[1]
+    finally:
+        agent_p.memory.shutdown()

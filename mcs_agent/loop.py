@@ -43,7 +43,7 @@ from mcs_agent.context import (
     has_substantive_answer,
     strip_toolcall_xml,
 )
-from mcs_agent.focus import bounded_chat, run_focus
+from mcs_agent.focus import bounded_chat, resolve_metacognition_mode, run_focus
 from mcs_agent.graph_tools import configure_graph_tools, graph_prompt
 from mcs_agent.llms import AgentLLMInterface, CallableAgentLLM
 from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, build_toolset
@@ -169,6 +169,7 @@ class MemoryAgent:
         evidence_guidance: bool = False,
         read_guidance: bool = False,
         metacognition: bool = False,
+        metacognition_mode: str | None = None,
         context_budget: int | None = None,
         fold_after_turns: int = 2,
         pin_cap_ratio: float = 0.7,
@@ -204,7 +205,8 @@ class MemoryAgent:
         self.on_trace = on_trace
         self.evidence_guidance = evidence_guidance
         self.read_guidance = read_guidance
-        self.metacognition = metacognition
+        self.metacognition_mode = resolve_metacognition_mode(metacognition, metacognition_mode)
+        self.metacognition = self.metacognition_mode != "off"
         self.context_budget = context_budget
         self.fold_after_turns = fold_after_turns
         self.pin_cap_ratio = pin_cap_ratio

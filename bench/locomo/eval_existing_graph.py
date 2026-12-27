@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from statistics import mean
@@ -63,6 +64,16 @@ def main():
     p.add_argument("--summarize-hubs", action="store_true")
     p.add_argument("--checkpoints", action="store_true")
     p.add_argument("--metacognition", action="store_true")
+    p.add_argument(
+        "--metacognition-mode",
+        choices=("off", "state", "hint", "policy"),
+        default=None,
+    )
+    p.add_argument(
+        "--exclude-adversarial",
+        action="store_true",
+        help="Exclude category-5 adversarial items (official 1,540-question LoCoMo subset).",
+    )
     p.add_argument("--window", type=int, default=50000)
     p.add_argument("--cap", type=int, default=3_000_000)
     p.add_argument("--resume", action="store_true")
@@ -94,7 +105,13 @@ def evaluate(args):
         docs = list(
             sessions(record, speaker_identity=args.speaker_identity, chunk_chars=args.chunk)
         )
-    selected = select_questions(record, args.count, args.seed)
+    if args.exclude_adversarial:
+        filtered = dict(record, qa=[q for q in record["qa"] if q["category"] != 5])
+        orig_pos = [idx for idx, q in enumerate(record["qa"]) if q["category"] != 5]
+        picked = select_questions(filtered, args.count, args.seed)
+        selected = [(orig_pos[i], q) for i, q in picked]
+    else:
+        selected = select_questions(record, args.count, args.seed)
     config = dict(
         source_db=str(args.source_db.resolve()),
         data_sha=hashlib.sha256(raw).hexdigest(),
@@ -113,6 +130,8 @@ def evaluate(args):
         summarize_hubs=args.summarize_hubs,
         checkpoints=args.checkpoints,
         metacognition=args.metacognition,
+        metacognition_mode=args.metacognition_mode,
+        exclude_adversarial=args.exclude_adversarial,
         window=args.window,
         cap=args.cap,
         answer_prompt=FORMAT_ONLY_PROMPT,
@@ -174,6 +193,7 @@ def evaluate(args):
         allow_learn=False,
         answerer=answerer_fn,
         metacognition=args.metacognition,
+        metacognition_mode=args.metacognition_mode,
     )
     fmt_model = model
     if args.thinking == "enabled":
@@ -256,6 +276,7 @@ def evaluate(args):
                 observations=trace.observations,
                 used_refs=trace.used_refs,
                 tools=[t.tool_name for t in trace.tool_calls],
+                event_counts=dict(Counter(e.kind for e in trace.context_events)),
             )
             write(args.folder / f"q-{i}.json", row)
             return i, row

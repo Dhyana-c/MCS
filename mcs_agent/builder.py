@@ -110,6 +110,7 @@ class AgentConfig:
     checkpoint_mode: str = "final"
     read_guidance: bool = False
     metacognition: bool = False
+    metacognition_mode: str | None = None
 
     @classmethod
     def from_file(cls, path: str) -> AgentConfig:
@@ -171,6 +172,7 @@ class AgentConfig:
             evidence_guidance=data.get("evidence_guidance", False),
             read_guidance=data.get("read_guidance", False),
             metacognition=data.get("metacognition", False),
+            metacognition_mode=data.get("metacognition_mode"),
             citation_memory=data.get("citation_memory", True),
             request_budget=(
                 RequestBudget(**data["request_budget"])
@@ -277,6 +279,7 @@ class AgentBuilder:
                 evidence_guidance=cfg.evidence_guidance,
                 read_guidance=cfg.read_guidance,
                 metacognition=cfg.metacognition,
+                metacognition_mode=cfg.metacognition_mode,
                 system_prompt=cfg.system_prompt,
                 max_turns=cfg.max_turns,
                 summary_budget=cfg.summary_budget,
@@ -326,6 +329,7 @@ def create_agent(
     evidence_guidance: bool = False,
     read_guidance: bool = False,
     metacognition: bool = False,
+    metacognition_mode: str | None = None,
     citation_memory: bool = True,
     budget: RequestBudget | None = None,
     storage: str | None = None,
@@ -383,6 +387,7 @@ def create_agent(
         evidence_guidance=evidence_guidance,
         read_guidance=read_guidance,
         metacognition=metacognition,
+        metacognition_mode=metacognition_mode,
         citation_memory=citation_memory,
         view_bytes=view_bytes,
         mcs_config=mcs_config,
