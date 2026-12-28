@@ -271,6 +271,10 @@ def test_filter_preserves_original_non_consecutive_ids():
     data = dict(qa=[dict(category=i) for i in (5, 1, 5, 4)])
     rows = native_eval.select_questions(data, None, 1, exclude_adversarial=True)
     assert [i for i, _ in rows] == [1, 3]
+    rows = native_eval.select_questions(data, None, 1, only_adversarial=True)
+    assert [i for i, _ in rows] == [0, 2]
+    with pytest.raises(ValueError):
+        native_eval.select_questions(data, None, 1, exclude_adversarial=True, only_adversarial=True)
     with pytest.raises(ValueError):
         native_eval.select_questions(data, 0, 1)
 

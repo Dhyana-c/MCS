@@ -70,7 +70,9 @@ def main():
         choices=("off", "state", "hint", "policy"),
         default=None,
     )
-    p.add_argument(
+    subset = p.add_mutually_exclusive_group()
+    subset.add_argument("--only-adversarial", action="store_true", help="Select category 5 only")
+    subset.add_argument(
         "--exclude-adversarial",
         action="store_true",
         help="Exclude category-5 adversarial items (official 1,540-question LoCoMo subset).",
@@ -107,7 +109,8 @@ def evaluate(args):
             sessions(record, speaker_identity=args.speaker_identity, chunk_chars=args.chunk)
         )
     selected = select_questions(
-        record, args.count, args.seed, exclude_adversarial=args.exclude_adversarial
+        record, args.count, args.seed, exclude_adversarial=args.exclude_adversarial,
+        only_adversarial=args.only_adversarial,
     )
     config = dict(
         source_db=str(args.source_db.resolve()),
@@ -129,6 +132,7 @@ def evaluate(args):
         metacognition=args.metacognition,
         metacognition_mode=args.metacognition_mode,
         exclude_adversarial=args.exclude_adversarial,
+        only_adversarial=args.only_adversarial,
         window=args.window,
         cap=args.cap,
         answer_format=args.answer_format,

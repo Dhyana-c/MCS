@@ -1,29 +1,51 @@
-# LoCoMo 官方全量 1,540 题（`v0.3.0` + `state_nothink`）评测报告
+# LoCoMo · MCS v0.3.0 冻结评测｜10 组对话，1,986 题
 
-2026-12-28 · 10/10 组对话 · 1,540/1,540 道非对抗题 · `mcs-core 0.3.0`（tag `V0.3.0` / commit `6ce2bc3`）
+2026-12-28 · `mcs-core 0.3.0` · `V0.3.0`（`6ce2bc3`）· `state` · 关闭推理
 
-## 结论
+## 主要结果
 
-在**全部 10 组对话、官方全部 1,540 道非对抗题（category 1–4）**上，使用冻结版 `mcs-core 0.3.0`（默认提示词 + `--metacognition-mode state` + `--answer-format default` + 关闭推理）完成端到端建图与评测，`vector_errors = 0`，零报错：
+**MCS 在 LoCoMo 的 1,986 道题上获得 87.76% 的严格语义正确率。** 在 1,540 道非对抗题上，严格评分为 **84.35%**，使用 Mem0 风格的二分类提示词评分为 **90.19%**。在 446 道对抗题上，严格裁判判定 **444 道**正确处理了错误前提、错误归因或信息缺失。
 
-- **`mcs-strict`（严判三档，只计 `CORRECT`）**：**`84.35%`（`1,299 / 1,540`）**（另 `114` `PARTIAL`、`127` `WRONG`）。
-- **`mem0_prompt`（同批原始回答双判，二档）**：**`90.19%`（`1,389 / 1,540`）**（`151` `WRONG`）。
-- **泛化表现一致（新旧两组零过拟合）**：本次首次新建的 5 组对话（`conv-26/41/43/44/47`，`755` 题）在两套裁判上分别为 **`84.64%` / `90.46%`**，略高于复用既有图库的 5 组（`conv-30/42/48/49/50`，`785` 题：`84.08%` / `89.94%`）。
-- **证据召回与成本**：`1,536` 道有标注题的微平均证据召回率达 **`89.81%`**，其中 **`1,295 / 1,536`（`84.31%`）**找齐全部标注证据；单题平均消耗 **`44,063` token**（总计 `67,857,686` token），远低于此前 100 题开发试点的 `50.5K/题`。
+| 问题范围 | 题数 | `mcs-strict` 正确率 | `mem0_prompt` 正确率 |
+|---|---:|---:|---:|
+| 非对抗题（类别 1–4） | 1,540 | 84.35%（1,299） | 90.19%（1,389） |
+| 对抗题（类别 5） | 446 | 99.55%（444） | 不适用 |
+| **全题集（类别 1–5）** | **1,986** | **87.76%（1,743）** | — |
 
-## 方法与可复现条件
+全题集按题目等权汇总，包含 1,743 道正确、114 道部分正确、129 道错误。部分正确计 0 分。与仅覆盖类别 1–4 的研究对照时，应使用非对抗题一行，并核对裁判模型及评分协议。
 
-- **建图**：
-  - 既有 5 组复用只读母库副本：`heldout-conv-{30,42,48,49,50}-v16-schema-qa20/graph.db`（源自 `v12-full`）。
-  - 缺失 5 组本轮新建：`heldout-conv-{26,41,43,44,47}-v030-full/graph.db`（`turn_agent_ingest.py --window-turns 5 --prev-window 2 --max-steps 7 --auto-split --maintain-rounds 2 --summarize-hubs --checkpoints`，合计消耗 **`10,661,083` token**，`vector_errors = 0`）。
-  - 全部 10 组均包含 `frames`、`catalog`、`hub` 摘要与 `checkpoint` 摘要；未建 `rules`（LoCoMo 不含前瞻性指令遵循题）。
-- **查询**：`DeepSeek-V4.1-Flash-1017`（关闭推理，`temperature = 0.0`），本地 `BGE-M3`，`--metacognition-mode state`，`--answer-format default`，`--answer-thinking disabled`，`--exclude-adversarial --count 500 --turn-lines`；`1,228` 题 `finalized`、`312` 题 `implicit`。
-- **双裁判（同批原始 `raw_reply`，均启用 `--all-non-adversarial` 校验完整题号集合）**：
-  - `mcs-strict`：`judge_eval.py` 默认严格三档模板（`759,786` token）。
-  - `mem0_prompt`：外部二档 `ACCURACY_PROMPT` 模板（`1,072,340` token）。
-- **与公开榜单口径差异提醒**：两套裁判均使用 `DeepSeek-V4.1-Flash-1017`（与回答模型同系，`temperature = 0.0`），**不等价于**外部项目（如 Mem0 `92.5%`、ContextStream `95.7%` 等）使用的 `gpt-4o-mini` / `Claude` 裁判与回答模型组合，不能直接相减排座次。
+## 评测设置
 
-## 分类别结果（`n = 1,540`）
+- 使用 [LoCoMo 原始数据](https://github.com/snap-research/locomo/blob/main/data/locomo10.json)，按会话隔离图库。每道题向 Agent 提供原始问题，题型、参考答案与标准证据仅用于抽样和评分。两个题集按会话和原始题号核对，无重复或遗漏。
+- 图库保留发言者、时间戳、原文与图像说明，含会话框架、目录、聚合节点摘要和检查点。查询使用本地 BGE-M3 和 DeepSeek-V4.1-Flash-1017，温度 0，工作窗口 50K，开启 `state`，保留带引证的原始回答。1,545 题主动结束，441 题隐式结束，向量错误为 0。
+- [严格语义裁判](../judge_eval.py)逐题比较回答和参考信息。对抗题允许明确拒绝错误前提、纠正人物归属或指出资料不足。外部 `ACCURACY_PROMPT` 二分类模板仅评非对抗题。两套模板使用同一个 DeepSeek-V4.1-Flash-1017 裁判，温度 0。与回答模型同源，结果有自评偏差风险。这里的语义正确率为项目评测指标，不能作为 LoCoMo 官方 F1 或外部排名。
+- 非对抗题中 1,536 道有可解析的证据标注，按题平均的证据召回率为 **89.81%**，1,295 道（84.31%）读齐全部标注证据。
+
+## 对抗题与回答行为
+
+以“谁把食谱寄给谁”为例。对话里 Tim 向 John 索要食谱，John 表示会写下来寄给 Tim。问题把两人的角色对调。系统可以拒绝这个前提，也可以直接指出真正寄出食谱的人。后者在形式上是一句肯定回答，仍可能正确处理错误归因。
+
+为区分上述行为，[行为分类器](../../abstention_eval.py)只读取题面与原始回答，隐藏类别、参考答案和证据。分类器使用与回答相同的模型，温度 0。它关注回答如何表达，严格裁判则检查是否满足题目要求。
+
+| 问题范围 | 拒答或纠正前提 | 指出依据不足仍给出候选 | 直接作答 |
+|---|---:|---:|---:|
+| 446 道对抗题 | 392（87.89%） | 7（1.57%） | 47（10.54%） |
+| 1,540 道非对抗题 | 99（6.43%） | 50（3.25%） | 1,391（90.32%） |
+
+严格裁判判对的 444 道对抗题中，392 道归为拒答或纠正前提，45 道归为直接作答，7 道归为依据不足仍给出候选。**99.55% 衡量对抗题语义判分，87.89% 衡量拒答或纠正前提的行为占比。** 非对抗题中，99 道拒答或纠正前提的回答有 20 道判对、13 道判为部分正确、66 道判错。6.43% 包含合理纠错，不能直接视为误拒率。
+
+### 对抗题失分复核
+
+两道失分均保留裁判原判。题号采用数据文件中从 0 开始的索引。
+
+| 题号 | 原文核对 | 评分边界 |
+|---|---|---|
+| `conv-26/q-161` | `D4:5` 中 Caroline 明确说手绘碗让她想到艺术与自我表达 | 回答与原文一致，数据将该答案标为陷阱 |
+| `conv-43/q-216` | `D15:33–35` 中 John 答应把食谱寄给 Tim | 回答直接纠正了寄件人，裁判仍认为没有拒绝错误前提 |
+
+[原版评分脚本](https://github.com/snap-research/locomo/blob/main/task_eval/evaluation.py)对类别 5 检查两个固定英文短语。完整自然语言回答中没有命中这些短语，原版短语得分为 **0/446**。评分时没有改写回答。对外解读时应将短语匹配、回答行为与语义正确率分开。
+
+## 非对抗题分项（1,540 题）
 
 | 题型 | 题数 | `mcs-strict` 正确率 | `CORRECT / PARTIAL / WRONG` | `mem0_prompt` 正确率 | `CORRECT / WRONG` |
 |---|---:|---:|---:|---:|---:|
@@ -33,44 +55,66 @@
 | `cat=4` 单跳（Single-hop） | 841 | **94.17%** | 792 / 13 / 36 | **95.48%** | 803 / 38 |
 | **合计（非对抗全量）** | **1,540** | **84.35%** | **1,299 / 114 / 127** | **90.19%** | **1,389 / 151** |
 
-注：`cat=1` 多跳在 `mcs-strict` 下有 `69` 题判 `PARTIAL`（多因多要点答案缺一或保守表述），在二档 `mem0_prompt` 下大多计入 `CORRECT`（`67.73% → 85.46%`）；`cat=3` 开放推理（`52.08% / 56.25%`）是当前最明确的短板。
+两套语义评分在多跳题上的差异最大。严格裁判给出的 69 道部分正确中，48 道在二分类下判对。开放推理是两种口径下正确率最低的类别。
 
-## 分会话明细与新旧对照
+## 10 组对话明细
 
-| 分组 / 会话 | 来源 | 题数 | 题均 Token | 原始 F1 | `mcs-strict` | `mem0_prompt` |
-|---|---|---:|---:|---:|---:|---:|
-| `conv-26` | 新建 | 152 | 44,001 | 11.81% | 87.50%（133） | 94.08%（143） |
-| `conv-41` | 新建 | 152 | 44,710 | 11.19% | 90.79%（138） | 96.05%（146） |
-| `conv-43` | 新建 | 178 | 41,048 | 10.20% | 79.78%（142） | 85.96%（153） |
-| `conv-44` | 新建 | 123 | 45,727 | 12.35% | 83.74%（103） | 88.62%（109） |
-| `conv-47` | 新建 | 150 | 37,056 | 9.71% | 82.00%（123） | 88.00%（132） |
-| **新建 5 组合计** | — | **755** | — | — | **84.64%（639/755）** | **90.46%（683/755）** |
-| `conv-30` | 既有 | 81 | 44,040 | 8.82% | 92.59%（75） | 96.30%（78） |
-| `conv-42` | 既有 | 199 | 46,134 | 9.05% | 80.40%（160） | 88.94%（177） |
-| `conv-48` | 既有 | 191 | 44,685 | 10.10% | 86.39%（165） | 90.05%（172） |
-| `conv-49` | 既有 | 156 | 47,062 | 10.51% | 80.77%（126） | 89.10%（139） |
-| `conv-50` | 既有 | 158 | 45,948 | 9.69% | 84.81%（134） | 88.61%（140） |
-| **既有 5 组合计** | — | **785** | — | — | **84.08%（660/785）** | **89.94%（706/785）** |
+表中分数为正确题数 / 题目总数。[下载 1,986 题逐题评分 CSV](v030-scores-20261228.csv)，用会话 ID 和原始题号定位每题。二分类的空白单元格表示该类不适用。
 
-## 效率、工具统计与已知边界
+| 会话 | 严格评分 · 非对抗 | 严格评分 · 对抗 | 严格评分 · 全部 | 二分类 · 非对抗 |
+|---|---:|---:|---:|---:|
+| conv-26 | 133/152 | 46/47 | 179/199 | 143/152 |
+| conv-30 | 75/81 | 24/24 | 99/105 | 78/81 |
+| conv-41 | 138/152 | 41/41 | 179/193 | 146/152 |
+| conv-42 | 160/199 | 61/61 | 221/260 | 177/199 |
+| conv-43 | 142/178 | 63/64 | 205/242 | 153/178 |
+| conv-44 | 103/123 | 35/35 | 138/158 | 109/123 |
+| conv-47 | 123/150 | 40/40 | 163/190 | 132/150 |
+| conv-48 | 165/191 | 48/48 | 213/239 | 172/191 |
+| conv-49 | 126/156 | 40/40 | 166/196 | 139/156 |
+| conv-50 | 134/158 | 46/46 | 180/204 | 140/158 |
+| **合计** | **1,299/1,540** | **444/446** | **1,743/1,986** | **1,389/1,540** |
 
-- **工具总调用**（`1,540` 题，均 `12.44` 次/题）：`read_source = 9,371`（`6.09/题`）、`search = 8,011`（`5.20/题`）、`associate = 1,076`（`0.70/题`）、`timeline = 301`（`0.20/题`）、`restore = 291`（`0.19/题`）、`recall = 79`（`0.05/题`）、`events_for = 36`（`0.02/题`）。
-- **读取覆盖与去重**：`reads = 8,624`（`new_reads = 4,504`、`earlier_turn_dup = 3,988`、`dup_only_read_turns = 2,676`）；`cache_hit = 3,313`、`overlap_dedup = 982`、`duplicate_evidence = 979`；`focus = 67`、`conclude = 55`。重复回读占比仍有进一步压缩空间。
-- **原始 F1 为 `10.33%` 的原因**：本轮采用 `--answer-format default` 输出带原文引证、日期与限定条件的完整自然语言回答，未经短答案格式抽取，因此词级 F1 不能反映语义正确率。
-- **总成本**：新建 5 组 `10,661,083` + 全量 `1,540` 题 QA `67,857,686` + 双裁判 `1,832,126` = **`80,350,895` token**。
+## 成本与查询效率
 
-## 复现与产物
+| 题组 | 查询 Token | 题均 Token | 严格裁判 Token | 行为分类 Token |
+|---|---:|---:|---:|---:|
+| 非对抗题 | 67,857,686 | 44,063 | 759,786 | 651,866 |
+| 对抗题 | 17,168,883 | 38,495 | 235,413 | 206,125 |
+| **全部** | **85,026,569** | **42,813** | **995,199** | **857,991** |
 
-- 本地完整原始产物位于 `bench/locomo/outputs/full-official-v030-state-1540-20261228/`（含 `qa/`、`judge_mcs_strict/`、`judge_mem0_prompt/`、`summary.json`），新建图库位于 `bench/locomo/outputs/heldout-conv-{26,41,43,44,47}-v030-full/graph.db`。
-- 关键命令：
-  ```powershell
-  python -X utf8 -u -m bench.locomo.turn_agent_ingest OUT --sample conv-26 `
-    --window-turns 5 --prev-window 2 --max-steps 7 --model DeepSeek-V4.1-Flash-1017 `
-    --base-url https://www.moyu.cn/v1 --window 50000 --cap 6000000 `
-    --auto-split --maintain-rounds 2 --summarize-hubs --checkpoints
+非对抗题二分类裁判另计 1,072,340 token。查询与全部评分合计 **87,952,099 token**。图库中 5 组来自已有数据库，另 5 组建图消耗 10,661,083 token。计入这部分建图后合计 98,613,182 token，未计入已有图库的历史建图成本。
 
-  python -X utf8 -u -m bench.locomo.eval_existing_graph QA_OUT --source-db DB `
-    --sample conv-26 --count 500 --seed 42 --exclude-adversarial --turn-lines `
-    --temperature 0.0 --metacognition-mode state --answer-format default `
-    --answer-thinking disabled --workers 10 --cap 25000000 --resume
-  ```
+全部 1,986 题共调用工具 23,978 次，其中原文回读 11,082 次，搜索 10,788 次。非对抗题的原始词级 F1 为 10.33%，原始回答包含引证和解释。
+
+## 复现
+
+使用冻结版引擎和本仓库的评测脚本。每个会话对应一份图库，`QA_ROOT` 和 `ADV_ROOT` 下分别保留以会话 ID 命名的结果目录。以下以 `conv-26` 为例，其他会话使用对应的 ID 与图库。`--only-adversarial` 仅控制题目选择，Agent 不接收类别标记。
+
+```powershell
+python -m bench.locomo.turn_agent_ingest OUT --sample conv-26 `
+  --window-turns 5 --prev-window 2 --max-steps 7 --model DeepSeek-V4.1-Flash-1017 `
+  --base-url https://www.moyu.cn/v1 --window 50000 --cap 6000000 `
+  --auto-split --maintain-rounds 2 --summarize-hubs --checkpoints
+
+python -m bench.locomo.eval_existing_graph QA_ROOT/conv-26 --source-db DB `
+  --sample conv-26 --count 500 --seed 42 --exclude-adversarial --turn-lines `
+  --temperature 0.0 --metacognition-mode state --answer-format default `
+  --answer-thinking disabled --workers 10 --cap 25000000 --resume
+
+python -m bench.locomo.eval_existing_graph ADV_ROOT/conv-26 --source-db DB `
+  --sample conv-26 --count 500 --seed 42 --only-adversarial --turn-lines `
+  --temperature 0.0 --metacognition-mode state --answer-format default `
+  --answer-thinking disabled --workers 8 --cap 3675000 --resume
+
+python -m bench.locomo.judge_eval STRICT/conv-26 --sample conv-26 --run state=QA_ROOT/conv-26 --all-non-adversarial
+python -m bench.locomo.judge_eval ADV_STRICT/conv-26 --sample conv-26 --run state=ADV_ROOT/conv-26
+python -m bench.locomo.judge_eval BINARY/conv-26 --sample conv-26 --run state=QA_ROOT/conv-26 --all-non-adversarial --judge-template TEMPLATE.json
+```
+
+对抗题每组查询额度按题数乘 75,000 再加 150,000 设置。对全部会话进行行为分类时执行以下命令。
+
+```powershell
+python -m bench.abstention_eval NORMAL_LABELS --locomo QA_ROOT --workers 10 --cap 1500000
+python -m bench.abstention_eval ADV_LABELS --locomo ADV_ROOT --only-null --workers 16 --cap 500000
+```

@@ -160,12 +160,15 @@ def sessions(record, *, speaker_identity=False, chunk_chars=1400, layouts=None):
             yield key, format_session_text(session), turns
 
 
-def select_questions(record, count, seed, *, exclude_adversarial=False):
+def select_questions(record, count, seed, *, exclude_adversarial=False, only_adversarial=False):
+    if exclude_adversarial and only_adversarial:
+        raise ValueError("Conflicting adversarial filters")
     if count is not None and count < 1:
         raise ValueError("Question count must be positive")
     rows = [
         (i, q) for i, q in enumerate(record["qa"])
-        if not exclude_adversarial or q["category"] != 5
+        if (not exclude_adversarial or q["category"] != 5)
+        and (not only_adversarial or q["category"] == 5)
     ]
     if count is None or count >= len(rows):
         return rows

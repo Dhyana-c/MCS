@@ -181,6 +181,7 @@ def test_aligned_event_metric_penalizes_extras_and_uses_union():
 
     ref = ["a", "b", "c"]
     assert score_aligned_events(ref, ref)["final_score"] == 1
+    assert score_aligned_events(tuple(ref), ref)["final_score"] == 1
     assert score_aligned_events(ref, ref[::-1])["final_score"] == 0
     assert score_aligned_events(ref, [])["final_score"] == 0
     extra = _align_events(ref, "A\nX\nC", lambda ref, line: ref == line.lower())

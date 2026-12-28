@@ -2,6 +2,19 @@
 
 > 评测入口文档。各评测类型的详细说明见各自的 README。
 
+## MCS v0.3.0 冻结评测
+
+| 数据集 | 题目覆盖 | 主要结果 | 逐题结果 |
+|---|---|---|---|
+| [LoCoMo](locomo/reports/full-official-v030-state-1540-20261228.md) | 1,540 道非对抗题和 446 道对抗题 | 严格语义评分 87.76%，非对抗题二分类 90.19% | [CSV](locomo/reports/v030-scores-20261228.csv) |
+| [MultiHop-RAG](multihop_rag/reports/full_v030_state_20261228.md) | 2,255 道有答案题和 301 道无答案题 | 原文片段 Hits@10 为 93.79%，无答案题拒答或纠正前提占 81.40% | [CSV](multihop_rag/reports/v030-scores-20261228.csv) |
+
+## BEAM 100K 全量评测
+
+[中文报告](beam/reports/beam-100k-state-20261229.md) · [English report](beam/reports/beam-100k-state-20261229.en.md) · [逐题评分](beam/reports/beam-100k-state-scores-20261229.csv)
+
+20 组对话共 400 题，逐题评分均值为 79.62%。
+
 ## 跨语料配对报告
 
 [已读区间与摘录归属](reports/read-coverage-20261227.md) · [逐题指标与调用统计](reports/read-coverage-20261227.csv)

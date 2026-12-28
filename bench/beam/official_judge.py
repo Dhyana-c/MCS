@@ -426,7 +426,7 @@ def score_aligned_events(reference: list[str], predicted: list[str]) -> dict:
     precision = matches / max(1, matches + extra)
     recall = matches / max(1, matches + missed)
     f1 = 2 * matches / max(1, 2 * matches + extra + missed)
-    union = list(dict.fromkeys(reference + predicted))
+    union = list(dict.fromkeys([*reference, *predicted]))
 
     def ranks(events):
         rank = {event: i for i, event in enumerate(events)}

@@ -1,5 +1,7 @@
 # LoCoMo 对话记忆评测
 
+[MCS v0.3.0 全量冻结评测（1,986 题）](reports/full-official-v030-state-1540-20261228.md) · [逐题评分](reports/v030-scores-20261228.csv)
+
 ## 原始 LoCoMo-10 的盲评
 
 `native_eval`、`eval_existing_graph` 和 `full_context_eval` 读取
