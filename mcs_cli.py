@@ -17,6 +17,7 @@ from mcs.__main__ import main as mcs_main
 from mcs.core.config_env import resolve_settings
 from mcs.core.doctor import format_doctor_report, run_doctor
 from mcs.core.graph import Graph
+from mcs.core.index import configured_embedding
 from mcs.core.models import main as models_main
 from mcs.core.request_budget import RequestBudget
 from mcs_agent.__main__ import main as agent_main
@@ -41,6 +42,14 @@ def _run_serve(argv: list[str]) -> None:
     parser.add_argument(
         "--lang", choices=("en", "zh"), default="en", help="Language for --demo sample data."
     )
+    parser.add_argument(
+        "--vectors", action="store_true", help="Enable HTTP embedding vector search."
+    )
+    parser.add_argument(
+        "--embedding",
+        choices=("auto", "local", "http", "off"),
+        help="Embedding backend mode (overrides MCS_EMBEDDING).",
+    )
     args = parser.parse_args(argv)
     try:
         from mcs_agent.app import run
@@ -48,6 +57,11 @@ def _run_serve(argv: list[str]) -> None:
         raise SystemExit(
             'Web UI dependencies missing. Install with: pip install "mcs-core[agent]"'
         ) from exc
+    encoder = (
+        configured_embedding(vectors=args.vectors, mode=args.embedding)
+        if (args.vectors or args.embedding)
+        else None
+    )
     run(
         host=args.host,
         port=args.port,
@@ -55,6 +69,7 @@ def _run_serve(argv: list[str]) -> None:
         demo=args.demo,
         allow_estimate=args.allow_estimate,
         demo_lang=args.lang,
+        embedding=encoder,
     )
 
 
@@ -210,6 +225,10 @@ def main(argv: list[str] | None = None) -> int:
             "  mcs install-host              Configure Claude Code / Codex MCP and Skill\n"
             "  mcs ingest <path>             Ingest a file or directory into a Graph DB\n"
             '  mcs query "<question>"        Ask a question using the ReAct memory agent\n'
+            "  mcs evaluate <jsonl>          Run small smoke evaluation JSONL\n"
+            "  mcs plan|maintain|reindex     Inspect pressure, compact hubs, rebuild vectors\n"
+            "  mcs supplement <source_id>    Retry/repair pending facts for a source\n"
+            "  mcs history|undo|review|source|replay  Inspect lineage, undo, replay traces\n"
             "  mcs migrate --source --target Rebuild a legacy plugin DB read-only\n"
         )
         return 0

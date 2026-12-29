@@ -8,7 +8,19 @@
 
 [2026-12-27 配对报告](../bench/reports/review-20261227.md)对比两版代码在 MultiHop-RAG、LoCoMo 和 BEAM 的同题表现，另用固定检索结果分离末轮复核的影响。该实验复用现有图库，不能衡量建图质量变化。
 
-## 最新全量结果
+## 最新全量冻结结果（`v0.3.0`）
+
+`mcs-core==0.3.0`（`DeepSeek-V4.1-Flash-1017`、本地 `BGE-M3`、`metacognition_mode="state"`、`50K` 检索窗口、默认提示词）已完成三套评测：
+
+| 评测集 | 规模 | 核心结果 | 报告 |
+|---|---|---|---|
+| **MultiHop-RAG** | `2,556` 题（`2,255` 有效 + `301` 无答案） | 片段 `Hits@10 93.79%` / `MRR@10 76.67%` / `MAP@10 41.43%`；固定块 `Hits@10 93.08%` / `MRR@10 70.48%`；题均 `54,667` token（较 `v3` `-37.2%`）；无答案拒答/纠偏 `81.40%` | [full_v030_state_20261228.md](../bench/multihop_rag/reports/full_v030_state_20261228.md) |
+| **LoCoMo** | 10 会话 / `1,986` 题（`1,540` 非对抗 + `446` 对抗） | 全量严格 `87.76%`；非对抗严格 `84.35%` / 二分类 `90.19%`；对抗严格 `99.55%`（拒答/纠偏行为 `87.89%`）；题均 `42,813` token | [full-official-v030-state-1540-20261228.md](../bench/locomo/reports/full-official-v030-state-1540-20261228.md) |
+| **BEAM 100K / 500K** | 20 / 35 会话（`400` / `700` 题） | `79.62%`（`72,349` tok/题）→ `77.89%`（`70,530` tok/题）；`ordering` 辅助 `10.04%` / `8.54%` | [beam-100k-500k-20261229.md](../bench/beam/reports/beam-100k-500k-20261229.md) |
+
+模块与工具贡献拆解见[工具影响分析](../bench/reports/tool-impact-v030.md)与[模块贡献归因](../bench/reports/component-attribution-20261229.md)。
+
+### 归档对照：V3 全量评测（2026-12-20）
 
 [2026-12-20 全量 V3 实验报告](../bench/multihop_rag/reports/full_v3_20261220.md)覆盖全部 2,556 题，采用 [V3 英文评测提示](../bench/multihop_rag/profiles/english_v3.json)，以官方文本匹配脚本评分 2,255 道有答案题。实际回读片段 Hits@10 为 94.81%，对应固定块为 93.04%。两种口径的 MRR@10 分别是 67.45% 和 61.38%，平均累计 87,115 token/题。下文的历史文档级指标基于文章 ID 匹配，与全量文本证据指标分别理解。
 
@@ -66,7 +78,7 @@
 
 ## 真实模型小样本
 
-将 `MCS_API_KEY` 和 `MCS_MODEL` 配置到当前进程环境。CLI 不自动读取 .env。默认 provider 为 deepseek；也支持 openai、claude、ollama 和显式的 `--base-url`。检查 `MCS_BASE_URL` 是否指向预期服务，再使用真实凭据。仅将允许发送给模型的语料用于评测。
+将 `MCS_API_KEY` 和 `MCS_MODEL` 配置到当前进程环境或运行目录的 `.env` 文件。CLI **默认自动读取 `.env`**（设 `MCS_NO_DOTENV=1` 可禁用）。默认 provider 为 deepseek；也支持 openai、claude、ollama 和显式的 `--base-url`。检查 `MCS_BASE_URL` 是否指向预期服务，再使用真实凭据。仅将允许发送给模型的语料用于评测。
 
 以下命令会发起模型调用。先评测三段合成语料。同一 db 再跑会复用建图结果。比较不同抽取版本时使用不同的空库。删除或替换原文前先保留旧库，当前不支持原地更改同一文档的片段。
 

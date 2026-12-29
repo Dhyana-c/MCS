@@ -232,11 +232,11 @@ def test_from_file_missing_llm_provider_raises(tmp_path):
 
 
 def test_from_file_no_llm_section(tmp_path):
-    """无 llm 段 → from_file 产出 llm=None（build 时再由步骤0 报缺 LLM）。"""
+    """无 llm 段 → from_file 产出 llm=None（build 时再由步骤0 报缺 LLM），相对 db_path 按 yaml 目录解析。"""
     agent_yaml = _write_yaml(tmp_path, "agent.yaml", {"db_path": "x.db"})
     cfg = AgentConfig.from_file(agent_yaml)
     assert cfg.llm is None
-    assert cfg.db_path == "x.db"
+    assert cfg.db_path == str((tmp_path / "x.db").resolve())
 
 
 def test_from_file_mcs_config_path(tmp_path):
@@ -317,3 +317,47 @@ def test_mcs_config_token_budget_preserved_and_overridable(tmp_path, tmp_db):
     )
     cfg = AgentConfig.from_file(yaml_path)
     assert cfg.view_bytes == 3072
+
+
+def test_agent_config_from_file_expands_env_and_resolves_relative_paths(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from mcs.utils.env_expand import EnvExpansionError
+
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir()
+    mcs_yaml = cfg_dir / "nested_mcs.yaml"
+    mcs_yaml.write_text(
+        "write_llm: deepseek_llm\n"
+        "plugin_configs:\n"
+        "  deepseek_llm:\n"
+        "    api_key: ${TEST_MCS_KEY}\n"
+        "    model: deepseek-chat\n",
+        encoding="utf-8",
+    )
+    agent_yaml = cfg_dir / "agent.yaml"
+    agent_yaml.write_text(
+        "llm:\n"
+        "  provider: deepseek\n"
+        "  model: deepseek-chat\n"
+        "  api_key: ${TEST_MCS_KEY}\n"
+        "mcs_config: nested_mcs.yaml\n"
+        "db_path: data/mem.db\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TEST_MCS_KEY", raising=False)
+    with pytest.raises(EnvExpansionError, match="TEST_MCS_KEY"):
+        AgentConfig.from_file(str(agent_yaml))
+
+    monkeypatch.setenv("TEST_MCS_KEY", "sk-env-ok")
+    cfg = AgentConfig.from_file(str(agent_yaml))
+    assert cfg.llm is not None and cfg.llm.api_key == "sk-env-ok"
+    assert cfg.mcs_config is not None
+    assert cfg.mcs_config.plugin_configs["deepseek_llm"]["api_key"] == "sk-env-ok"
+    assert cfg.db_path == str((cfg_dir / "data" / "mem.db").resolve())
+
+    bad_yaml = cfg_dir / "bad.yaml"
+    bad_yaml.write_text("- not-a-mapping\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping"):
+        AgentConfig.from_file(str(bad_yaml))
+    assert Path(str(agent_yaml)).is_file()

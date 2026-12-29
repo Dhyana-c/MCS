@@ -188,3 +188,36 @@ def test_installer_protects_modified_skill_on_uninstall_and_backs_up_on_install(
     )
     assert skill_file.with_suffix(".md.bak").read_text(encoding="utf-8") == "# custom user skill\n"
     assert skill_file.read_text(encoding="utf-8") == load_skill_text()
+
+
+def test_codex_installer_refuses_subtable_and_warns_on_missing_cli(tmp_path: Path, monkeypatch):
+    import mcs_mcp.installer as installer_mod
+
+    project = tmp_path / "proj"
+    home = tmp_path / "home"
+    (project / ".codex").mkdir(parents=True)
+    cfg = project / ".codex" / "config.toml"
+    cfg.write_text(
+        '[mcp_servers.mcs]\ncommand = "mcs-mcp"\nargs = []\n\n'
+        '[mcp_servers.mcs.env]\nFOO = "bar"\n',
+        encoding="utf-8",
+    )
+    db_file = tmp_path / "mem.db"
+    entry = {"command": "mcs-mcp", "args": ["--host-native", "--db", str(db_file)]}
+    with pytest.raises(ValueError, match="subtable"):
+        install_host(
+            host="codex",
+            project_dir=project,
+            home_dir=home,
+            db_path=db_file,
+            entry_override=entry,
+        )
+
+    monkeypatch.setattr(installer_mod.shutil, "which", lambda name: None)
+    clean_proj = tmp_path / "clean_proj"
+    clean_proj.mkdir()
+    report = install_host(
+        host="claude", project_dir=clean_proj, home_dir=home, db_path=db_file, dry_run=True
+    )
+    assert any("falling back" in w for w in report["warnings"])
+    assert report["command"]

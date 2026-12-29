@@ -17,7 +17,7 @@ pip install -e ".[mcp]"   # 或 pip install "mcs-core[mcp]"
 
 ## 2. 宿主驱动无密钥模式（`--host-native`）
 
-> **实验性质（Experimental）**：本模式及配套的 `learn` 四阶段协议、`revise` 提案、`mcs revisions` 审批命令、`mcs install-host` 安装器与 `mcs-memory` Skill 已通过单测和真实子进程 stdio 离线往返测试，但**尚未**在 Claude Code 或 Codex 真机交互会话中完成端到端验收（Codex CLI 在开发验证机未安装）。生产重要资料使用前请先在副本库上试用。
+> **Preview（待真机交互验收）**：本模式及配套的 `learn` 四阶段协议、`revise` 提案、`mcs install-host` 安装器与 `mcs-memory` Skill 已通过单测和真实子进程 stdio 离线往返测试，但**尚未**在 Claude Code 或 Codex 真机交互会话中完成端到端验收（Codex CLI 在开发验证机未安装）。CLI 参数现采用严格校验（未知参数直接报错退出）；Codex 配置如包含 `[mcp_servers.mcs.*]` 子表会显式报冲突避免误删；`mcs revisions` 人工审批命令已通过副本库表级核验。生产重要资料使用前请先在副本库上试用。
 
 ### 一键安装 Skill 与 MCP 配置
 
@@ -34,7 +34,7 @@ mcs install-host --host codex --allow-learn --allow-revise
 mcs install-host --host claude --uninstall
 ```
 
-遇到同名 `mcs` 配置冲突时会直接报错而不覆盖；若显式将 `--db` 设在项目目录内，会提醒加入 `.gitignore`。
+遇到同名 `mcs` 配置或 `[mcp_servers.mcs.*]` 子表冲突时会直接报错而不覆盖；若 `mcs-mcp` 不在 `PATH` 会提示实际回退的可执行路径；若显式将 `--db` 设在项目目录内，会提醒加入 `.gitignore`。
 
 ### 手动启动参数
 

@@ -13,6 +13,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python -c "import os, tomllib; tag=os.environ['GITHUB_REF_NAME'].lstrip('vV'); ver=tomllib.loads(open('pyproject.toml','rb').read().decode('utf-8'))['project']['version']; assert tag == ver, f'tag {tag!r} != pyproject version {ver!r}'; print('VERSION_OK', ver)"
       - name: Build distributions
         run: |
           python -m pip install --upgrade pip build

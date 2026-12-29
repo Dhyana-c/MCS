@@ -16,6 +16,9 @@ import json
 import logging
 import os
 import re
+import sys
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -32,8 +35,9 @@ except ImportError as exc:  # pragma: no cover - core-only install
 from mcs.core.config_env import resolve_settings
 from mcs.core.graph import Graph
 from mcs.core.index import configured_embedding
+from mcs.core.llms.base import OutputTruncated
 from mcs.core.quickstart import get_quickstart_story, load_quickstart_demo
-from mcs.core.request_budget import RequestBudget
+from mcs.core.request_budget import BudgetError, RequestBudget, TooLarge
 from mcs.entities.config import MCSConfig
 from mcs.stores.graph_store import REALITY
 from mcs_agent.builder import AgentBuilder, AgentConfig, LLMConfig
@@ -57,6 +61,11 @@ _trace_logger.setLevel(logging.INFO)
 if not _trace_logger.handlers:
     _trace_logger.addHandler(logging.StreamHandler())
     _trace_logger.propagate = False
+_logger = logging.getLogger(__name__)
+_MAX_CACHED_TRACES = 64
+_MAX_CHAT_CHARS = 1_000_000
+_MAX_INGEST_CHARS = 10_000_000
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 class ChatRequest(BaseModel):
@@ -120,16 +129,47 @@ def serialize_trace(chat_trace: ChatTrace | None) -> dict[str, Any] | None:
 
 def _attach_trace_hook(app: FastAPI, agent: Any) -> None:
     app.state.last_trace = None
+    app.state.traces = OrderedDict()
+    app.state.trace_lock = threading.Lock()
     existing = getattr(agent, "on_trace", None)
     if not hasattr(agent, "on_trace"):
         return
 
     def _capture(chat_trace: ChatTrace) -> None:
-        app.state.last_trace = serialize_trace(chat_trace)
+        serialized = serialize_trace(chat_trace)
+        with app.state.trace_lock:
+            app.state.last_trace = serialized
+            if serialized and serialized.get("run_id"):
+                app.state.traces[serialized["run_id"]] = serialized
+                app.state.traces.move_to_end(serialized["run_id"])
+                while len(app.state.traces) > _MAX_CACHED_TRACES:
+                    app.state.traces.popitem(last=False)
         if callable(existing):
             existing(chat_trace)
 
     agent.on_trace = _capture
+
+
+def _chat_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, TooLarge):
+        return HTTPException(status_code=413, detail=str(exc))
+    if isinstance(exc, BudgetError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, OutputTruncated):
+        return HTTPException(status_code=502, detail="Upstream LLM output was truncated.")
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    status = getattr(exc, "status_code", None)
+    name = type(exc).__name__
+    if status in (401, 403) or name in ("AuthenticationError", "PermissionDeniedError"):
+        return HTTPException(status_code=502, detail="Upstream LLM authentication failed.")
+    if status == 429 or name == "RateLimitError":
+        return HTTPException(status_code=429, detail="Upstream LLM rate limit exceeded.")
+    if isinstance(exc, TimeoutError) or name == "APITimeoutError":
+        return HTTPException(status_code=504, detail="Upstream LLM request timed out.")
+    if status in (500, 502, 503, 504) or name in ("APIConnectionError", "InternalServerError"):
+        return HTTPException(status_code=502, detail="Upstream LLM service unavailable.")
+    return HTTPException(status_code=500, detail=f"Internal error ({name})")
 
 
 def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
@@ -158,15 +198,36 @@ def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
 
     @app.post("/chat", response_model=ChatResponse)
     def chat(req: ChatRequest) -> ChatResponse:
-        reply = agent.chat(req.message)
+        if len(req.message) > _MAX_CHAT_CHARS:
+            raise HTTPException(
+                status_code=413, detail=f"message exceeds {_MAX_CHAT_CHARS} characters"
+            )
+        try:
+            reply = agent.chat(req.message)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _logger.warning("POST /chat failed", exc_info=True)
+            raise _chat_http_error(exc) from exc
         return ChatResponse(reply=reply)
 
     @app.get("/trace/latest")
-    def trace_latest() -> dict[str, Any]:
+    def trace_latest(run_id: str | None = None) -> dict[str, Any]:
+        lock = getattr(app.state, "trace_lock", None)
+        traces = getattr(app.state, "traces", None)
+        if lock is not None:
+            with lock:
+                if run_id and isinstance(traces, dict):
+                    return {"trace": traces.get(run_id)}
+                return {"trace": getattr(app.state, "last_trace", None)}
         return {"trace": getattr(app.state, "last_trace", None)}
 
     @app.post("/ingest")
     def ingest(req: IngestRequest) -> dict[str, Any]:
+        if len(req.text) > _MAX_INGEST_CHARS:
+            raise HTTPException(
+                status_code=413, detail=f"text exceeds {_MAX_INGEST_CHARS} characters"
+            )
         text = req.text.strip()
         if not text:
             raise HTTPException(status_code=400, detail="text must not be empty")
@@ -239,7 +300,7 @@ def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
         return result
 
     @app.get("/events")
-    def list_events(limit: int = 20, universe: str = REALITY) -> dict[str, Any]:
+    def list_events(limit: int = 20) -> dict[str, Any]:
         memory = getattr(agent, "memory", None)
         store = getattr(memory, "store", None)
         if store is None or not callable(getattr(store, "rows", None)):
@@ -248,7 +309,7 @@ def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
         rows = store.rows(
             "SELECT id, raw, content, start, anchor FROM active_events "
             "WHERE universe=? ORDER BY COALESCE(start, recorded) DESC, id LIMIT ?",
-            universe,
+            REALITY,
             safe_limit,
         )
         return {
@@ -402,10 +463,12 @@ def build_agent_from_env(
     *,
     db_path: str | None = None,
     allow_estimate: bool | None = None,
+    embedding: Any | None = None,
 ) -> MemoryAgent:
     """Build a production ``MemoryAgent`` from unified ``MCS_*`` vars or legacy ``MCS_CONFIG``."""
     settings = resolve_settings(db_path=db_path, allow_estimate=allow_estimate)
     config_path = os.environ.get("MCS_CONFIG")
+    resolved_embedding = configured_embedding() if embedding is None else embedding
 
     if config_path:
         api_key = os.environ.get("AGENT_LLM_API_KEY") or settings.api_key
@@ -430,7 +493,7 @@ def build_agent_from_env(
         )
         config = AgentConfig(
             llm=llm,
-            embedding=configured_embedding(),
+            embedding=resolved_embedding,
             mcs_config=mcs_config,
             db_path=db_path,
             request_budget=RequestBudget(strict=False),
@@ -458,7 +521,7 @@ def build_agent_from_env(
     )
     config = AgentConfig(
         llm=llm,
-        embedding=configured_embedding(),
+        embedding=resolved_embedding,
         db_path=settings.db_path,
         request_budget=RequestBudget(strict=False),
         on_trace=_log_trace_summary,
@@ -474,20 +537,28 @@ def run(
     demo: bool = False,
     allow_estimate: bool = False,
     demo_lang: str = "en",
+    embedding: Any | None = None,
 ) -> None:
     """Start uvicorn serving the built-in four-panel Web UI."""
     import uvicorn
+
+    if host not in _LOCAL_HOSTS:
+        sys.stderr.write(
+            f"warning: binding MCS Web UI to {host!r} exposes an unauthenticated server. "
+            "Do not expose it to untrusted networks without a reverse proxy and auth.\n"
+        )
 
     if demo:
         agent = build_demo_agent(db_path=db_path or ":memory:", lang=demo_lang)
         mode = "demo"
     else:
-        if db_path is None and not allow_estimate:
+        if db_path is None and not allow_estimate and embedding is None:
             agent = build_agent_from_env()
         else:
             agent = build_agent_from_env(
                 db_path=db_path,
                 allow_estimate=True if allow_estimate else None,
+                embedding=embedding,
             )
         mode = "live"
     try:

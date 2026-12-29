@@ -15,6 +15,8 @@ CLI **默认自动读取 `.env`**（可设 `MCS_NO_DOTENV=1` 禁用），也可�
 | `MCS_BASE_URL` | OpenAI / Anthropic 兼容端点 | 可选，覆盖 provider 默认地址 |
 | `MCS_AUTH_TOKEN` | Claude Bearer 授权 | 仅 `migrate --provider claude` 读取 |
 | `MCS_LLM_TIMEOUT` | 单次 LLM 请求超时（秒） | 可选，默认 600；对所有模型适配器生效 |
+| `MCS_LLM_RETRIES` | 瞬时网络/429/5xx 错误重试次数 | 可选，默认 2（非负整数）；失败先归还预算预留再退避重试，鉴权/额度错误不重试 |
+| `MCS_EMBEDDING` | 向量后端模式（`auto`/`local`/`http`/`off`） | `mcs serve` 也支持 `--embedding` / `--vectors` 覆盖 |
 
 常用 CLI 标志：`--provider`（`deepseek` / `openai` / `claude` / `ollama`）、`--thinking`（`enabled` / `disabled`，仅 OpenAI 兼容适配器）、`--window` / `--working` / `--output` / `--total`、`--allow-estimate`（启用 UTF-8 字节估算）、`--vectors`、`--auto-split`、`--trace-db`。
 
@@ -26,12 +28,12 @@ CLI **默认自动读取 `.env`**（可设 `MCS_NO_DOTENV=1` 禁用），也可�
 llm:
   provider: deepseek            # deepseek / ollama / claude / openai
   model: deepseek-chat
-  api_key: ""                   # 建议在 Python 中从环境变量注入；AgentConfig.from_file 不做 ${VAR} 展开
+  api_key: ${MCS_API_KEY}       # 支持 ${VAR} 环境变量插值（缺失立即报错）
   base_url: https://api.deepseek.com
   # auth_token: ...             # 仅 claude
 
-db_path: memory.db
-# mcs_config: mcs.yaml          # 可选：指向独立 mcs.yaml（使用 MCSConfig.from_file 解析）
+db_path: memory.db              # 相对路径按 agent.yaml 所在目录解析
+# mcs_config: mcs.yaml          # 可选：指向独立 mcs.yaml（相对路径按 agent.yaml 目录解析）
 # storage: graph                # 仅接受 null 或 "graph"
 thinking: disabled              # 可选：enabled / disabled（仅 OpenAI 兼容）
 view_bytes: 12000                 # 可选；不传时若配置了 mcs_config 则沿用其 token_budget
@@ -55,7 +57,7 @@ tools:
   params: {}                    # 按工具名覆盖默认参数
 ```
 
-> **注意**：`AgentConfig.from_file` 当前**不会展开 `${VAR}`**；不要把真实密钥硬编码进仓库内的 `agent.yaml`。
+> **注意**：`AgentConfig.from_file` 已支持 `${VAR}` 环境变量插值（引用缺失时 fail-fast），相对 `mcs_config` 和 `db_path` 会按配置文件所在目录解析。不要把真实密钥硬编码进仓库内的 `agent.yaml`。
 
 ## 3. `MCSConfig` 兼容 YAML（`mcs.yaml`）
 

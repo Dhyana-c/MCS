@@ -10,10 +10,55 @@ from mcs.core.request_budget import BudgetError, RequestBudget, guard
 
 # Per-request ceiling for the built-in SDK adapters; ``MCS_LLM_TIMEOUT`` (seconds) overrides it.
 DEFAULT_TIMEOUT_SECONDS = 600.0
+# Default retry count for transient transport/5xx/429 errors; ``MCS_LLM_RETRIES`` overrides it.
+DEFAULT_MAX_RETRIES = 2
+_MAX_RETRY_BACKOFF_SECONDS = 8.0
+_TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+_TRANSIENT_ERROR_NAMES = {
+    "RateLimitError",
+    "APIConnectionError",
+    "APITimeoutError",
+    "InternalServerError",
+    "ServiceUnavailableError",
+    "OverloadedError",
+}
+_NON_RETRYABLE_STATUS_CODES = {400, 401, 402, 403, 404, 422}
 
 
 class OutputTruncated(ValueError):
     """Raised when the provider stopped generation due to its output token limit."""
+
+
+def resolve_max_retries(max_retries: int | None = None) -> int:
+    """Resolve transient retry count: explicit arg, ``MCS_LLM_RETRIES``, or default."""
+    raw = os.environ.get("MCS_LLM_RETRIES", "").strip() if max_retries is None else str(max_retries)
+    if not raw:
+        return DEFAULT_MAX_RETRIES
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError("MCS_LLM_RETRIES must be a non-negative integer") from exc
+    if value < 0:
+        raise ValueError("MCS_LLM_RETRIES must be a non-negative integer")
+    return value
+
+
+def is_transient_llm_error(exc: BaseException) -> bool:
+    """Return True only for transient transport, timeout, rate-limit, or 5xx errors."""
+    if isinstance(exc, (BudgetError, OutputTruncated, KeyboardInterrupt, SystemExit)):
+        return False
+    status = getattr(exc, "status_code", None)
+    if status in _NON_RETRYABLE_STATUS_CODES:
+        return False
+    if status in _TRANSIENT_STATUS_CODES:
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return type(exc).__name__ in _TRANSIENT_ERROR_NAMES
+
+
+def retry_backoff_seconds(attempt: int) -> float:
+    return min(_MAX_RETRY_BACKOFF_SECONDS, 0.5 * (2**attempt))
 
 
 def request_timeout(timeout: float | None = None) -> float:

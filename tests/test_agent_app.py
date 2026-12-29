@@ -303,3 +303,85 @@ def test_build_agent_from_env_with_allow_estimate_serves_chat_and_graph(monkeypa
     except RuntimeError:
         pass
     assert closed == [True]
+
+
+def test_chat_maps_typed_errors_without_leaking_secrets():
+    from mcs.core.llms.base import OutputTruncated
+    from mcs.core.request_budget import BudgetError, TooLarge
+
+    class _StatusError(Exception):
+        def __init__(self, status_code: int, message: str):
+            super().__init__(message)
+            self.status_code = status_code
+
+    cases = [
+        (TooLarge("too big"), 413),
+        (BudgetError("bad budget"), 400),
+        (OutputTruncated("cut"), 502),
+        (TimeoutError("slow"), 504),
+        (_StatusError(429, "rate limited"), 429),
+        (_StatusError(401, "bad key sk-secret-123"), 502),
+        (_StatusError(503, "down"), 502),
+    ]
+    for exc, expected in cases:
+
+        class _Boom:
+            def __init__(self, err=exc):
+                self._err = err
+
+            def chat(self, message: str) -> str:
+                raise self._err
+
+        client = TestClient(create_app(_Boom()), raise_server_exceptions=False)
+        resp = client.post("/chat", json={"message": "hi"})
+        assert resp.status_code == expected, f"{exc!r} -> {resp.status_code}"
+        assert "sk-secret-123" not in resp.text
+
+    oversized = TestClient(create_app(FakeAgent())).post(
+        "/chat", json={"message": "a" * 1_000_001}
+    )
+    assert oversized.status_code == 413
+
+
+def test_trace_latest_supports_run_id_and_events_hides_universe():
+    from mcs_agent.trace import ChatTrace
+
+    class _TracingAgent:
+        def __init__(self):
+            self.on_trace = None
+            self._n = 0
+
+        def chat(self, message: str) -> str:
+            self._n += 1
+            if callable(self.on_trace):
+                self.on_trace(
+                    ChatTrace(
+                        user_message=message,
+                        reply=f"ok-{self._n}",
+                        run_id=f"run-{self._n}",
+                    )
+                )
+            return f"ok-{self._n}"
+
+    app = create_app(_TracingAgent())
+    client = TestClient(app)
+    client.post("/chat", json={"message": "first"})
+    client.post("/chat", json={"message": "second"})
+    assert client.get("/trace/latest").json()["trace"]["run_id"] == "run-2"
+    assert client.get("/trace/latest", params={"run_id": "run-1"}).json()["trace"]["run_id"] == "run-1"
+    events_schema = client.get("/openapi.json").json()["paths"]["/events"]["get"]["parameters"]
+    assert "universe" not in {p["name"] for p in events_schema}
+
+
+def test_run_warns_on_non_local_host(monkeypatch, capsys):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from mcs_agent import app as app_mod
+
+    fake_agent = SimpleNamespace(memory=SimpleNamespace(shutdown=lambda: None))
+    monkeypatch.setattr(app_mod, "build_demo_agent", lambda **k: fake_agent)
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=lambda *a, **k: None))
+    app_mod.run(host="0.0.0.0", demo=True)
+    assert "unauthenticated" in capsys.readouterr().err

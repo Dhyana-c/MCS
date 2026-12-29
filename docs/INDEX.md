@@ -23,7 +23,7 @@
 
 - **入门与速查**　[上手指南](getting-started.md) · [Python SDK](python-sdk.md) · [API 参考](api-reference.md) · [配置说明](configuration.md)
 - **服务集成**　[安装与接入](integration.md) · [记忆 Agent 与 Web](memory-agent.md) · [MCP Server](mcp-server.md)
-- **兼容与排查**　[迁移与兼容边界](migration.md) · [已知问题与实验状态](known-issues.md) · [常见问题](faq.md)
+- **兼容与排查**　[迁移与兼容边界](migration.md) · [排障手册](troubleshooting.md) · [已知问题与验证状态](known-issues.md) · [常见问题](faq.md)
 
 ## 操作直达
 

@@ -113,7 +113,7 @@ def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
         default=1800,
         help="idle task handle TTL in seconds (default 1800)",
     )
-    args, _ = parser.parse_known_args(argv)
+    args = parser.parse_args(argv)
     args.allow_estimate = args.allow_estimate or os.environ.get(
         "MCS_ALLOW_ESTIMATE", ""
     ).strip().lower() in {"1", "true", "yes", "on"}

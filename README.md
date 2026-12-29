@@ -134,7 +134,7 @@ finally:
 
 Install `pip install "mcs-core[mcp]"`. Two explicit stdio modes are available:
 
-- **Host-native keyless mode (Experimental — Claude Code / Codex)** — no extra MCS API key required; the host model drives shared native tools directly (`--allow-learn` enables four-stage incremental ingest, `--allow-revise` writes `pending` proposals reviewed via `mcs revisions approve/reject`). Automated unit and stdio tests pass; live interactive Claude Code / Codex acceptance testing is still pending.
+- **Host-native keyless mode (Preview — Claude Code / Codex)** — no extra MCS API key required; the host model drives shared native tools directly (`--allow-learn` enables four-stage incremental ingest, `--allow-revise` writes `pending` proposals reviewed via `mcs revisions approve/reject`). Automated unit and stdio subprocess tests pass; live interactive Claude Code / Codex acceptance testing is still pending.
 
 ```bash
 mcs install-host --host claude --dry-run
@@ -164,34 +164,33 @@ See [docs/mcp-server.md](docs/mcp-server.md) for flags, `mcs revisions` approval
 | Capability | Status | Verification Notes |
 |---|---|---|
 | Native `Graph` storage, evidence coordinates, offline demo | Core | Covered by automated tests and offline smoke runs |
-| Bounded focus query loop & `read_source` / `restore` | Core | Full MultiHop-RAG `V3` retrieval evaluated (2,556 questions); default-profile control, answer accuracy & independent corpora still pending |
-| Host-native keyless MCP (`--host-native`, `learn`, `revise`, `mcs install-host`, `mcs revisions`) | **Experimental** | Unit + offline subprocess stdio tests pass; live interactive Claude Code / Codex sessions not yet verified |
-| Directional compression (`auto_split` / `maintain`) & `repartition` | **Experimental** | Structural reachability, SHA-256 & offline capacity verified; online multi-hop QA after compression/repartition not yet re-run |
-| Source-backed `auto_revise` / LLM `review()` | **Experimental** | Off by default; fault-injection and undo tested on small fixtures, not evaluated at scale |
-| Optional one-hop vectors (`--vectors`) & `generalize` | Optional / **Experimental** | `generalize` excluded from default Agent/MCP tools |
+| Bounded focus query loop, `read_source` / `restore`, `state` mode & complementary rerank | Core | Full `v0.3.0` evaluations completed on MultiHop-RAG (`2,556Q`), LoCoMo (`1,986Q`), and BEAM `100K/500K` (`1,100Q`) |
+| Derived memory layers (catalog, `FrameStack`, checkpoints `final`, hub summaries, standing user rules) | Core | Exercised across all `1,986Q` LoCoMo and `1,100Q` BEAM `100K/500K` runs |
+| Directional compression (`auto_split` / `maintain`) & `repartition` | Core | Used in full LoCoMo, BEAM `100K/500K`, and 609-doc stress builds (zero broken reachability, SHA-256 verified); isolated compression-on/off QA ablation pending |
+| Human-reviewed revisions CLI (`mcs revisions list/show/approve/reject/undo`) | Core | Unit-tested and exercised on copied BEAM `100K` DBs with exact table-level verification |
+| Host-native keyless MCP (`--host-native`, `learn`, `revise`, `mcs install-host`, `mcs-memory` Skill) | **Preview** | Unit + offline subprocess stdio tests pass; live interactive Claude Code / Codex sessions not yet verified |
+| Autonomous `auto_revise` / LLM `review()` | **Experimental** | Off by default; fault-injection and undo tested on small fixtures, not proven at scale |
+| Optional one-hop vectors (`--vectors` / `[local]`) & `generalize` | Optional / **Experimental** | `generalize` excluded from default Agent/MCP tools |
 | Web UI (`mcs serve`) | Local preview | Unauthenticated, localhost-only (`127.0.0.1`) |
 | Multi-`universe` / cross-`universe` | Not implemented | Project isolation uses separate `--db` files; hidden/rejected in shared tools |
 
 See [docs/known-issues.md](docs/known-issues.md) for full details and open limitations.
 
-## MultiHop-RAG evaluation
+## Frozen `v0.3.0` Benchmark Results
 
-We evaluated all 2,556 questions on the 609-article MultiHop-RAG corpus with DeepSeek-V4.1-Flash-1017 (thinking disabled), local BGE-M3 and the published [V3 English query configuration](bench/multihop_rag/profiles/english_v3.json). Retrieval scores use the official evidence-text matching script over the 2,255 answerable questions.
+All frozen runs use `mcs-core==0.3.0` (`DeepSeek-V4.1-Flash-1017`, local `BGE-M3`, `metacognition_mode="state"`, `50K` retrieval window, default prompts — no `english_v3.json` override).
 
-| Official metric | Actual readback excerpts | Associated stored chunks |
-|---|---:|---:|
-| Hits@10 | 94.81% | 93.04% |
-| Hits@4 | 89.58% | 80.84% |
-| MAP@10 | 36.39% | 31.63% |
-| MRR@10 | 67.45% | 61.38% |
-| Evidence sentence recall (additional metric) | 64.38% | 60.49% |
+| Benchmark | Scale | Key Result | Avg QA Tokens | Report |
+|---|---|---|---:|---|
+| **MultiHop-RAG** | 609 docs / `2,556Q` (`2,255` valid + `301` null) | Excerpts: `Hits@10 93.79%`, `MRR@10 76.67%`, `MAP@10 41.43%` · Chunks: `Hits@10 93.08%`, `MRR@10 70.48%` · Null refusal/correction: `81.40%` | `54,667` (`-37.2%` vs `v3`) | [report](bench/multihop_rag/reports/full_v030_state_20261228.md) |
+| **LoCoMo** | 10 convs / `1,986Q` (`1,540` non-adv + `446` adv) | All: `87.76%` strict · Non-adv: `84.35%` strict / `90.19%` binary (`mem0` prompt) · Adv: `99.55%` strict (`87.89%` refusal/correction behavior) | `42,813` | [report](bench/locomo/reports/full-official-v030-state-1540-20261228.md) |
+| **BEAM 100K** | 20 convs / `400Q` | `79.62%` rubric avg (`ordering` aux `10.04%`, `preference_following >96%`) | `72,349` | [report](bench/beam/reports/beam-100k-500k-20261229.en.md) |
+| **BEAM 500K** | 35 convs / `700Q` | `77.89%` rubric avg (`ordering` aux `8.54%`, `contradiction 82.86%`, `summarization 70.80%`) | `70,530` (`-2.5%` vs 100K) | [report](bench/beam/reports/beam-100k-500k-20261229.en.md) |
 
-Among 1,975 answerable questions outside the earlier 300-question development run, Hits@10 was 94.48% for readback excerpts and 92.56% for associated stored chunks. Excerpts can span chunk boundaries. The tested configuration includes additional source-verification instructions. The scores measure evidence retrieval.
-
-Across all questions, average cumulative input plus output was 87,115 tokens per query. Median latency was 41.78 seconds and p95 was 82.10 seconds at 16-way concurrency. See the [full experiment and reproduction instructions](bench/multihop_rag/reports/full_v3_20261220.md), [earlier graph rebuild](bench/multihop_rag/reports/rebuild609_20261220.md), and [capacity evaluation](bench/stress/report_20261220.md).
+Caveats: semantic judges use `DeepSeek-V4.1-Flash-1017` (same model family as the answerer), dynamic readback excerpts (up to 4,000 chars) are not strictly identical in granularity to fixed chunks, and `BEAM 1M/10M` are not yet completed. Earlier `V3` (`full_v3_20261220.md`, `Hits@10 94.81% / 87,115 tok`) and stress reports ([report_20261220.md](bench/stress/report_20261220.md)) remain archived for comparison.
 
 ## Related Product & Documentation
 
 - Personal memory application (fragments / consolidation / diary / recall / dashboard): separate repo **[mcs-mem](https://github.com/Dhyana-c/mcs-mem)** (depends on `mcs-core`).
-- Full documentation: [docs/INDEX.md](docs/INDEX.md) · [Concepts](docs/concepts.md) · [Architecture](docs/architecture.md) · [Graph Model](docs/graph.md) · [Retrieval & Context](docs/retrieval.md) · [Provenance](docs/provenance.md) · [API Reference](docs/api-reference.md) · [Configuration](docs/configuration.md) · [Migration](docs/migration.md) · [Evaluation](docs/evaluation.md) · [Known Issues](docs/known-issues.md).
+- Full documentation: [docs/INDEX.md](docs/INDEX.md) · [Concepts](docs/concepts.md) · [Architecture](docs/architecture.md) · [Graph Model](docs/graph.md) · [Retrieval & Context](docs/retrieval.md) · [Provenance](docs/provenance.md) · [API Reference](docs/api-reference.md) · [Configuration](docs/configuration.md) · [Troubleshooting](docs/troubleshooting.md) · [Migration](docs/migration.md) · [Evaluation](docs/evaluation.md) · [Known Issues](docs/known-issues.md).
 - Contributing & license: [CONTRIBUTING.md](CONTRIBUTING.md) · [MIT License](LICENSE).

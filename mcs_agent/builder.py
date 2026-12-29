@@ -18,6 +18,7 @@ import dataclasses
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from mcs.core.graph import Graph
 from mcs.core.index import Embedding
@@ -30,6 +31,7 @@ from mcs.core.request_budget import RequestBudget
 from mcs.entities.config import MCSConfig
 from mcs.presets import Phase1Builder
 from mcs.stores.graph_store import storage_layout
+from mcs.utils.env_expand import expand_env
 from mcs_agent.answerer import Answerer, PreferenceProvider
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.tools import ToolsetConfig
@@ -129,7 +131,13 @@ class AgentConfig:
             ) from exc
 
         with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+            raw_data = yaml.safe_load(f)
+        if raw_data is None:
+            raw_data = {}
+        if not isinstance(raw_data, dict):
+            raise ValueError(f"config root must be a mapping, got {type(raw_data).__name__}")
+        data = expand_env(raw_data)
+        config_dir = Path(path).resolve().parent
 
         llm_data = data.get("llm")
         if llm_data:
@@ -143,7 +151,16 @@ class AgentConfig:
             llm = None
 
         mcs_path = data.get("mcs_config")
-        mcs_config = MCSConfig.from_file(mcs_path) if mcs_path else None
+        if mcs_path:
+            resolved_mcs = Path(mcs_path)
+            if not resolved_mcs.is_absolute():
+                resolved_mcs = (config_dir / resolved_mcs).resolve()
+            mcs_config = MCSConfig.from_file(str(resolved_mcs))
+        else:
+            mcs_config = None
+        db_path = data.get("db_path")
+        if db_path and str(db_path) != ":memory:" and not Path(str(db_path)).is_absolute():
+            db_path = str((config_dir / str(db_path)).resolve())
         embedding = data.get("embedding")
         if isinstance(embedding, dict):
             embedding = Embedding(**embedding)
@@ -159,7 +176,7 @@ class AgentConfig:
         return cls(
             llm=llm,
             mcs_config=mcs_config,
-            db_path=data.get("db_path"),
+            db_path=db_path,
             tools=tools,
             storage=data.get("storage"),
             thinking=data.get("thinking"),

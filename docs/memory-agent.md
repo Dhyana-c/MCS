@@ -15,12 +15,12 @@
 | [`attention.py`](../mcs_agent/attention.py) | 摘录、词项覆盖与引用编号解析 |
 | [`context.py`](../mcs_agent/context.py) | `SessionContext` 存根折叠与会话级预算兜底（`context_budget` 开启时启用） |
 | [`graph_tools.py`](../mcs_agent/graph_tools.py) | 原生 `Graph` 唯一共享工具表（`build_native_tools`）、严格 schema 白名单校验与提示词 |
-| [`host_session.py`](../mcs_agent/host_session.py) | 无模型、按 `task_id` 隔离的任务执行层（供 `mcs-mcp --host-native` 复用，实验性质） |
+| [`host_session.py`](../mcs_agent/host_session.py) | 无模型、按 `task_id` 隔离的任务执行层（供 `mcs-mcp --host-native` 复用，Preview） |
 | [`tools.py`](../mcs_agent/tools.py) | `BUILTIN_TOOLS` 注册表与 `ToolsetConfig` |
 | [`builder.py`](../mcs_agent/builder.py) | `LLMConfig` / `AgentConfig` / `AgentBuilder` / `create_agent` |
 | [`llms/`](../mcs_agent/llms/) | `OpenAIAgentLLM`、`AnthropicAgentLLM`、`CallableAgentLLM` |
 | [`trace.py`](../mcs_agent/trace.py) | `ChatTrace`、`LLMCallTrace`、`ToolCallTrace`、`ContextEvent` |
-| [`app.py`](../mcs_agent/app.py) | FastAPI 基础路由（`/health`、`/chat`、`/graph/expand`）与 `static/index.html` |
+| `app.py` | FastAPI 基础路由（`/health`、`/chat` 结构化错误映射、`/graph/expand`、`/trace/latest?run_id=`）与 `static/index.html` |
 
 > 旧 `MemoryStore`（单 worker 线程池包装）已移除；原生 `Graph` 通过可重入锁 `RLock` 串行化写入，并维护 Store 关闭状态。
 
@@ -39,7 +39,7 @@
 | `read_source` | 是 | 回溯证据；支持 `scope`（`quote`/`context`/`paragraph`/`chunk`/`document`/`lineage`）、`before`/`after`/`start` |
 | `restore` | 查询档案提供 | 用本次查询的 `ref` 恢复已读档案，`offset` 继续读字符或 `group` 切换完整分组 |
 | `learn` | 取决于 `allow_learn` | 原生 `create_agent` 默认 `False`；旧 `llm_*` 参数及 `AgentConfig` 默认 `True` |
-| `revise` | 取决于 `auto_revise` | 默认 `False`（**实验性质**）；仅在 `auto_revise=True` 时暴露并允许基于本轮 `read_source` 证据提出修正建议 |
+| `revise` | 取决于 `auto_revise` | 默认 `False`（自动触发仍属**实验性质**）；仅在 `auto_revise=True` 时暴露并允许基于本轮 `read_source` 证据提出修正建议 |
 
 > 旧工具 `split`、`merge`、`get_cross_universe_edges`、`link_cross_universe` 已被 `configure_graph_tools()` 移除；`generalize` 当前未加入 `AgentBuilder` 默认启用列表（如需使用可直接在 Python 调用 `graph.generalize(node_ids, focus=...)`）。
 

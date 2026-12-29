@@ -1,12 +1,15 @@
 # MCS — Maximum-Context Subgraph
 
-[English](README.md) · **简体中文** · [设计手册](docs/system-design.md) · [文档索引](docs/INDEX.md) · [全量评测](bench/multihop_rag/reports/full_v3_20261220.md) · [路线图](ROADMAP.md) · [安全说明](SECURITY.md)
+[English](README.md) · **简体中文** · [设计手册](docs/system-design.md) · [文档索引](docs/INDEX.md) · [全量评测](bench/multihop_rag/reports/full_v030_state_20261228.md) · [路线图](ROADMAP.md) · [安全说明](SECURITY.md)
 
 **面向大模型的有界上下文记忆引擎：不赌无限大窗口，也不做黑盒 Top-K 切片，让模型在有限工作记忆（如 `50K`）里主动探索可持续生长的知识图谱。**
 
 - **图是长期记忆**：实体、事实、不可变事件与原文版本坐标分离保存，存储层与检索协议解耦（当前默认内置单文件 SQLite，零外部数据库依赖即可运行）。
 - **检索是探索循环**：模型自己找线索、沿关系补缺、回读原文核实（`read_source`）、主动放下旧材料并保留引用随时 `restore`，最终交付带引用的回答与完整执行轨迹。
-- **经得起核查的全量数据**：在 **MultiHop-RAG 官方全量 2,556 题**（609 篇文章，官方 `retrieval_evaluate.py` 原版算法评分全部 `2,255` 道有答案题）上，单轮窗口锁死 `50K`，**实际回读片段 `Hits@10` 达到 `94.81%`**、**对应固定存储块 `93.04%`**；剔除早期 300 题开发样本后的 **`1,975` 道未见新题**分别为 **`94.48%` / `92.56%`**。
+- **经得起核查的 `v0.3.0` 冻结数据**（`DeepSeek-V4.1-Flash-1017` + 本地 `BGE-M3`、`state` 模式、默认提示词、单轮 `50K` 窗口）：
+  - **MultiHop-RAG（2,556 题）**：回读片段 `Hits@10 93.79% / MRR@10 76.67%`、固定块 `Hits@10 93.08%`，题均 `54,667` token（较 `v3` 降 `37.2%`），无答案拒答/纠偏 `81.40%`。
+  - **LoCoMo（1,986 题）**：全量严格语义正确率 `87.76%`，非对抗 `1,540` 题严格 `84.35%` / 二分类 `90.19%`，对抗 `446` 题严格 `99.55%`（拒答/纠偏行为 `87.89%`）。
+  - **BEAM 100K / 500K（55 组对话 / 1,100 题）**：`79.62%`（`72,349` tok/题）→ `77.89%`（`70,530` tok/题，5× 长度下用量降 `2.5%`）。
 
 ```bash
 python -m pip install "mcs-core[agent]==0.3.0"
@@ -16,21 +19,19 @@ mcs serve --demo --lang zh
 
 > **从 `0.1.x` 升级？** `0.2.x` 已统一到单一原生 `Graph` 内核（旧插件管线与 `SQLiteStore` 已移除）。旧插件库请使用只读重建命令 `mcs migrate --allow-estimate --source OLD.db --target NEW.db`，详见[迁移与兼容边界](docs/migration.md)。
 
-## MultiHop-RAG 官方全量评测
+## `v0.3.0` 冻结评测汇总
 
-使用 609 篇文章、全部 **2,556 道问题**（`2,255` 道有答案题：`comparison 856` / `inference 816` / `temporal 583`；另 `301` 道 `null_query` 全部跑完并由官方脚本自动排除）。模型为 `DeepSeek-V4.1-Flash-1017`（关闭推理），本地 `BGE-M3`，单轮请求与工作预算均为 `50K`，采用公开的 [V3 英文评测配置](bench/multihop_rag/profiles/english_v3.json)。
+全部冻结评测基于 `mcs-core==0.3.0`（`DeepSeek-V4.1-Flash-1017`、本地 `BGE-M3`、`metacognition_mode="state"`、`50K` 检索窗口、默认提示词，无 `english_v3.json` 特配提示）。
 
-| 系统 / 口径 | 样本 | `Hits@4` | `Hits@10` | `MAP@10` | `MRR@10` | 证据句召回 |
-|---|---:|---:|---:|---:|---:|---:|
-| 原论文 `Voyage-02 + BGE-Reranker`（参考） | 全量 | 66.30% | 74.67% | 48.00% | 58.60% | — |
-| 官方榜单参考 `Lumimax` | 全量 | — | 92.95% | — | 74.25% | — |
-| **MCS — 实际回读片段** | **2,255 有效题** | **89.58%** | **94.81%** | **36.39%** | **67.45%** | **64.38%** |
-| **MCS — 对应固定存储块** | **2,255 有效题** | **80.84%** | **93.04%** | **31.63%** | **61.38%** | **60.49%** |
-| **MCS — 未见新题（剔除开发 300 题）** | **1,975 有效题** | — | **94.48% / 92.56%** | — | **66.79%**（片段） | **63.97%**（片段） |
+| 评测集 | 规模 | 核心结果 | 题均 QA Token | 报告 |
+|---|---|---|---:|---|
+| **MultiHop-RAG** | 609 篇 / `2,556` 题（`2,255` 有效 + `301` 无答案） | 片段 `Hits@10 93.79%`、`MRR@10 76.67%`、`MAP@10 41.43%`；固定块 `Hits@10 93.08%`、`MRR@10 70.48%`；无答案拒答/纠偏 `81.40%` | `54,667`（较 `v3` `-37.2%`） | [报告](bench/multihop_rag/reports/full_v030_state_20261228.md) |
+| **LoCoMo** | 10 会话 / `1,986` 题（`1,540` 非对抗 + `446` 对抗） | 全量严格 `87.76%`；非对抗严格 `84.35%` / 二分类 `90.19%`；对抗严格 `99.55%`（拒答/纠偏行为 `87.89%`） | `42,813` | [报告](bench/locomo/reports/full-official-v030-state-1540-20261228.md) |
+| **BEAM 100K** | 20 会话 / `400` 题 | 主分 `79.62%`（`ordering` 辅助 `10.04%`，偏好遵循 `>96%`） | `72,349` | [报告](bench/beam/reports/beam-100k-500k-20261229.md) |
+| **BEAM 500K** | 35 会话 / `700` 题 | 主分 `77.89%`（`ordering` 辅助 `8.54%`，矛盾消解 `82.86%`，总结 `70.80%`） | `70,530`（较 100K `-2.5%`） | [报告](bench/beam/reports/beam-100k-500k-20261229.md) |
 
-- **成本与延迟**：全量平均每题累计输入输出 `87,115` token（`P50 = 100,390`），16 并发下中位耗时 `41.78s`、`P95 = 82.10s`，向量错误 `0`。
-- **口径说明与已知边界**：以上是 **V3 英文评测配置**（含额外跨来源核实提示）下的**检索证据评分**，非端到端语义回答正确率，也不代表产品默认策略成绩；动态回读片段（单次上限 `4,000` 字符，可跨块边界）与固定切块粒度不完全等价；`MRR@10` / `MAP@10` 仍低于榜单参考与原论文重排基线；`301` 道无答案题均耗 `115,777` token 仍有较大止损空间；本轮 `associate` 仅调用 `0.046/题`，尚不能单独证明图遍历与压缩的独立收益。
-- 完整明细与复现命令：[full_v3_20261220.md](bench/multihop_rag/reports/full_v3_20261220.md) · [图重建报告](bench/multihop_rag/reports/rebuild609_20261220.md) · [压缩与容量压测](bench/stress/report_20261220.md) · [技术长文稿](docs/launch-article-zh.md)。
+- **口径说明与边界**：语义裁判与回答模型同属 `DeepSeek-V4.1-Flash-1017`（存在同源偏置风险）；动态回读片段（单次上限 `4,000` 字符，可跨块边界）与固定切块粒度不完全等价；`BEAM 1M / 10M` 尚未完成全量评测。
+- 历史归档与分析：[V3 全量报告](bench/multihop_rag/reports/full_v3_20261220.md) · [图重建报告](bench/multihop_rag/reports/rebuild609_20261220.md) · [压缩与容量压测](bench/stress/report_20261220.md) · [工具影响分析](bench/reports/tool-impact-v030.md) · [模块贡献归因](bench/reports/component-attribution-20261229.md) · [技术长文稿](docs/launch-article-zh.md)。
 
 ## 核心架构
 
@@ -144,7 +145,7 @@ finally:
 
 安装 `pip install "mcs-core[mcp]"`，支持两种显式 stdio 模式：
 
-- **宿主驱动无密钥模式（实验性质 · Claude Code / Codex）**：无需额外 MCS API Key，默认物理只读，默认库位于项目外 `~/.mcs/projects/<hash>/memory.db`（`--allow-learn` 开启四阶段增量建图，`--allow-revise` 仅落 `pending` 提案并由 `mcs revisions` 人工审批）。单测与真实子进程 stdio 离线测试已通过，**尚未**在 Claude Code / Codex 真机交互会话完成端到端验收。
+- **宿主驱动无密钥模式（Preview · 待真机交互验收）**：无需额外 MCS API Key，默认物理只读，默认库位于项目外 `~/.mcs/projects/<hash>/memory.db`（`--allow-learn` 开启四阶段增量建图，`--allow-revise` 仅落 `pending` 提案并由 `mcs revisions` 人工审批）。单测与真实子进程 stdio 离线测试已通过，**尚未**在 Claude Code / Codex 真机交互会话完成端到端验收。
 
 ```bash
 mcs install-host --host claude --dry-run
@@ -169,16 +170,18 @@ mcs install-host --host claude
 
 详见 [MCP Server](docs/mcp-server.md)。
 
-## 功能成熟度与实验状态
+## 功能成熟度与验证状态
 
 | 能力 | 状态 | 验证说明 |
 |---|---|---|
 | 原生 `Graph` 存储、原文坐标、离线演示 | 核心 | 自动化测试与离线冒烟已覆盖 |
-| 有界焦点检索循环与 `read_source` / `restore` | 核心 | MultiHop-RAG `V3` 2,556 题检索已完成；默认配置对照、回答准确率与独立语料待补 |
-| 宿主驱动无密钥 MCP（`--host-native`、`learn`、`revise`、`mcs install-host`、`mcs revisions`） | **实验性质** | 单测与子进程 stdio 离线往返已通过；Claude Code / Codex 真机交互验收待补 |
-| 方向性压缩（`auto_split` / `maintain`）与 `repartition` | **实验性质** | 离线结构、可达性、SHA-256 与容量探针已通过；压缩/分组后在线多跳问答待复测 |
-| 原文复核自动修正（`auto_revise` / `Revisions.review`） | **实验性质** | 默认关闭；小样本故障注入与撤销已测，大规模误判率未验证 |
-| 可选一跳向量（`--vectors`）与 `generalize` | 可选 / **实验性质** | `generalize` 默认不暴露给 Agent/MCP |
+| 有界焦点检索循环、`read_source` / `restore`、`state` 与互补重排 | 核心 | 已完成 `v0.3.0` 全量评测：MultiHop-RAG `2,556` 题、LoCoMo `1,986` 题、BEAM `100K/500K` `1,100` 题 |
+| 派生记忆层（目录、`FrameStack`、阶段检查点 `final`、热点摘要、用户规则） | 核心 | 已在 LoCoMo `1,986` 题与 BEAM `100K/500K` `1,100` 题全量运行中使用 |
+| 方向性压缩（`auto_split` / `maintain`）与 `repartition` | 核心 | 已用于全量 LoCoMo、BEAM `100K/500K` 及 609 篇大图压测（零断链、SHA-256 一致）；独立压缩开关在线消融待补 |
+| 人工审批修订命令（`mcs revisions list/show/approve/reject/undo`） | 核心 | 单测与 BEAM `100K` 副本库修订表级核验通过 |
+| 宿主驱动无密钥 MCP（`--host-native`、`learn`、`revise`、`mcs install-host`、`mcs-memory` Skill） | **Preview** | 单测与子进程 stdio 离线往返已通过；Claude Code / Codex 真机交互验收待补 |
+| 自动原文复核修正（`auto_revise` / `Revisions.review`） | **实验性质** | 默认关闭；小样本故障注入与撤销已测，大规模收益与误判率尚未证明 |
+| 可选一跳向量（`--vectors` / `[local]`）与 `generalize` | 可选 / **实验性质** | `generalize` 默认不暴露给 Agent/MCP |
 | Web UI（`mcs serve`） | 本地体验 | 无认证，仅限本机 `127.0.0.1` |
 | 多 `universe` / 跨 `universe` | 未实现 | 项目隔离靠独立 `--db` 文件，共享工具已隐藏并拒绝相关参数 |
 
@@ -187,5 +190,5 @@ mcs install-host --host claude
 ## 相关产品与文档
 
 - 个人记忆应用（碎片 / 整合 / 日记 / 召回 / 管理看板）：独立仓库 **[mcs-mem](https://github.com/Dhyana-c/mcs-mem)**（依赖 `mcs-core`）。
-- 文档索引：[docs/INDEX.md](docs/INDEX.md) · [核心理念](docs/concepts.md) · [架构总览](docs/architecture.md) · [图模型](docs/graph.md) · [多跳检索](docs/retrieval.md) · [原文溯源](docs/provenance.md) · [API 参考](docs/api-reference.md) · [配置说明](docs/configuration.md) · [迁移指南](docs/migration.md) · [评测](docs/evaluation.md) · [已知问题](docs/known-issues.md)。
+- 文档索引：[docs/INDEX.md](docs/INDEX.md) · [核心理念](docs/concepts.md) · [架构总览](docs/architecture.md) · [图模型](docs/graph.md) · [多跳检索](docs/retrieval.md) · [原文溯源](docs/provenance.md) · [API 参考](docs/api-reference.md) · [配置说明](docs/configuration.md) · [排障手册](docs/troubleshooting.md) · [迁移指南](docs/migration.md) · [评测](docs/evaluation.md) · [已知问题](docs/known-issues.md)。
 - 贡献与协议：[CONTRIBUTING.md](CONTRIBUTING.md) · [MIT 许可证](LICENSE)。

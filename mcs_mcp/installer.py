@@ -20,7 +20,10 @@ SKILL_NAME = "mcs-memory"
 SERVER_NAME = "mcs"
 _TOML_HEADER = f"[mcp_servers.{SERVER_NAME}]"
 _TOML_BLOCK_RE = re.compile(
-    rf"(?ms)^\[mcp_servers\.{re.escape(SERVER_NAME)}\]\r?\n.*?(?=^\[|\Z)"
+    rf"(?ms)^\[mcp_servers\.{re.escape(SERVER_NAME)}\][ \t]*\r?\n.*?(?=^\[|\Z)"
+)
+_TOML_SUBTABLE_RE = re.compile(
+    rf"(?m)^\[mcp_servers\.{re.escape(SERVER_NAME)}\.[^\]]+\][ \t]*\r?$"
 )
 
 
@@ -191,10 +194,15 @@ def _plan_codex(
     text = config_file.read_text(encoding="utf-8") if config_file.is_file() else ""
     block = _format_toml_block(entry)
     match = _TOML_BLOCK_RE.search(text)
+    if _TOML_SUBTABLE_RE.search(text):
+        raise ValueError(
+            f"Conflict in {config_file}: existing '[mcp_servers.{SERVER_NAME}.*]' subtable "
+            "must be updated or removed manually"
+        )
 
     if uninstall:
         if match:
-            found = match.group(0).strip() + "\n"
+            found = match.group(0).replace("\r\n", "\n").strip() + "\n"
             if found != block:
                 raise ValueError(
                     f"Conflict in {config_file}: existing '{_TOML_HEADER}' block does not match MCS installer config"
@@ -213,7 +221,7 @@ def _plan_codex(
         return actions, writes
 
     if match:
-        found = match.group(0).strip() + "\n"
+        found = match.group(0).replace("\r\n", "\n").strip() + "\n"
         if found != block:
             raise ValueError(
                 f"Conflict in {config_file}: existing '{_TOML_HEADER}' block differs from requested config"
@@ -262,6 +270,10 @@ def install_host(
     )
 
     warnings: list[str] = []
+    if entry_override is None and shutil.which("mcs-mcp") is None and not uninstall:
+        warnings.append(
+            f"'mcs-mcp' was not found on PATH; falling back to '{entry['command']} -m mcs_mcp'."
+        )
     if _is_within(db, project) and not uninstall:
         warnings.append(
             f"Database path {db} is inside the project directory; add it (and *.db-wal/*.db-shm) to .gitignore."
@@ -306,6 +318,7 @@ def install_host(
         "host": host,
         "project": str(project),
         "db": str(db),
+        "command": entry["command"],
         "dry_run": dry_run,
         "uninstall": uninstall,
         "actions": actions,

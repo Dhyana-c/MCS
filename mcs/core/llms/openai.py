@@ -17,7 +17,10 @@ from mcs.core.llms.base import (
     MessageSummary,
     OutputTruncated,
     TokenUsage,
+    is_transient_llm_error,
     request_timeout,
+    resolve_max_retries,
+    retry_backoff_seconds,
 )
 from mcs.core.request_budget import guard, release, settle
 
@@ -44,6 +47,7 @@ class OpenAIAgentLLM(AgentLLMInterface):
         thinking: str | None = None,
         temperature: float | None = None,
         timeout: float | None = None,
+        max_retries: int | None = None,
     ) -> None:
         self.model = model
         if thinking not in (None, "disabled", "enabled"):
@@ -53,6 +57,7 @@ class OpenAIAgentLLM(AgentLLMInterface):
         self.api_key = api_key
         self.base_url = base_url
         self.timeout = request_timeout(timeout)
+        self.max_retries = resolve_max_retries(max_retries)
         self._client = None  # 惰性构造后缓存（避免每次 chat 重建 httpx 连接池）
         self._client_lock = threading.Lock()  # 防 _get_client 首次并发 double-init（mcp-via-agent D7）
 
@@ -85,23 +90,33 @@ class OpenAIAgentLLM(AgentLLMInterface):
         wall_time = time.time()
         t0 = time.perf_counter()
         kwargs = self.prepare_payload(messages, tools)
-        guarded = guard(kwargs)
-        client = self._get_client()
-        if guarded and hasattr(client, "with_options"):
-            client = client.with_options(max_retries=0)
-        try:
-            resp = client.chat.completions.create(**kwargs)
-        except BaseException:
-            release(guarded)
-            raise
+        base_client = self._get_client()
+        for attempt in range(self.max_retries + 1):
+            guarded = guard(kwargs)
+            client = (
+                base_client.with_options(max_retries=0)
+                if guarded and hasattr(base_client, "with_options")
+                else base_client
+            )
+            try:
+                resp = client.chat.completions.create(**kwargs)
+                break
+            except BaseException as exc:
+                release(guarded)
+                if attempt >= self.max_retries or not is_transient_llm_error(exc):
+                    raise
+                time.sleep(retry_backoff_seconds(attempt))
         if resp.usage is not None:
             settle(guarded, resp.usage.prompt_tokens, resp.usage.completion_tokens)
         latency_ms = (time.perf_counter() - t0) * 1000
 
+        choices = getattr(resp, "choices", None)
+        if not choices:
+            raise RuntimeError("LLM returned empty choices")
         # model_dump 保完整 tool_calls 结构（id / type / function），供多轮回放
-        if getattr(resp.choices[0], "finish_reason", None) == "length":
+        if getattr(choices[0], "finish_reason", None) == "length":
             raise OutputTruncated("Model output truncated")
-        assistant = resp.choices[0].message.model_dump()
+        assistant = choices[0].message.model_dump()
         content = assistant.get("content")
         tool_calls = assistant.get("tool_calls") or []
 

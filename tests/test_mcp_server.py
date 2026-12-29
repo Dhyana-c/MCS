@@ -529,6 +529,14 @@ def test_resolve_cli_args_parses_allow_estimate(monkeypatch, tmp_path):
     assert allow_env is True
 
 
+def test_parse_cli_args_rejects_unknown_flags():
+    from mcs_mcp.server import _parse_cli_args
+
+    with pytest.raises(SystemExit) as exc:
+        _parse_cli_args(["--config", "mcs.yaml", "--no-leran"])
+    assert exc.value.code == 2
+
+
 # ── 辅助 ────────────────────────────────────────────────────────────────────
 
 

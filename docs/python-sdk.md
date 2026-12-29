@@ -21,9 +21,9 @@ with Memory.from_env("memory.db") as memory:
 
 | 接口 | 行为 |
 | --- | --- |
-| `Memory.from_env(db_path=None, *, budget=None, embedding=None, on_trace=None)` | 从环境变量或当前目录 `.env` 读取模型配置。显式预算优先。 |
-| `Memory(db_path, *, budget, provider=None, model=None, api_key="", base_url=None, auth_token=None, llm=None, embedding=None, on_trace=None)` | 显式打开或创建图库。`on_trace` 接收已有的查询 `ChatTrace`，包括引用与用量。 |
-| `memory.ingest(path, *, checkpoint=None, chunk_chars=2400, workers=1, resolve_workers=1, progress=None)` | 导入单个 UTF-8 TXT、Markdown 文件，或递归导入目录中的这两类文件。 |
+| `Memory.from_env(db_path=None, *, budget=None, citation_memory=True, embedding=None, on_trace=None, answerer=None, preference_provider=None)` | 从环境变量或当前目录 `.env`（`MCS_NO_DOTENV=1` 可禁用）读取模型配置。显式预算优先。 |
+| `Memory(db_path, *, budget, provider=None, model=None, api_key="", base_url=None, auth_token=None, llm=None, citation_memory=True, embedding=None, on_trace=None, answerer=None, preference_provider=None)` | 显式打开或创建图库。`on_trace` 接收 `ChatTrace`；`answerer` 与 `preference_provider` 可接入独立末轮回答器及偏好规则。 |
+| `memory.ingest(path, *, checkpoint=None, chunk_chars=2400, workers=1, resolve_workers=1, progress=None)` | 导入单个 UTF-8 TXT、Markdown 文件，或递归导入目录中的这两类文件（跳过符号链接）。 |
 | `memory.ingest_documents(documents, **options)` | 批量导入 `(稳定文档 ID, 原文文本)`，用于自有解析器、数据库或其他来源。支持与 `ingest` 相同的任务选项。 |
 | `memory.query(question)` | 使用现有 MemoryAgent 查询，返回答案文本。 |
 | `memory.graph` | 原生 `Graph`，可直接使用 `search`、`read_source`、时间线、修订及低层写入接口。 |
