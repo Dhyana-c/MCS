@@ -69,7 +69,7 @@ def test_read_map_shows_real_offsets_not_search_previews_or_cache_copies(agent):
     view = json.loads(state.project(8000))
     short = state.codec.shorten(sid)
     assert view["already_read"] == [f"{ref} {short} document[0:4000]"]
-    assert "restore" in view["read_hint"]
+    assert "read_source(ref=" in view["read_hint"]
     assert state.restore({"ref": repeat}).endswith(state.records[ref].text[:3000])
     state.recent.clear()
     page = read_source(state, agent, sid, scope="document", start=4000)

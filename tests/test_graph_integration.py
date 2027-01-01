@@ -361,8 +361,8 @@ def test_repeated_batches_offer_restore_before_forcing_answer():
             batch["tool_calls"].extend(action("search", query="乙")["tool_calls"])
             return batch
         if len(calls) == 4:
-            assert [s["function"]["name"] for s in p["tools"]] == ["restore"]
-            return action("restore", ref="R1")
+            assert [s["function"]["name"] for s in p["tools"]] == ["read_source"]
+            return action("read_source", ref="R1")
         assert "甲的证据" in p["messages"][-1]["content"]
         return {"content": "已复核 [R1]"}
 
