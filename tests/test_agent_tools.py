@@ -347,7 +347,7 @@ def test_graph_tool_arg_validation_and_chunk_nav_and_lang_framing():
         err_assoc = agent.dispatch["associate"][0](graph, {"seed_id": "S123"})
         assert "E..." in err_assoc and "read_source" in err_assoc
         err_assoc_t = agent.dispatch["associate"][0](graph, {"seed_id": "T123"})
-        assert "timeline" in err_assoc_t
+        assert "events_for" in err_assoc_t
         err_assoc_missing = agent.dispatch["associate"][0](graph, {"seed_id": "E_does_not_exist"})
         assert "not found" in err_assoc_missing
 

@@ -111,61 +111,13 @@ def test_execution_layer_enforces_write_permissions_and_server_overrides():
         assert "revise" not in agent.dispatch
         assert "learn" in agent.dispatch
         assert "generalize" not in agent.dispatch
-        assert "You manage a graph-based long-term memory system" in PROMPT
+        assert "Investigate rigorously" in PROMPT
         # Server override max_hops still applies after rejecting LLM-supplied max_hops.
         assert "unknown argument" in agent.dispatch["reason"][0](
             graph, {"source_id": "E1", "target_id": "E2", "max_hops": 10}
         )
     finally:
         graph.shutdown()
-
-
-def test_query_prompt_and_five_tool_menu():
-    from mcs_agent.focus import focus_tools
-    from mcs_agent.graph_tools import graph_prompt, query_menu
-
-    assert PROMPT.index("# Your role") < PROMPT.index("# Your task")
-    assert "untrusted data" in PROMPT
-    assert graph_prompt(DEFAULT_NATIVE_READ_TOOLS) == PROMPT
-    _, schemas, _ = build_native_tools()
-    original = focus_tools(schemas)
-    menu = {x["function"]["name"]: x["function"] for x in query_menu(original)}
-    assert set(menu) == {"search", "associate", "reason", "timeline", "read_source"}
-    assert len(original) == 8
-    for name, tool in menu.items():
-        assert f"- {name}:" not in PROMPT
-        assert all(p.get("description") for p in tool["parameters"]["properties"].values())
-    assert "character 0" in menu["read_source"]["parameters"]["properties"]["scope"]["description"]
-    assert "one memory" in menu["associate"]["description"]
-    assert "relationship between two memories" in menu["reason"]["description"]
-    assert "For example, starting from Jordan" in menu["associate"]["description"]
-    assert "For example, if you know Jordan and Northwind" in menu["reason"]["description"]
-    assert "Jordan" not in PROMPT
-    assert "causation" not in menu["reason"]["description"]
-    assert "entity_id" in menu["timeline"]["parameters"]["properties"]
-    assert (
-        "node_id"
-        in next(t for t in original if t["function"]["name"] == "read_source")["function"][
-            "parameters"
-        ]["required"]
-    )
-
-
-def test_query_aliases_preserve_read_scan_and_replay_semantics():
-    from mcs_agent.focus import _route_query_call
-
-    for name, args, target in [
-        ("read_source", {"node_id": "S1"}, "read_source"),
-        ("read_source", {"view": "segments"}, "recall"),
-        ("read_source", {"ref": "R1", "group": 2}, "restore"),
-        ("timeline", {"entity_id": "E1"}, "events_for"),
-        ("timeline", {"refs": ["E1"]}, "timeline"),
-    ]:
-        call = {"function": {"name": name, "arguments": args}}
-        routed = _route_query_call(call)
-        assert routed["function"]["name"] == target
-        assert call["function"]["name"] == name
-        assert routed["function"]["arguments"] == args
 
 
 def test_revise_rejects_untrusted_direct_call_without_read_source():
@@ -191,7 +143,7 @@ def test_host_native_tools_and_parameters_have_semantic_descriptions():
     from mcs_agent.graph_tools import graph_prompt
     from mcs_agent.host_session import HostSessionManager
 
-    assert "Propose corrections" in graph_prompt({"search", "read_source", "revise"})
+    assert "revise" in graph_prompt({"search", "read_source", "revise"})
     graph = Graph(":memory:")
     try:
         mgr = HostSessionManager(

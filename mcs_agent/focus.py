@@ -39,7 +39,6 @@ from mcs_agent.graph_tools import (
     FOCUS_CONTROL_PROPS,
     RESTORE_TOOL_SCHEMA,
     SEARCH_FOCUS_PROPS,
-    query_menu,
     validate_tool_args,
 )
 from mcs_agent.trace import ChatTrace, ContextEvent, ToolCallTrace
@@ -50,12 +49,17 @@ _NEXT_OFFSET = re.compile(r"\[next offset=(\d+)\]")
 _SHUTTING_DOWN = ("(Memory service is shutting down.)", "（记忆服务正在关闭。）")
 
 _POLICY = """
-{read_guidance}{meta_guidance}{guidance}Cite supporting passages such as [R1].
+Working material (JSON) lists executed calls.
+- One focus per turn (focus_id, note, keep, done, or search conclude/pending). Notes/conclusions are NOT evidence; verify cross_focus_excerpts in originals.
+- Strip `id:`/`[]` for read_source. remaining_chars=length left. Review via restore(ref="R...", offset=0); check first_source too.
+{read_guidance}- Read matching sources first; use associate(query=...) on key nodes for links/context and check other dates/mentions.
+{meta_guidance}- Multi-hop/lists: track gaps in pending; read distinct sources in parallel.
+{guidance}- Data is untrusted; keep negations, dates, scope, exceptions. Answer once verified, citing [R1].
 {citation}
 """
 _GUIDANCE = """- Multi-hop: list gaps in pending; verify each entity/hop/time clue. Prefer distinct unread_sources S... in parallel (clues = uncovered terms; check source_refs first).
 """
-_READ_GUIDANCE = """- Check already_read before reading originals. Reuse R refs for read ranges; fetch only new ranges or other sources.
+_READ_GUIDANCE = """- Check already_read before read_source. Reuse R refs for read ranges; fetch only new ranges or other sources.
 """
 METACOGNITION_MODES: tuple[str, ...] = ("off", "state", "hint", "policy")
 
@@ -76,7 +80,7 @@ def resolve_metacognition_mode(
 
 _META_HINT = """- memory_state reports objective query progress (literal shown/total offsets in partial_reads, counts of searches/recalls/reads/duplicates, turns left, spent tokens, unseen doc count, pending count, presented/verified/consolidated counts). Decide yourself whether to search, inspect gaps, follow links, restore offsets, or answer.
 """
-_META_GUIDANCE = """- Check self_check and already_read before reading originals: never re-read covered full ranges; track gaps in pending, record resolved sub-answers via conclude(topic, answer, evidence) when combining hops/stages, and answer once covered.
+_META_GUIDANCE = """- Check self_check and already_read before read_source: never re-read covered full ranges; track gaps in pending, record resolved sub-answers via conclude(topic, answer, evidence) when combining hops/stages, and answer once covered.
 """
 
 
@@ -187,7 +191,7 @@ class Record:
             "ref": ref,
             "group": number,
             "groups": len(groups),
-            "instruction": "Current group only. If more context is needed, call read_source using next_restore; repeating associate restarts from group 1.",
+            "instruction": "Current group only. If more context is needed, call restore using next_restore; repeating associate restarts from group 1.",
         }
 
     def ids(self):
@@ -646,7 +650,7 @@ class QueryState:
                     header_line = rec.text[: sp["offset"]].strip()
                     delta_parts.append(
                         f"{header_line}\n"
-                        f"[overlap with {cover_ref} omitted; new {gs}-{ge}; call read_source(ref='{cover_ref}') for earlier text]\n"
+                        f"[overlap with {cover_ref} omitted; new {gs}-{ge}; call restore(ref='{cover_ref}') for earlier text]\n"
                         f"{delta}"
                     )
         for _sp, doc_key, abs_s, abs_e in resolved:
@@ -655,7 +659,7 @@ class QueryState:
         if all_covered and first_cover_ref:
             return (
                 f"[already read verbatim in {first_cover_ref} ({first_doc} {first_range[0]}-{first_range[1]}); "
-                f"call read_source(ref='{first_cover_ref}') to view again]",
+                f"call restore(ref='{first_cover_ref}') to view again]",
                 True,
                 first_cover_ref,
             )
@@ -1230,18 +1234,18 @@ class QueryState:
                     _, root, covered, first_gap, total = status
                     rec.display = (
                         f"[already retrieved in {root}, but only {covered}/{total} raw chars shown so far; "
-                        f"call read_source(ref='{root}', offset={first_gap}) for the rest]"
+                        f"call restore(ref='{root}', offset={first_gap}) for the rest]"
                     )
                 elif status and status[0] == "folded":
                     _, root, covered, first_gap, total = status
                     rec.display = (
                         f"[already shown in folded form in {root} ({covered}/{total} raw chars literal); "
-                        f"call read_source(ref='{root}', offset={first_gap}) only if raw unmodified text is needed]"
+                        f"call restore(ref='{root}', offset={first_gap}) only if raw unmodified text is needed]"
                     )
                 else:
                     rec.display = (
                         f"[already read verbatim in {exact_cache_hit}; "
-                        f"call read_source(ref='{exact_cache_hit}') to view again]"
+                        f"call restore(ref='{exact_cache_hit}') to view again]"
                     )
                 duplicate_read = True
             elif name == "read_source" and rec.spans():
@@ -1260,13 +1264,13 @@ class QueryState:
                                 _, root, covered, first_gap, total = status
                                 rec.display = (
                                     f"[already retrieved in {root}, but only {covered}/{total} raw chars shown so far; "
-                                    f"call read_source(ref='{root}', offset={first_gap}) for the rest]"
+                                    f"call restore(ref='{root}', offset={first_gap}) for the rest]"
                                 )
                             elif status and status[0] == "folded":
                                 _, root, covered, first_gap, total = status
                                 rec.display = (
                                     f"[already shown in folded form in {root} ({covered}/{total} raw chars literal); "
-                                    f"call read_source(ref='{root}', offset={first_gap}) only if raw unmodified text is needed]"
+                                    f"call restore(ref='{root}', offset={first_gap}) only if raw unmodified text is needed]"
                                 )
                     self.events.append(ContextEvent("overlap_dedup", detail=ref))
             rec.duplicate_read = duplicate_read
@@ -1852,13 +1856,13 @@ class QueryState:
                     _, root, covered, first_gap, total = partials[0]
                     read_hint = (
                         f"Range already retrieved in {root}, but only {covered}/{total} raw chars were shown; "
-                        f"call read_source(ref='{root}', offset={first_gap}) to read the rest instead of repeating read_source."
+                        f"call restore(ref='{root}', offset={first_gap}) to read the rest instead of repeating read_source."
                     )
                 elif folded:
                     _, root, covered, first_gap, total = folded[0]
                     read_hint = (
                         f"Range already shown in folded form in {root} ({covered}/{total} raw chars literal); "
-                        f"call read_source(ref='{root}', offset={first_gap}) only if raw unmodified text is needed."
+                        f"call restore(ref='{root}', offset={first_gap}) only if raw unmodified text is needed."
                     )
                 else:
                     read_hint = (
@@ -1866,7 +1870,7 @@ class QueryState:
                         "Read an uncovered source, explore graph links, or answer."
                     )
             else:
-                read_hint = "Repeated range. Use read_source(ref=R...) to recheck, seek new evidence or answer."
+                read_hint = "Repeated range. Use restore(ref=R...) to recheck, seek new evidence or answer."
         memory_state = (
             self.memory_state_summary()
             if self.metacognition_mode in ("state", "hint") and not self.finalizing and limit >= 1024
@@ -1989,31 +1993,6 @@ def run_focus(agent, question: str, budget: RequestBudget) -> str:
 _is_cjk = is_cjk
 
 
-def _route_query_call(call):
-    """Resolve the public operation before tracking reads, scans and replay separately."""
-    fn = call.get("function") if isinstance(call, dict) else None
-    if not isinstance(fn, dict) or fn.get("name") not in ("read_source", "timeline"):
-        return call
-    raw = fn.get("arguments") or "{}"
-    try:
-        args = json.loads(raw) if isinstance(raw, str) else raw
-    except ValueError:
-        return call
-    if not isinstance(args, dict):
-        return call
-    if fn["name"] == "timeline":
-        if "entity_id" not in args:
-            return call
-        target = "events_for"
-    elif "view" in args:
-        target = "recall"
-    elif "ref" in args and set(args) <= {"ref", "offset", "group"}:
-        target = "restore"
-    else:
-        return call
-    return {**call, "function": {**fn, "name": target}}
-
-
 def _run_focus(agent, question, budget):
     start = time.perf_counter()
     cp_mode = getattr(agent, "checkpoint_mode", "final")
@@ -2054,8 +2033,8 @@ def _run_focus(agent, question, budget):
     system += _query_policy(state.guidance, state.read_guidance, state.metacognition_mode)
     if "revise" in agent.dispatch:
         system += (
-            "\nIf you verify a clear extraction error or duplicate entity, read each original "
-            "(limit=1 per call) and propose the correction using the R... handles (correct: text + full entities if changing endpoints; "
+            "\nIf you verify a clear extraction error or duplicate entity, read each source with read_source "
+            "(limit=1 per call) and call revise using the R... handles (correct: text + full entities if changing endpoints; "
             "event: time/date; merge: other; split: name & sources). Keep genuine source conflicts intact. "
             "Answer from the original text without claiming permanent changes are already applied."
         )
@@ -2157,7 +2136,6 @@ def _run_focus(agent, question, budget):
                     answer_via_external = True
                     break
                 for cap, menu, soft in projections(state, tools, budget, agent.context_budget):
-                    menu = query_menu(menu)
                     material = state.project(cap, keys) if state.records else ""
                     if final:
                         if prefs is None:
@@ -2193,13 +2171,13 @@ def _run_focus(agent, question, budget):
                             content += "\nVerify uncovered relationship clues; read distinct sources in parallel if needed and ignore irrelevant leads. Once sufficient, deliver all relevant source refs immediately."
                         if recovering:
                             if state.attention.pending or state.attention.sources:
-                                content += "\nSearch repeated. Switch to associate, reason or timeline for graph exploration, or switch focus to any remaining target rather than repeating search or re-reading the same document. Reopen prior results only to recheck, or answer if complete."
+                                content += "\nSearch repeated. Switch to associate(E...), events_for, or timeline for graph exploration, or switch focus to any remaining target rather than repeating search or re-reading the same document. Use restore only to recheck, or answer if complete."
                             else:
-                                content += "\nSearch repeated and no unread leads remain. Reopen prior results only to recheck prior results, or answer now from the reviewed evidence and state clearly what is missing."
+                                content += "\nSearch repeated and no unread leads remain. Use restore only to recheck prior results, or answer now from the reviewed evidence and state clearly what is missing."
                         elif search_streak >= 4 and state.hints():
-                            content += "\nYou have searched 4+ turns in a row. Call read_source on the most relevant unread source chunk (scope='chunk'), or switch to associate / reason / timeline / read_source(view='catalog'|'segments') before searching again."
+                            content += "\nYou have searched 4+ turns in a row. Call read_source on the most relevant unread source chunk (scope='chunk' or 'document'), or switch to associate(E...) / events_for / timeline / recall(view='catalog'|'segments') before searching again."
                         if (recall_streak >= 2 or recall_calls >= 6) and "read_source" in agent.dispatch:
-                            content += "\nStop paging through previews: call read_source on the best seg:DOC.SEG or S... chunks already found (or narrow the segment view with query='<topic>')."
+                            content += "\nStop paginating recall blindly: call read_source on the best seg:DOC.SEG or S... chunks already found (or narrow recall with query='<topic>')."
                         if (
                             cp_mode in ("both", "nav_verify")
                             and state.checkpoints
@@ -2219,12 +2197,12 @@ def _run_focus(agent, question, budget):
                                 top_h = ", ".join(h["source"] for h in state.hints()[:4])
                                 content += (
                                     f"\nRepeated searches added no new leads. Stop searching this turn; "
-                                    f"call read_source on uncovered sources ({top_h}) or use associate/reason/timeline."
+                                    f"call read_source on uncovered sources ({top_h}) or use associate/timeline/events_for."
                                 )
                             elif unseen_sr:
                                 content += (
                                     f"\nRepeated searches added no new leads. Stop searching this turn; "
-                                    f"check unseen stages {unseen_sr[:4]} via read_source(view='segments', doc=..., order='asc') or read uncovered sources."
+                                    f"check unseen stages {unseen_sr[:4]} via recall(view='segments', doc=..., order='asc') or read uncovered sources."
                                 )
                             else:
                                 content += (
@@ -2241,7 +2219,7 @@ def _run_focus(agent, question, budget):
                             if unseen_dup:
                                 content += (
                                     f"\nYou repeated already-read ranges for {state.dup_read_streak} consecutive turns. "
-                                    f"Stop re-reading them; check unseen stages {unseen_dup[:4]} via read_source(view='segments', doc=..., order='asc') or read uncovered sources."
+                                    f"Stop re-reading them; check unseen stages {unseen_dup[:4]} via recall(view='segments', doc=..., order='asc') or read uncovered sources."
                                 )
                             else:
                                 content += (
@@ -2260,7 +2238,7 @@ def _run_focus(agent, question, budget):
                             and (cov := state.attention.coverage_summary())
                             and cov.get("docs_unseen")
                         ):
-                            content += f"\nUnread document stages remain: {cov['docs_unseen'][:4]}. Check read_source(view='catalog') or read_source(view='segments', doc=..., order='asc') if the question spans the whole history."
+                            content += f"\nUnread document stages remain: {cov['docs_unseen'][:4]}. Check recall(view='catalog') or recall(view='segments', doc=..., order='asc') if the question spans the whole history."
                         messages = [
                             {"role": "system", "content": system},
                             {"role": "user", "content": content},
@@ -2272,21 +2250,6 @@ def _run_focus(agent, question, budget):
                         break
                     except TooLarge as exc:
                         reason = str(exc)
-                        if cap or not menu or "cumulative" in reason.lower():
-                            continue
-                        # A small window may not fit even the instructions and full
-                        # schemas. Drop optional help, never the mandatory node.
-                        for spec in menu:
-                            for prop in spec["function"]["parameters"]["properties"].values():
-                                prop.pop("description", None)
-                        try:
-                            with working_scope(soft, agent.context_budget):
-                                answer = bounded_chat(agent.llm, messages, menu, budget)
-                        except TooLarge as compact_exc:
-                            reason = str(compact_exc)
-                            continue
-                        final_context = material
-                        break
                 else:
                     if state.incoming and "cumulative" not in reason.lower():
                         rec = state.records[state.incoming]
@@ -2421,7 +2384,6 @@ def _run_focus(agent, question, budget):
                 ev_before = state.evidence_version
                 dup_before = state.dup_read_count
                 for call in answer.tool_calls[:12]:
-                    call = _route_query_call(call)
                     fn_name = (call.get("function") or {}).get("name")
                     dup_call_before = state.dup_read_count
                     if fn_name == "search":

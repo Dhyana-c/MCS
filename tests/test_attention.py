@@ -41,7 +41,7 @@ def test_same_ids_across_queries_and_focus_do_not_reset_progress():
         "R2",
         "R3",
     ]
-    assert [t["function"]["name"] for t in calls[-1]["tools"]] == ["read_source"]
+    assert [t["function"]["name"] for t in calls[-1]["tools"]] == ["restore"]
 
 
 def test_source_cache_and_cross_focus_review():
@@ -147,13 +147,8 @@ def test_chunk_stage_and_restore_view_preserve_offset_and_text():
     assert {t["function"]["name"] for t in calls[1]["tools"]} == {
         "search",
         "read_source",
+        "restore",
     }
-    assert (
-        "ref"
-        in next(t["function"] for t in calls[1]["tools"] if t["function"]["name"] == "read_source")[
-            "parameters"
-        ]["properties"]
-    )
     assert len(calls[2]["tools"]) > 3
     assert "repeated 140x consecutively" in calls[3]["messages"][-1]["content"]
     assert trace.evidence["R3"].endswith(raw)
@@ -363,4 +358,4 @@ def test_mixed_search_results_keep_graph_traversal_tools_visible():
         setup,
     )
     tool_names = {t["function"]["name"] for t in calls[1]["tools"]}
-    assert {"associate", "reason", "timeline", "read_source", "search"} <= tool_names
+    assert {"associate", "events_for", "timeline", "read_source", "search"} <= tool_names

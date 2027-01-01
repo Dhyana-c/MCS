@@ -25,21 +25,10 @@ def test_recall_brake_blocks_runaway_paging_and_prompts_read_source(tmp_path):
         g.build_catalog()
         seen_tools = []
         seen_prompts = []
-        read_options = []
 
         def fake_llm(payload):
             seen_prompts.append(payload["messages"][1]["content"])
             seen_tools.append([t["function"]["name"] for t in payload.get("tools", [])])
-            read_options.append(
-                next(
-                    (
-                        t["function"]["parameters"]["properties"]
-                        for t in payload.get("tools", [])
-                        if t["function"]["name"] == "read_source"
-                    ),
-                    {},
-                )
-            )
             n = len(seen_prompts)
             if n <= 4:
                 return {
@@ -48,10 +37,8 @@ def test_recall_brake_blocks_runaway_paging_and_prompts_read_source(tmp_path):
                             "id": f"r{n}",
                             "type": "function",
                             "function": {
-                                "name": "read_source",
-                                "arguments": json.dumps(
-                                    {"view": "segments", "offset": n - 1, "limit": 1}
-                                ),
+                                "name": "recall",
+                                "arguments": json.dumps({"view": "segments", "offset": n - 1, "limit": 1}),
                             },
                         }
                     ]
@@ -66,11 +53,8 @@ def test_recall_brake_blocks_runaway_paging_and_prompts_read_source(tmp_path):
             max_turns=6,
         )
         agent.chat("summarize all stages")
-        assert any("Stop paging through previews" in p for p in seen_prompts)
-        # Three consecutive scans temporarily hide browsing, not verification.
-        assert "view" in read_options[0]
-        assert "view" not in read_options[3]
-        assert "node_id" in read_options[3]
+        assert any("Stop paginating recall blindly" in p for p in seen_prompts)
+        # After 3 consecutive recall turns without read_source, recall is temporarily withheld.
         assert "recall" not in seen_tools[3]
         assert "read_source" in seen_tools[3]
     finally:
