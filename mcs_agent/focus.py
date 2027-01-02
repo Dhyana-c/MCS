@@ -66,25 +66,88 @@ _READ_GUIDANCE = """- Check already_read before read_source. Reuse R refs for re
 METACOGNITION_MODES: tuple[str, ...] = ("off", "state", "hint", "policy")
 
 
+_FRAME_TIME_RE = re.compile(r"\btime=(?!unknown\b)[a-z_]+\((.*?)\)(?=\s+place=|\s*$)")
+
+
+def _obs_time_value(item: dict) -> str:
+    """Extract normalized session frame time from a projected observation item."""
+    fr = item.get("frame")
+    if isinstance(fr, str):
+        if m := _FRAME_TIME_RE.search(fr):
+            return m.group(1).strip()
+    elif isinstance(fr, dict):
+        if fr.get("time_mode") == "unknown":
+            return ""
+        tv = fr.get("time_value")
+        if tv:
+            return str(tv).strip()
+    return ""
+
+
+def _safe_int(val: object) -> int:
+    if isinstance(val, bool):
+        return 0
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _prune_ref_from_ctx(ctx: dict, ref: str | None, remaining_obs: list[dict]) -> None:
+    if not ref or any(item.get("ref") == ref for item in remaining_obs):
+        return
+    if isinstance(ctx.get("review_originals"), list):
+        ctx["review_originals"] = [r for r in ctx["review_originals"] if r != ref]
+    lanes = ctx.get("evidence_lanes")
+    if isinstance(lanes, dict):
+        for lane_key in list(lanes):
+            vals = lanes[lane_key]
+            if isinstance(vals, list):
+                kept = [r for r in vals if r != ref]
+                if kept:
+                    lanes[lane_key] = kept
+                else:
+                    lanes.pop(lane_key, None)
+        if not lanes:
+            ctx.pop("evidence_lanes", None)
+
+
+def _bump_trim(stats: dict[str, int] | None, key: str) -> None:
+    if stats is not None:
+        stats[key] = stats.get(key, 0) + 1
+
+
 def fit_final_payload(
     payload: AnswerInput,
     ans_budget: RequestBudget,
     *,
     extra_margin: int = 512,
+    stats: dict[str, int] | None = None,
 ) -> tuple[AnswerInput, list[dict], bool]:
-    """Fit a finalized AnswerInput into ``ans_budget`` without blindly dropping latest dates.
+    """Fit a finalized AnswerInput into ``ans_budget`` while preserving structure & endpoints.
 
-    Drops non-reviewed observations longest-first before touching ``derived_checkpoints``
-    or reviewed passages, preserving chronological coverage and endpoints.
+    Eviction order:
+    1. Non-reviewed observations (longest first).
+    2. Whole ``derived_checkpoints["items"]`` entries (longest interior first so earliest
+       and latest stages survive), updating ``shown`` while preserving ``note`` / ``total``.
+    3. Optional secondary structures (``stage_ledger`` items, ``cross_focus_excerpts``,
+       ``latest_refs``) before shrinking primary observations.
+    4. Reviewed observations while ``len > 4``, protecting the earliest and latest dated
+       items (parsed from ``frame``) and dropping from the tail of ``review_originals``.
+    5. Slice longest observation ``text`` in half, incrementing ``remaining_chars`` and
+       marking ``truncated=True``; trim ``excerpt_context`` / ``relevant_excerpt`` only
+       after ``text`` reaches 200 chars.
     """
+    avail_margin = max(0, ans_budget.window - ans_budget.output - 1)
+    eff_margin = min(ans_budget.margin + max(0, int(extra_margin)), avail_margin)
     check_budget = RequestBudget(
         window=ans_budget.window,
         output=ans_budget.output,
-        margin=ans_budget.margin + max(0, int(extra_margin)),
+        margin=eff_margin,
         total=ans_budget.total,
         strict=ans_budget.strict,
         counter=ans_budget.counter,
-        working=ans_budget.working,
+        working=max(ans_budget.working, ans_budget.window),
     )
     msgs = build_answer_messages(payload)
     trimmed = False
@@ -95,43 +158,144 @@ def fit_final_payload(
         except TooLarge:
             if not payload.context:
                 raise
-            ctx = json.loads(payload.context)
-            obs_list = ctx.get("observations") or []
-            rev_order = list(ctx.get("review_originals") or [])
-            rev_set = set(rev_order)
+            try:
+                ctx = json.loads(payload.context)
+            except (TypeError, ValueError):
+                raise TooLarge("Non-JSON final context exceeds budget") from None
+            if not isinstance(ctx, dict):
+                raise TooLarge("Non-object final context exceeds budget") from None
+            raw_obs = ctx.get("observations")
+            obs_list = [x for x in raw_obs if isinstance(x, dict)] if isinstance(raw_obs, list) else []
+            raw_rev = ctx.get("review_originals")
+            rev_order = list(raw_rev) if isinstance(raw_rev, list) else []
+            rev_set = {r for r in rev_order if isinstance(r, str)}
             non_rev = [i for i, item in enumerate(obs_list) if item.get("ref") not in rev_set]
+            cp = ctx.get("derived_checkpoints")
+            ledger = ctx.get("stage_ledger")
             if non_rev:
                 drop_i = max(non_rev, key=lambda i: len(str(obs_list[i].get("text", ""))))
-                obs_list.pop(drop_i)
-                ctx["observations"] = obs_list
-            elif ctx.get("derived_checkpoints"):
-                cp_val = str(ctx["derived_checkpoints"])
-                if len(cp_val) <= 2000:
-                    ctx.pop("derived_checkpoints", None)
-                else:
-                    ctx["derived_checkpoints"] = cp_val[:-2000]
-            elif len(obs_list) > 4:
-                # Drop lowest-priority reviewed item (tail of review_originals), never latest date.
-                drop_ref = rev_order[-1] if rev_order else None
-                drop_i = next(
-                    (i for i, item in enumerate(obs_list) if item.get("ref") == drop_ref),
-                    None,
-                )
-                if drop_i is None:
-                    drop_i = max(
-                        range(len(obs_list)),
-                        key=lambda i: len(str(obs_list[i].get("text", ""))),
-                    )
                 removed = obs_list.pop(drop_i)
                 ctx["observations"] = obs_list
-                if removed.get("ref") in rev_set:
-                    ctx["review_originals"] = [r for r in rev_order if r != removed.get("ref")]
+                _prune_ref_from_ctx(ctx, removed.get("ref"), obs_list)
+                _bump_trim(stats, "drop_non_rev")
+            elif isinstance(cp, dict) and isinstance(cp.get("items"), list) and cp["items"]:
+                cp_items = cp["items"]
+                if len(cp_items) > 2:
+                    interior = range(1, len(cp_items) - 1)
+                    drop_cp = max(
+                        interior,
+                        key=lambda i: len(json.dumps(cp_items[i], ensure_ascii=False)),
+                    )
+                else:
+                    drop_cp = max(
+                        range(len(cp_items)),
+                        key=lambda i: len(json.dumps(cp_items[i], ensure_ascii=False)),
+                    )
+                cp_items.pop(drop_cp)
+                if cp_items:
+                    cp["shown"] = len(cp_items)
+                else:
+                    ctx.pop("derived_checkpoints", None)
+                _bump_trim(stats, "drop_cp_item")
+            elif cp is not None:
+                ctx.pop("derived_checkpoints", None)
+                _bump_trim(stats, "drop_cp_whole")
+            elif isinstance(ledger, list) and ledger:
+                drop_l = max(
+                    range(len(ledger)),
+                    key=lambda i: len(json.dumps(ledger[i], ensure_ascii=False)),
+                )
+                ledger.pop(drop_l)
+                if not ledger:
+                    ctx.pop("stage_ledger", None)
+                _bump_trim(stats, "drop_ledger")
+            elif isinstance(ledger, dict) and ledger:
+                drop_k = max(
+                    ledger,
+                    key=lambda k: len(json.dumps(ledger[k], ensure_ascii=False)),
+                )
+                ledger.pop(drop_k, None)
+                if not ledger:
+                    ctx.pop("stage_ledger", None)
+                _bump_trim(stats, "drop_ledger")
+            elif ctx.get("cross_focus_excerpts"):
+                ctx.pop("cross_focus_excerpts", None)
+                _bump_trim(stats, "drop_secondary")
+            elif ctx.get("latest_refs"):
+                ctx.pop("latest_refs", None)
+                _bump_trim(stats, "drop_secondary")
+            elif len(obs_list) > 4:
+                dated = [
+                    (tv, item.get("ref"))
+                    for item in obs_list
+                    if (tv := _obs_time_value(item)) and isinstance(item.get("ref"), str)
+                ]
+                protected_refs: set[str] = set()
+                if dated:
+                    min_tv = min(tv for tv, _ in dated)
+                    max_tv = max(tv for tv, _ in dated)
+                    protected_refs.add(next(r for tv, r in dated if tv == min_tv))
+                    protected_refs.add(next(r for tv, r in reversed(dated) if tv == max_tv))
+                candidates = [
+                    i
+                    for i, item in enumerate(obs_list)
+                    if item.get("ref") not in protected_refs
+                ]
+                if not candidates:
+                    candidates = list(range(len(obs_list)))
+                drop_i = None
+                for cand_ref in reversed(rev_order):
+                    if cand_ref in protected_refs:
+                        continue
+                    found = next(
+                        (i for i in candidates if obs_list[i].get("ref") == cand_ref),
+                        None,
+                    )
+                    if found is not None:
+                        drop_i = found
+                        break
+                if drop_i is None:
+                    drop_i = max(candidates, key=lambda i: len(str(obs_list[i].get("text", ""))))
+                removed = obs_list.pop(drop_i)
+                ctx["observations"] = obs_list
+                _prune_ref_from_ctx(ctx, removed.get("ref"), obs_list)
+                _bump_trim(stats, "drop_rev")
             elif obs_list:
-                longest = max(obs_list, key=lambda x: len(str(x.get("text", ""))))
-                txt = str(longest.get("text", ""))
-                if len(txt) <= 200:
-                    raise
-                longest["text"] = txt[: max(200, len(txt) // 2)]
+                sliceable = [item for item in obs_list if len(str(item.get("text", ""))) > 200]
+                if sliceable:
+                    longest = max(sliceable, key=lambda x: len(str(x.get("text", ""))))
+                    txt = str(longest.get("text", ""))
+                    new_len = max(200, len(txt) // 2)
+                    removed_chars = len(txt) - new_len
+                    longest["text"] = txt[:new_len]
+                    longest["remaining_chars"] = _safe_int(longest.get("remaining_chars")) + removed_chars
+                    longest["truncated"] = True
+                    _bump_trim(stats, "slice_text")
+                else:
+                    ex_items = [item for item in obs_list if item.get("excerpt_context")]
+                    if ex_items:
+                        target = max(
+                            ex_items,
+                            key=lambda x: len(json.dumps(x["excerpt_context"], ensure_ascii=False)),
+                        )
+                        target.pop("excerpt_context", None)
+                        target["truncated"] = True
+                        _bump_trim(stats, "drop_excerpt")
+                    else:
+                        rel_items = [
+                            item
+                            for item in obs_list
+                            if len(str(item.get("relevant_excerpt", ""))) > 200
+                        ]
+                        if not rel_items:
+                            raise
+                        target = max(
+                            rel_items, key=lambda x: len(str(x.get("relevant_excerpt", "")))
+                        )
+                        rtxt = str(target["relevant_excerpt"])
+                        target["relevant_excerpt"] = rtxt[: max(200, len(rtxt) // 2)]
+                        target["truncated"] = True
+                        _bump_trim(stats, "drop_excerpt")
             else:
                 raise
             payload = _replace_answer(
@@ -1879,37 +2043,57 @@ class QueryState:
                 break
         ordering_note = None
         if self.finalizing and len(items) > 1:
-            has_dated_or_seq = any(
-                bool((self.attention.source_frames.get(item["ref"]) or {}).get("time_value"))
-                or self.attention.source_docs_map.get(item["ref"]) is not None
+
+            def _frame_time(iref: str) -> str:
+                fr = self.attention.source_frames.get(iref) or {}
+                if fr.get("time_mode") == "unknown":
+                    return ""
+                return str(fr.get("time_value") or "")
+
+            has_dated = any(bool(_frame_time(item["ref"])) for item in items)
+            has_seq = any(
+                not _frame_time(item["ref"])
+                and self.attention.source_docs_map.get(item["ref"]) is not None
                 for item in items
             )
-            if has_dated_or_seq:
+            if has_dated or has_seq:
 
                 def _chrono_key(pair: tuple[int, dict]):
                     idx, item = pair
                     iref = item["ref"]
-                    fr = self.attention.source_frames.get(iref) or {}
-                    t_val = str(fr.get("time_value") or "")
+                    t_val = _frame_time(iref)
                     doc_seq = self.attention.source_docs_map.get(iref)
-                    if not t_val and doc_seq is None:
-                        return (1, "", 10**9, 10**9, idx)
                     spans = self.records[iref].spans()
                     pos = min((int(sp.get("start", 0)) for sp in spans), default=10**9)
                     ref_num = int(iref[1:]) if iref[1:].isdigit() else 10**9
-                    return (
-                        0,
-                        t_val or "9999-99-99",
-                        doc_seq if doc_seq is not None else 10**9,
-                        pos,
-                        ref_num,
-                    )
+                    if t_val:
+                        return (0, t_val, doc_seq if doc_seq is not None else 10**9, pos, ref_num)
+                    if doc_seq is not None:
+                        return (1, "", doc_seq, pos, ref_num)
+                    return (2, "", 10**9, 10**9, idx)
 
                 items = [item for _, item in sorted(enumerate(items), key=_chrono_key)]
-                ordering_note = (
-                    "Dated/sequenced observations are ordered earliest-to-latest by session frame time "
-                    "and source sequence; check each item's frame/source for exact date and mention vs event time."
+                suffix = (
+                    "; check each item's frame/source for exact date and mention vs event time."
+                    if limit >= 512
+                    else "; check each item's source text for exact date and mention vs event time."
                 )
+                if has_dated and has_seq:
+                    ordering_note = (
+                        "Dated observations appear first (earliest-to-latest by session frame time), "
+                        "followed by undated sequenced observations in source order, then unsequenced items"
+                        + suffix
+                    )
+                elif has_dated:
+                    ordering_note = (
+                        "Dated observations appear earliest-to-latest by session frame time "
+                        "(undated items follow)" + suffix
+                    )
+                else:
+                    ordering_note = (
+                        "Sequenced observations appear in source document order "
+                        "(no session dates available; unsequenced items follow)."
+                    )
         active_frame = self.attention.frame_summary() if limit >= 512 else None
         coverage = self.attention.coverage_summary() if limit >= 1024 else None
         lanes: dict[str, list[str]] = {}

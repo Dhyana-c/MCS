@@ -72,7 +72,7 @@ def event_time_label(row):
         return f"{raw} [date unresolved]".strip()
     precision = row["precision"]
     if precision == "range":
-        return f"{raw} [interval {start} to {row['end']} exclusive]"
+        return f"{raw} [interval {start} to {row['end'] or '?'} exclusive]".strip()
     value = start[: {"year": 4, "month": 7, "day": 10}.get(precision)]
     return raw if raw == value else f"{raw} [{value}]".strip()
 
@@ -138,7 +138,7 @@ _SEARCH_EXTRA_STOPWORDS = frozenset(
 )
 
 
-_BM25_TOKEN = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+")
+_BM25_TOKEN = re.compile(r"[A-Za-z0-9]+|[\u3400-\u4dbf\u4e00-\u9fff]+|[^\W_\x00-\x7f]+")
 
 
 def _bm25_tokens(text: str) -> list[str]:
@@ -147,23 +147,36 @@ def _bm25_tokens(text: str) -> list[str]:
         if tok.isascii():
             if len(tok) >= 2 and tok not in STOPWORDS and tok not in _SEARCH_EXTRA_STOPWORDS:
                 out.append(tok)
-        else:
+        elif "\u3400" <= tok[0] <= "\u9fff":
             if len(tok) == 1:
                 out.append(tok)
             else:
                 out.extend(tok[i : i + 2] for i in range(len(tok) - 1))
-                if len(tok) <= 8:
+                if 3 <= len(tok) <= 8:
                     out.append(tok)
+        else:
+            out.append(tok)
     return out
 
 
 def _bm25_search_category(
     store, universe: str, category: str, query: str, terms: list[str], k: int
 ) -> list[str]:
+    query_clean = " ".join(query.split())
+    if not query_clean:
+        return []
     pool_cap = min(2000, max(k * 12, 400))
     exact_ids: set[str] = set()
+    exact_name_ids: set[str] = set()
     alias_ids: set[str] = set()
     pool_rows: dict[str, str] = {}
+    pool_order: dict[str, int] = {}
+
+    def _add_pool(rid: str, text: str) -> None:
+        if rid not in pool_rows:
+            pool_rows[rid] = text
+            pool_order[rid] = len(pool_order)
+
     sql_terms: list[str] = []
     for t in terms:
         if t.isascii() or len(t) <= 2:
@@ -177,27 +190,63 @@ def _bm25_search_category(
     sql_terms = sql_terms[:12]
 
     if category in {"entity", "fact"}:
-        q_norm = norm(query)
-        for rid, rname, rcontent, is_alias in store.rows(
-            """SELECT id, name, content, id IN (SELECT entity FROM aliases WHERE universe=? AND name=?)
-               FROM nodes WHERE universe=? AND kind=? AND
-               (instr(lower(name),lower(?)) OR instr(lower(content),lower(?))
-                OR id IN (SELECT entity FROM aliases WHERE universe=? AND name=?))
-               LIMIT ?""",
-            universe,
-            q_norm,
+        q_norm = norm(query_clean)
+        if category == "entity":
+            # Channel 1: exact alias matches (independent of noisy content LIMIT).
+            for rid, rname, rcontent in store.rows(
+                """SELECT id, name, content FROM nodes
+                   WHERE universe=? AND kind=?
+                     AND id IN (SELECT entity FROM aliases WHERE universe=? AND name=?)
+                   ORDER BY id LIMIT ?""",
+                universe,
+                category,
+                universe,
+                q_norm,
+                pool_cap,
+            ):
+                _add_pool(rid, f"{rname} {rname} {rcontent}")
+                exact_ids.add(rid)
+                alias_ids.add(rid)
+            # Channel 2: exact normalized name matches (independent of content LIMIT).
+            for rid, rname, rcontent in store.rows(
+                """SELECT id, name, content FROM nodes
+                   WHERE universe=? AND kind=? AND lower(name)=lower(?)
+                   ORDER BY id LIMIT ?""",
+                universe,
+                category,
+                query_clean,
+                pool_cap,
+            ):
+                _add_pool(rid, f"{rname} {rname} {rcontent}")
+                exact_ids.add(rid)
+                exact_name_ids.add(rid)
+            # Channel 3: partial name matches (shorter names first).
+            for rid, rname, rcontent in store.rows(
+                """SELECT id, name, content FROM nodes
+                   WHERE universe=? AND kind=? AND instr(lower(name),lower(?))
+                   ORDER BY length(name), id LIMIT ?""",
+                universe,
+                category,
+                query_clean,
+                pool_cap,
+            ):
+                _add_pool(rid, f"{rname} {rname} {rcontent}")
+                exact_ids.add(rid)
+                if norm(rname) == q_norm:
+                    exact_name_ids.add(rid)
+        # Channel 4: content substring matches.
+        for rid, rname, rcontent in store.rows(
+            """SELECT id, name, content FROM nodes
+               WHERE universe=? AND kind=? AND instr(lower(content),lower(?))
+               ORDER BY id LIMIT ?""",
             universe,
             category,
-            query,
-            query,
-            universe,
-            q_norm,
+            query_clean,
             pool_cap,
         ):
-            pool_rows[rid] = f"{rname} {rname} {rcontent}"
+            _add_pool(rid, f"{rname} {rname} {rcontent}")
             exact_ids.add(rid)
-            if is_alias:
-                alias_ids.add(rid)
+        # Channel 5: multi-term overlap pool.
         if sql_terms:
             score_sql = " + ".join(
                 "(instr(lower(name || ' ' || content),lower(?))>0)" for _ in sql_terms
@@ -210,15 +259,16 @@ def _bm25_search_category(
                 category,
                 pool_cap,
             ):
-                pool_rows.setdefault(rid, f"{rname} {rname} {rcontent}")
+                _add_pool(rid, f"{rname} {rname} {rcontent}")
     elif category == "event":
         for rid, rcontent in store.rows(
-            "SELECT id, content FROM active_events WHERE universe=? AND instr(lower(content),lower(?)) LIMIT ?",
+            "SELECT id, content FROM active_events WHERE universe=? AND instr(lower(content),lower(?)) "
+            "ORDER BY id LIMIT ?",
             universe,
-            query,
+            query_clean,
             pool_cap,
         ):
-            pool_rows[rid] = rcontent
+            _add_pool(rid, rcontent)
             exact_ids.add(rid)
         if sql_terms:
             score_sql = " + ".join("(instr(lower(content),lower(?))>0)" for _ in sql_terms)
@@ -229,26 +279,28 @@ def _bm25_search_category(
                 universe,
                 pool_cap,
             ):
-                pool_rows.setdefault(rid, rcontent)
+                _add_pool(rid, rcontent)
     else:
         for rid, rdoc, rbody in store.rows(
-            "SELECT id, doc, body FROM documents WHERE universe=? AND instr(lower(body),lower(?)) LIMIT ?",
+            "SELECT id, doc, body FROM documents WHERE universe=? AND instr(lower(body),lower(?)) "
+            "ORDER BY id LIMIT ?",
             universe,
-            query,
+            query_clean,
             pool_cap,
         ):
-            pool_rows[rid] = f"{rdoc} {rbody}"
+            _add_pool(rid, f"{rdoc} {rbody}")
             exact_ids.add(rid)
-        raw_terms = list(dict.fromkeys(query.split()))[:8]
+        raw_terms = list(dict.fromkeys(query_clean.split()))[:8]
         if raw_terms:
             titles = ",".join("?" for _ in raw_terms)
             for rid, rdoc, rbody in store.rows(
-                f"SELECT id, doc, body FROM documents WHERE universe=? AND doc IN ({titles}) ORDER BY doc, chunk LIMIT ?",
+                f"SELECT id, doc, body FROM documents WHERE universe=? AND doc IN ({titles}) "
+                "ORDER BY doc, chunk LIMIT ?",
                 universe,
                 *raw_terms,
                 k,
             ):
-                pool_rows.setdefault(rid, f"{rdoc} {rbody}")
+                _add_pool(rid, f"{rdoc} {rbody}")
                 exact_ids.add(rid)
         if sql_terms:
             score_sql = " + ".join("(instr(lower(body),lower(?))>0)" for _ in sql_terms)
@@ -259,14 +311,21 @@ def _bm25_search_category(
                 universe,
                 pool_cap,
             ):
-                pool_rows.setdefault(rid, f"{rdoc} {rbody}")
+                _add_pool(rid, f"{rdoc} {rbody}")
 
     if not pool_rows:
         return []
-    q_toks = list(dict.fromkeys(_bm25_tokens(query)))
+    q_toks = list(dict.fromkeys(_bm25_tokens(query_clean)))
     if not q_toks:
         return sorted(
-            pool_rows, key=lambda rid: (rid not in alias_ids, rid not in exact_ids, rid)
+            pool_rows,
+            key=lambda rid: (
+                rid not in alias_ids,
+                rid not in exact_name_ids,
+                rid not in exact_ids,
+                pool_order[rid],
+                rid,
+            ),
         )[:k]
     docs_tf: dict[str, Counter[str]] = {}
     docs_len: dict[str, int] = {}
@@ -283,7 +342,7 @@ def _bm25_search_category(
     avgdl = max(1.0, sum(docs_len.values()) / n_docs)
     k1, b = 1.5, 0.75
     terms_l = [t.lower() for t in terms if t]
-    scored: list[tuple[float, str]] = []
+    scored: list[tuple[int, float, str]] = []
     for rid, tf in docs_tf.items():
         dl = docs_len[rid]
         score = 0.0
@@ -302,11 +361,14 @@ def _bm25_search_category(
                     score += 1.0
         if rid in exact_ids:
             score += 2.0
+        if rid in exact_name_ids:
+            score += 2.5
         if rid in alias_ids:
             score += 3.0
-        scored.append((score, rid))
-    scored.sort(key=lambda pair: (-pair[0], pair[1]))
-    return [rid for _, rid in scored[:k]]
+        tier = 1 if (rid in alias_ids or rid in exact_name_ids) else 0
+        scored.append((tier, score, rid))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [rid for _, _, rid in scored[:k]]
 
 
 def _search_terms(query: str) -> list[str]:
@@ -885,11 +947,35 @@ class Graph:
                 self.store, universe, category, query, terms, k
             )
             add_ranking(matches, bm25_ids)
-        keys = [
+        ordered_keys = [
             key
             for key in sorted(matches, key=lambda key: (-matches[key], key))
             if key not in excluded
-        ][offset : offset + limit + 1]
+        ]
+        # Filter stale/redirected rows BEFORE slicing, auditing, and provenance.
+        resolved_rows: dict[str, tuple[str, object]] = {}
+        keys: list[str] = []
+        need = offset + limit + 1
+        for key in ordered_keys:
+            if key.startswith("S"):
+                d_rows = self.store.rows("SELECT body,doc FROM documents WHERE id=?", key)
+                if not d_rows:
+                    continue
+                resolved_rows[key] = ("S", d_rows[0])
+            elif key.startswith("T"):
+                ev_rows = self.store.rows("SELECT * FROM active_events WHERE id=?", key)
+                if not ev_rows:
+                    continue
+                resolved_rows[key] = ("T", ev_rows[0])
+            else:
+                n_rows = self.store.rows("SELECT id FROM nodes WHERE id=?", key)
+                if not n_rows:
+                    continue
+                resolved_rows[key] = ("N", self.store.node(key))
+            keys.append(key)
+            if len(keys) >= need:
+                break
+        keys = keys[offset : offset + limit + 1]
         audit.emit(
             "candidates", query=query, mode=mode, kind=kind, ranked=[(k, matches[k]) for k in keys]
         )
@@ -901,23 +987,21 @@ class Graph:
         )
         lines = []
         for key in keys:
-            if key.startswith("S"):
-                row = self.store.rows("SELECT body,doc FROM documents WHERE id=?", key)[0]
-                preview = self._chunk_preview(key, row[0], query_terms, ranked_objs)
+            tag_kind, payload_row = resolved_rows[key]
+            if tag_kind == "S":
+                preview = self._chunk_preview(key, payload_row[0], query_terms, ranked_objs)
                 tag = format_frame_tag(chunk_frames.get(key))
                 prefix = f"{tag} " if tag else ""
                 lines.append(
-                    f"[id:{key}] {row[1][:64]} {prefix}source preview (read with read_source) {preview}"
+                    f"[id:{key}] {payload_row[1][:64]} {prefix}source preview (read with read_source) {preview}"
                 )
-            elif key.startswith("T"):
-                ev_rows = self.store.rows("SELECT * FROM events WHERE id=?", key)
-                if not ev_rows:
-                    continue
-                row = ev_rows[0]
-                lines.append(f"[id:{key}] event {event_time_label(row)} {row['content']}")
+            elif tag_kind == "T":
+                lines.append(
+                    f"[id:{key}] event {event_time_label(payload_row)} {payload_row['content']}"
+                )
             else:
-                lines.append(display(self.store.node(key)))
-            if not key.startswith("S"):
+                lines.append(display(payload_row))
+            if tag_kind != "S":
                 lines[-1] += self._identity(key)
         return ("[partial index unavailable; supplemented with keyword search]\n" if degraded else "") + page(
             lines, offset, limit

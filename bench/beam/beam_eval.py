@@ -31,6 +31,7 @@ from mcs.core.llms import bounded_chat
 from mcs.core.request_budget import BudgetError, TooLarge, request_scope
 from mcs.core.supplement import REPAIR
 from mcs_agent.answerer import AnswerResult
+from mcs_agent.focus import fit_final_payload
 from mcs_agent.graph_tools import DEFAULT_NATIVE_READ_TOOLS
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.tools import ToolsetConfig
@@ -580,8 +581,6 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
         )
 
         def answerer_fn(payload):
-            from mcs_agent.focus import fit_final_payload
-
             _, msgs, _ = fit_final_payload(payload, ans_budget)
             with request_scope(ans_budget):
                 res = bounded_chat(ans_model, msgs, [], ans_budget)

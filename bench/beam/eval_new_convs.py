@@ -35,8 +35,8 @@ from mcs_agent.answerer import (
     AnswerInput,
     AnswerResult,
     GraphPreferenceProvider,
-    build_answer_messages,
 )
+from mcs_agent.focus import fit_final_payload
 from mcs_agent.graph_tools import DEFAULT_NATIVE_READ_TOOLS
 from mcs_agent.llms import bounded_chat
 from mcs_agent.loop import MemoryAgent
@@ -209,7 +209,7 @@ def run_suite(spec: str, out_root: Path, args, prompt_template: str) -> dict:
             g.shutdown()
         tr = traces[0]
         payload = captured["payload"]
-        msgs = build_answer_messages(payload)
+        _, msgs, _ = fit_final_payload(payload, ans_budget)
         with request_scope(ans_budget):
             resp = bounded_chat(ans_model, msgs, [], ans_budget)
         ctx_obj = json.loads(payload.context) if payload.context else {}

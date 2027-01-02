@@ -43,7 +43,12 @@ from mcs_agent.context import (
     has_substantive_answer,
     strip_toolcall_xml,
 )
-from mcs_agent.focus import bounded_chat, resolve_metacognition_mode, run_focus
+from mcs_agent.focus import (
+    bounded_chat,
+    fit_final_payload,
+    resolve_metacognition_mode,
+    run_focus,
+)
 from mcs_agent.graph_tools import configure_graph_tools, graph_prompt
 from mcs_agent.llms import AgentLLMInterface, CallableAgentLLM
 from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, build_toolset
@@ -464,9 +469,32 @@ class MemoryAgent:
             termination=termination,
         )
         try:
-            if self.request_budget is not None and not getattr(
-                self.answerer, "manages_budget", False
-            ):
+            manages_budget = bool(getattr(self.answerer, "manages_budget", False))
+            declared_budget = getattr(self.answerer, "budget", None)
+            fit_budget = (
+                declared_budget
+                if manages_budget and isinstance(declared_budget, RequestBudget)
+                else (self.request_budget if not manages_budget else None)
+            )
+            if fit_budget is not None and payload.context:
+                parsed_ctx = None
+                try:
+                    parsed_ctx = json.loads(payload.context)
+                except (TypeError, ValueError):
+                    parsed_ctx = None
+                if isinstance(parsed_ctx, dict):
+                    trim_stats: dict[str, int] = {}
+                    payload, _, was_trimmed = fit_final_payload(
+                        payload, fit_budget, stats=trim_stats
+                    )
+                    if was_trimmed and events is not None:
+                        events.append(
+                            ContextEvent(
+                                "answerer_trimmed",
+                                detail=json.dumps(trim_stats, separators=(",", ":")),
+                            )
+                        )
+            if self.request_budget is not None and not manages_budget:
                 with request_scope(self.request_budget) as ans_budget:
                     ans_budget.spent = max(ans_budget.spent, prior_spent)
                     out = self.answerer(payload)

@@ -39,6 +39,7 @@ from mcs_agent.answerer import (
     GraphPreferenceProvider,
     build_answer_messages,
 )
+from mcs_agent.focus import fit_final_payload
 from mcs_agent.graph_tools import DEFAULT_NATIVE_READ_TOOLS
 from mcs_agent.llms import bounded_chat
 from mcs_agent.loop import MemoryAgent
@@ -135,7 +136,9 @@ def _cached(path):
         return {}
 
 
-def _run_group(folder, q, arms, identity, capture, generate, *, repeat_control=False):
+def _run_group(
+    folder, q, arms, identity, capture, generate, *, repeat_control=False, fit_budget=None
+):
     """Commit search input first. A partial resume never pairs two different searches."""
     name = "-".join(a[0] for a in arms)
     path = folder / "inputs" / name / f"{q['id']}.json"
@@ -161,7 +164,10 @@ def _run_group(folder, q, arms, identity, capture, generate, *, repeat_control=F
         current = replace(payload, preferences=()) if arm in ("A_base", "C_struct_cp") else payload
         if arm == "E_exact_nav_verify":
             current = replace(current, context=_strip_checkpoints(current.context))
-        messages = build_answer_messages(current)
+        if fit_budget is not None:
+            current, messages, _ = fit_final_payload(current, fit_budget)
+        else:
+            messages = build_answer_messages(current)
         msg_sha = _fingerprint(messages)
         signature = _fingerprint([key, saved["search_sha"], msg_sha, arm, repeat_control])
         target = folder / arm / path.name
@@ -484,6 +490,7 @@ def run_suite(
                     lambda db=db, mode=mode: search_capture(db, mode),
                     answer,
                     repeat_control=repeat_control,
+                    fit_budget=ans_budget,
                 )
             )
         meta = {
