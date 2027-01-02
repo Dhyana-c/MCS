@@ -110,6 +110,7 @@ class AgentConfig:
     evidence_guidance: bool = False
     citation_memory: bool = True
     checkpoint_mode: str = "final"
+    wide_final_review: bool = False
     read_guidance: bool = False
     metacognition: bool = False
     metacognition_mode: str | None = None
@@ -159,6 +160,7 @@ class AgentConfig:
             "context_budget",
             "max_turns",
             "checkpoint_mode",
+            "wide_final_review",
             "summary_budget",
             "system_prompt",
         }
@@ -266,6 +268,7 @@ class AgentConfig:
             context_budget=data.get("context_budget"),
             max_turns=data.get("max_turns", 8),
             checkpoint_mode=data.get("checkpoint_mode", "final"),
+            wide_final_review=bool(data.get("wide_final_review", False)),
             summary_budget=data.get("summary_budget", 1000),
             system_prompt=data.get("system_prompt") or None,
         )
@@ -371,6 +374,7 @@ class AgentBuilder:
                 answerer=cfg.answerer,
                 preference_provider=cfg.preference_provider,
                 checkpoint_mode=cfg.checkpoint_mode,
+                wide_final_review=cfg.wide_final_review,
             )
             return agent
         except Exception:
@@ -433,6 +437,7 @@ def create_agent(
     answerer: Answerer | None = None,
     preference_provider: PreferenceProvider | None = None,
     checkpoint_mode: str = "final",
+    wide_final_review: bool = False,
 ) -> MemoryAgent:
     """Unified agent entry point. Existing files determine their storage layout."""
     if budget is not None and request_budget is not None and budget != request_budget:
@@ -486,5 +491,6 @@ def create_agent(
         answerer=answerer,
         preference_provider=preference_provider,
         checkpoint_mode=checkpoint_mode,
+        wide_final_review=wide_final_review,
     )
     return AgentBuilder(cfg).build()

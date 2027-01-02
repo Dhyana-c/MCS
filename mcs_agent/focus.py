@@ -547,6 +547,7 @@ class QueryState:
     checkpoints: list[dict] = field(default_factory=list)
     catalog_map: dict[str, dict] = field(default_factory=dict)
     checkpoint_mode: str = "final"
+    wide_final_review: bool = False
     evidence_version: int = 0
 
     def _record_stage(
@@ -1620,7 +1621,7 @@ class QueryState:
             ranked_refs = self._final_order(candidates, protected)
         else:
             ranked_refs = self._search_order(candidates, refs[0], protected)
-        if not self.guidance and not final:
+        if not self.guidance and not (final and self.wide_final_review):
             self.reviewing = ranked_refs[:4]
             return
         # One per focus first, then distinct source documents, then other passages.
@@ -1638,7 +1639,11 @@ class QueryState:
             if seq is not None and self.records[ref].spans():
                 stages.setdefault(seq, ref)
         cover = list(dict.fromkeys([*pinned, *topics.values(), *docs.values(), *stages.values()]))
-        limit = min(16, max(8, len(cover))) if final else min(8, max(4, len(cover)))
+        limit = (
+            min(16, max(8, len(cover)))
+            if (final and self.wide_final_review)
+            else min(8, max(4, len(cover)))
+        )
         self.reviewing = list(dict.fromkeys([*cover, *ranked_refs]))[:limit]
         if final:
             # Coverage chooses the set. Spend the earliest slots on the most
@@ -1690,7 +1695,7 @@ class QueryState:
             self.attention.question,
             ordered,
             body,
-            top_k=12,
+            top_k=12 if self.wide_final_review else (8 if self.guidance else 4),
             fixed_prefix=sum(r in protected for r in refs),
         )
         # Topic/document coverage can still select a source outside the head.
@@ -1971,9 +1976,9 @@ class QueryState:
                 break
             n = min(
                 remaining,
-                (12000 if self.finalizing else 8000)
+                (12000 if (self.finalizing and self.wide_final_review) else 8000)
                 if rec.label.startswith("read_source ")
-                else (4000 if self.finalizing else 3000),
+                else (4000 if (self.finalizing and self.wide_final_review) else 3000),
             )
             if ref in self.reviewing:
                 n = min(n, max(128, remaining // max(1, len(self.reviewing) - len(items))))
@@ -2052,7 +2057,7 @@ class QueryState:
             if "excerpt_context" in extra:
                 extract_cost += len(self.codec.compact_json(extra["excerpt_context"]))
             remaining -= max(128, len(compact_txt) + len(compact_lbl) + extract_cost + 80)
-            if len(items) >= (24 if self.finalizing else 10):
+            if len(items) >= (24 if (self.finalizing and self.wide_final_review) else 10):
                 break
         ordering_note = None
         if self.finalizing and len(items) > 1:
@@ -2257,7 +2262,7 @@ class QueryState:
 def projections(state, tools, budget, context_budget=None):
     # History is optional. A newly expanded neighborhood is never part of this cap.
     caps = (18000, 8000, 4000, 3000, 2048, 1536, 1280, 1024, 896, 768, 640, 512, 384, 256, 0)
-    if state.finalizing:
+    if state.finalizing and state.wide_final_review:
         caps = (48000, 32000, *caps)
     if state.candidates and not state.reviewing and tools:
         caps = (9200, *caps[1:])
@@ -2323,6 +2328,7 @@ def _run_focus(agent, question, budget):
         metacognition=meta_mode != "off",
         metacognition_mode=meta_mode,
         checkpoint_mode=cp_mode,
+        wide_final_review=bool(getattr(agent, "wide_final_review", False)),
     )
     if cp_mode != "off" and hasattr(agent.memory, "checkpoints"):
         try:

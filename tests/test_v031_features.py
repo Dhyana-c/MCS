@@ -14,19 +14,38 @@ from mcs_agent.loop import MemoryAgent
 from mcs_agent.trace import ContextEvent
 
 
-def test_wide_final_review_is_scoped_to_finalizing():
-    state = QueryState(
-        attention=Attention("Summarize everything across all sessions"), guidance=False
-    )
-    for i in range(14):
-        ref = f"R{i + 1}"
-        text = f"[id:S{i}] doc_{i} passage number {i} " + ("detail " * 80)
-        state.records[ref] = Record(focus="main", label=f"read_source S{i}", text=text)
-        state.cache[f"S{i}"] = ref
-        state.recent.append(ref)
-        state.attention.sources.add(ref)
+def test_wide_final_review_is_opt_in_and_scoped_to_finalizing(tmp_path):
+    from mcs_agent.builder import AgentConfig
+
+    def _make_state(wide: bool) -> QueryState:
+        st = QueryState(
+            attention=Attention("Summarize everything across all sessions"),
+            guidance=False,
+            wide_final_review=wide,
+        )
+        for i in range(14):
+            ref = f"R{i + 1}"
+            text = f"[id:S{i}] doc_{i} passage number {i} " + ("detail " * 80)
+            st.records[ref] = Record(focus="main", label=f"read_source S{i}", text=text)
+            st.cache[f"S{i}"] = ref
+            st.recent.append(ref)
+            st.attention.sources.add(ref)
+        return st
+
     budget = RequestBudget(window=80000, strict=False, output=16384)
 
+    # Default off: stays at v0.3.0 limits (4 reviewing without guidance, 18000 cap, <=10 obs).
+    default_state = _make_state(wide=False)
+    assert QueryState(attention=Attention("q")).wide_final_review is False
+    default_state.prepare_review(final=True)
+    assert len(default_state.reviewing) == 4
+    cap_off = next(projections(default_state, [], budget))[0]
+    assert cap_off == 18000
+    obj_off = json.loads(default_state.project(cap_off, default_state.ranked_refs()))
+    assert len(obj_off["observations"]) <= 10
+
+    # Opt-in on: wide limits apply only when final=True, not during search turns.
+    state = _make_state(wide=True)
     state.prepare_review(final=False)
     assert len(state.reviewing) == 4
     assert next(projections(state, [], budget))[0] == 18000
@@ -37,6 +56,16 @@ def test_wide_final_review_is_scoped_to_finalizing():
     assert cap_on == 48000
     obj_on = json.loads(state.project(cap_on, state.ranked_refs()))
     assert len(obj_on["observations"]) == 14
+
+    # AgentConfig YAML parsing defaults to False and accepts explicit True.
+    cfg_default = tmp_path / "default.yaml"
+    cfg_default.write_text("llm:\n  provider: deepseek\n  model: m\n", encoding="utf-8")
+    assert AgentConfig.from_file(str(cfg_default)).wide_final_review is False
+    cfg_on = tmp_path / "on.yaml"
+    cfg_on.write_text(
+        "llm:\n  provider: deepseek\n  model: m\nwide_final_review: true\n", encoding="utf-8"
+    )
+    assert AgentConfig.from_file(str(cfg_on)).wide_final_review is True
 
 
 def test_final_order_and_fit_final_payload_keep_endpoints():

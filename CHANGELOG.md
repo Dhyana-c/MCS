@@ -2,21 +2,21 @@
 
 > 所有归档 change 的按时间倒序索引。每个条目链接到对应的 `openspec/changes/archive/` 目录。
 
-## Unreleased
+## 0.3.2 — 2027-01-02
 
-Behaviour changes on `main` after tag `V0.3.0`; the package version has not been bumped yet, so the frozen `v0.3.0` benchmark results do not describe this code.
+Reliability, bug-fix, and default-safety release on `main` after tag `V0.3.0`. Frozen full benchmark tables continue to refer to `v0.3.0`; `0.3.2` was verified with targeted `BEAM` (`100K` 400Q + 120Q single-factor ablation, `500K/1M` 80Q), `LoCoMo` 100Q, and `MultiHop-RAG` 200Q checks.
 
 ### Changed
-- **Default search ranking**: `Graph.search` now ranks keyword hits with BM25 (exact alias and exact name matches first) and degrades to it when no encoder is configured; event hits carry the original time expression with the normalized date.
-- **Wider final review**: the explicit final turn reviews 8–16 records (up to 24 observations, 12,000-character `read_source` slices) and orders them by session date and source order; the default search-phase limits (4, or 8 with `evidence_guidance`) are unchanged.
-- **Answerer payload fitting**: `fit_final_payload()` trims a structured final context to the answer budget while protecting conclusion evidence; an answerer with `manages_budget=True` may declare a `RequestBudget` as `budget` to opt in.
+- **Default search ranking**: `Graph.search` now ranks keyword hits with BM25 (exact alias and exact name matches first, preserving optional dense vectors in `hybrid` mode) and degrades to it when no encoder is configured; event hits carry the original time expression with the normalized date.
+- **Opt-in wide final review (`wide_final_review=False` default)**: the explicit final turn stays at `v0.3.0` limits (4 reviewing items or 4–8 with `evidence_guidance`, up to 10 observations, 8,000/3,000-character slices, 18,000 projection cap) and orders dated observations chronologically. Setting `wide_final_review=True` on `QueryState` / `MemoryAgent` / `AgentConfig` / `create_agent` opts into 8–16 reviewing items, up to 24 observations, 12,000/4,000-character slices, and 48,000/32,000 projection caps.
+- **Answerer payload fitting**: `fit_final_payload()` trims a structured final context to the answer budget while protecting conclusion evidence and preserving checkpoint structure and truncation metadata; an answerer with `manages_budget=True` may declare a `RequestBudget` as `budget` to opt in.
 - **LLM transient retries**: built-in adapters retry transport/429/5xx failures with backoff (`MCS_LLM_RETRIES`); the SDK's own retries are disabled.
 - **Stricter configuration**: `AgentConfig.from_file` rejects unknown keys and mis-shaped sections and resolves relative paths against the YAML file; `mcs serve --vectors/--embedding` override `MCS_EMBEDDING`; `mcs-agent` / `python -m mcs_agent`, `python -m mcs` and `mcs-mcp --config` reject arguments they do not use.
 - **Removed legacy tools**: `split`, `merge`, and the cross-universe tools no longer exist in `BUILTIN_TOOLS`.
 
 ### Fixed
 - Segment reads record verifiable provenance spans, nested asides resume their parent frame, `recall(doc=…)` is no longer rewritten as an ID, unknown ids raise `KeyError`, and event corrections cannot drop a dated anchor.
-- Judges refuse non-answer terminations (BEAM) and retry before failing (LoCoMo V2); the Web UI trace now exposes `context_events`.
+- Judges refuse non-answer terminations (BEAM & LoCoMo `eval_existing_graph`), repair invalid LaTeX backslash escapes with warning logs (BEAM, LoCoMo, abstention), retry event-equivalence verdicts (BEAM), and retry before failing (LoCoMo V2); the Web UI trace now exposes `context_events`.
 
 ## 0.3.0 — 2026-12-27
 

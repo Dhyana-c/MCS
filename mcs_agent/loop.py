@@ -177,6 +177,7 @@ class MemoryAgent:
         answerer: Answerer | None = None,
         preference_provider: PreferenceProvider | None = None,
         checkpoint_mode: str = "final",
+        wide_final_review: bool = False,
     ) -> None:
         if checkpoint_mode not in ("off", "nav", "final", "both", "nav_verify"):
             raise ValueError(f"Invalid checkpoint_mode: {checkpoint_mode!r}")
@@ -214,6 +215,7 @@ class MemoryAgent:
         self.answerer = answerer
         self.preference_provider = preference_provider
         self.checkpoint_mode = checkpoint_mode
+        self.wide_final_review = bool(wide_final_review)
 
     def _publish_trace(self, trace, query, records):
         """Run the same document ranking and trace callback for either storage adapter."""
