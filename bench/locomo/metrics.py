@@ -22,7 +22,8 @@ import os
 import re
 import statistics
 from collections import Counter
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from bench.locomo.data import CATEGORY_NAMES, dia_id_to_session
 from mcs_agent.llm import make_openai_llm_call
@@ -194,16 +195,18 @@ def _parse_verdict(raw: Any) -> dict:
     else:
         content = raw
     if not isinstance(content, str):
-        return {"correct": False, "reason": "judge 返回非文本"}
+        return {"correct": False, "reason": "judge 返回非文本", "parse_error": True}
     m = re.search(r"\{[^{}]*\}", content, re.DOTALL)
     if not m:
-        return {"correct": False, "reason": f"judge 返回无 JSON：{content[:120]}"}
+        return {"correct": False, "reason": f"judge 返回无 JSON：{content[:120]}", "parse_error": True}
     try:
         v = json.loads(m.group(0))
+        if not isinstance(v, dict) or "correct" not in v:
+            return {"correct": False, "reason": f"judge JSON 缺 correct 字段：{m.group(0)[:120]}", "parse_error": True}
         return {"correct": bool(v.get("correct", False)),
                 "reason": str(v.get("reason", ""))}
     except json.JSONDecodeError:
-        return {"correct": False, "reason": f"judge JSON 解析失败：{m.group(0)[:120]}"}
+        return {"correct": False, "reason": f"judge JSON 解析失败：{m.group(0)[:120]}", "parse_error": True}
 
 
 def _default_judge_llm() -> Callable[[list[dict], list[dict]], Any]:
@@ -241,8 +244,13 @@ def _call_judge_llm(
         {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
-    raw = llm_call(messages, [])  # tools=[] -> OpenAIAgentLLM 自动省略 tools=（deepseek 400 规避）
-    return _parse_verdict(raw)
+    last: dict = {}
+    for _ in range(3):
+        raw = llm_call(messages, [])  # tools=[] -> OpenAIAgentLLM 自动省略 tools=（deepseek 400 规避）
+        last = _parse_verdict(raw)
+        if not last.get("parse_error"):
+            return last
+    raise RuntimeError(f"judge 输出解析失败（已重试 3 次）：{last.get('reason', '')}")
 
 
 def judge_correct(

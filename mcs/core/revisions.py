@@ -341,7 +341,10 @@ class Revisions:
         return self._finalize_decision(key, p, row["fingerprint"], review)
 
     def review(self, key):
-        row = self.store.rows("SELECT * FROM revisions WHERE id=?", key)[0]
+        found = self.store.rows("SELECT * FROM revisions WHERE id=?", key)
+        if not found:
+            raise KeyError(key)
+        row = found[0]
         if row["status"] != "pending":
             return row["status"]
         p = json.loads(row["proposal"])

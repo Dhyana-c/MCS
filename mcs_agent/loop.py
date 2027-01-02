@@ -1,8 +1,7 @@
 """记忆 agent 的 ReAct loop。
 
 agent 自有 LLM（独立于 MCS 的 read_llm），经 tool calling 调工具（learn / search /
-associate / reason / recall / timeline / generalize / split / merge /
-get_cross_universe_edges / link_cross_universe / read_source）。**导航 / 判断决策权交给 LLM**：LLM 决定查什么、用哪个种子、
+associate / reason / recall / timeline / generalize / read_source）。**导航 / 判断决策权交给 LLM**：LLM 决定查什么、用哪个种子、
 用哪种扩展模式、选哪两个节点找路径。LLM 后端实现 ``AgentLLMInterface``（裸 callable
 经 ``CallableAgentLLM`` 自动适配，保既有注入式测试零改动）。
 
@@ -102,10 +101,6 @@ _TOOL_HINTS = {
     "recall": "- recall: list recently recorded events in reverse chronological order.",
     "timeline": "- timeline: assemble a universe's event timeline in ascending chronological order (read-only).",
     "generalize": "- generalize: summarize common higher-level concepts across a set of nodes (read-only).",
-    "split": "- split: split an overly coupled concept node into distinct nodes (write). Do not split coherent or merely poorly worded nodes.",
-    "merge": "- merge: merge duplicate/synonymous nodes representing the same entity (write). Never merge homonyms or mutually exclusive nodes.",
-    "get_cross_universe_edges": "- get_cross_universe_edges: inspect cross-universe bridges for a node (read-only).",
-    "link_cross_universe": "- link_cross_universe: link equivalent entities across different universes (write; never for same-universe pairs).",
     "learn": "- learn: write new information into the memory graph (only when explicitly requested by the user).",
 }
 
@@ -147,7 +142,7 @@ class MemoryAgent:
     Args:
         memory: 暴露 learn/search/associate/find_path/recall/generalize 的对象（通常是 ``Graph``）。
         llm: ``(messages, tools) -> dict`` 裸 callable（自动包 ``CallableAgentLLM``）或 ``AgentLLMInterface`` 后端。
-        tools: 工具集配置（启用子集 / 覆盖参数）；None = 全部 12 个内置工具。
+        tools: 工具集配置（启用子集 / 覆盖参数）；None = 全部 8 个内置工具。
         system_prompt: 系统提示词。
         max_turns: 单次 chat 的最大 LLM 轮次（防失控循环）。
         summary_budget: 注入 system prompt 的图摘要字符预算（第二道闸，防归纳超标进入上下文）。
@@ -395,7 +390,7 @@ class MemoryAgent:
                                     "(Model did not return a valid reply following the tool protocol.)",
                                     "（模型未按工具协议返回有效回答。）",
                                 )
-                                used_refs, termination = None, "error"
+                                used_refs, termination = [], "error"
                 except Exception as exc:
                     logger.warning("收尾轮 LLM 调用失败: %s", exc)
 

@@ -124,6 +124,16 @@ def serialize_trace(chat_trace: ChatTrace | None) -> dict[str, Any] | None:
             for t in chat_trace.tool_calls
         ],
         "source_flow": list(chat_trace.source_flow[-40:]),
+        "context_events": [
+            {
+                "kind": e.kind,
+                "detail": e.detail,
+                **({"stub_no": e.stub_no} if e.stub_no is not None else {}),
+                **({"tokens_before": e.tokens_before} if e.tokens_before is not None else {}),
+                **({"tokens_after": e.tokens_after} if e.tokens_after is not None else {}),
+            }
+            for e in chat_trace.context_events
+        ],
     }
 
 
@@ -327,6 +337,10 @@ def register_base_routes(app: FastAPI, agent: _AgentProto) -> None:
             raise HTTPException(status_code=503, detail="source reader unavailable")
         try:
             text = reader(node_id, scope=scope, limit=limit)
+        except ValueError as exc:
+            msg = str(exc).lower()
+            status = 400 if ("unknown" in msg or "invalid" in msg) and "scope" in msg else 500
+            raise HTTPException(status_code=status, detail=f"{type(exc).__name__}: {exc}") from exc
         except Exception as exc:
             raise HTTPException(status_code=404, detail=f"{type(exc).__name__}: {exc}") from exc
         return {"node_id": node_id, "scope": scope, "text": text}
@@ -464,11 +478,17 @@ def build_agent_from_env(
     db_path: str | None = None,
     allow_estimate: bool | None = None,
     embedding: Any | None = None,
+    embedding_mode: str | None = None,
 ) -> MemoryAgent:
     """Build a production ``MemoryAgent`` from unified ``MCS_*`` vars or legacy ``MCS_CONFIG``."""
     settings = resolve_settings(db_path=db_path, allow_estimate=allow_estimate)
     config_path = os.environ.get("MCS_CONFIG")
-    resolved_embedding = configured_embedding() if embedding is None else embedding
+    if embedding_mode == "off":
+        resolved_embedding = None
+    elif embedding is not None:
+        resolved_embedding = embedding
+    else:
+        resolved_embedding = configured_embedding(mode=embedding_mode)
 
     if config_path:
         api_key = os.environ.get("AGENT_LLM_API_KEY") or settings.api_key
@@ -538,6 +558,7 @@ def run(
     allow_estimate: bool = False,
     demo_lang: str = "en",
     embedding: Any | None = None,
+    embedding_mode: str | None = None,
 ) -> None:
     """Start uvicorn serving the built-in four-panel Web UI."""
     import uvicorn
@@ -552,13 +573,14 @@ def run(
         agent = build_demo_agent(db_path=db_path or ":memory:", lang=demo_lang)
         mode = "demo"
     else:
-        if db_path is None and not allow_estimate and embedding is None:
+        if db_path is None and not allow_estimate and embedding is None and embedding_mode is None:
             agent = build_agent_from_env()
         else:
             agent = build_agent_from_env(
                 db_path=db_path,
                 allow_estimate=True if allow_estimate else None,
                 embedding=embedding,
+                embedding_mode=embedding_mode,
             )
         mode = "live"
     try:

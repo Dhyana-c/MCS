@@ -11,21 +11,19 @@ from mcs_agent.tools import BUILTIN_TOOLS, MEMORY_TOOLS, ToolsetConfig, ToolSpec
 # === ToolSpec / BUILTIN_TOOLS / MEMORY_TOOLS 别名 ===
 
 
-def test_builtin_tools_has_12():
+def test_builtin_tools_has_8():
     assert set(BUILTIN_TOOLS) == {
         "learn", "search", "associate", "reason", "recall", "timeline",
-        "generalize", "split", "merge",
-        "get_cross_universe_edges", "link_cross_universe",
-        "read_source",
+        "generalize", "read_source",
     }
     for spec in BUILTIN_TOOLS.values():
         assert isinstance(spec, ToolSpec)
         assert spec.schema["type"] == "function"
 
 
-def test_memory_tools_alias_is_12_schemas():
-    """MEMORY_TOOLS 废弃别名 = 全 12 内置 schemas（保 import 不断裂）。"""
-    assert len(MEMORY_TOOLS) == 12
+def test_memory_tools_alias_is_8_schemas():
+    """MEMORY_TOOLS 废弃别名 = 全 8 内置 schemas（保 import 不断裂）。"""
+    assert len(MEMORY_TOOLS) == 8
     assert [s["function"]["name"] for s in MEMORY_TOOLS] == [
         "learn",
         "search",
@@ -34,10 +32,6 @@ def test_memory_tools_alias_is_12_schemas():
         "recall",
         "timeline",
         "generalize",
-        "split",
-        "merge",
-        "get_cross_universe_edges",
-        "link_cross_universe",
         "read_source",
     ]
 
@@ -50,7 +44,7 @@ def test_docstring_tool_count_matches_reality():
     from mcs_agent import loop as _loop
     from mcs_agent import tools as _tools
 
-    expected = len(BUILTIN_TOOLS)  # 当前 12
+    expected = len(BUILTIN_TOOLS)  # 当前 8
 
     # tools.py 顶部模块 docstring：含「N 个内置工具」、且明细列了 read_source
     tools_doc = _tools.__doc__ or ""
@@ -63,7 +57,7 @@ def test_docstring_tool_count_matches_reality():
     loop_blob = _loop.__doc__ or ""
     agent_doc = _loop.MemoryAgent.__doc__ or ""
     for label, text in (("loop 模块", loop_blob), ("MemoryAgent", agent_doc)):
-        for stale in ("13 个工具", "13 个内置", "全 13 内置", "全部 13"):
+        for stale in ("13 个工具", "13 个内置", "全 13 内置", "全部 13", "12 个工具", "12 个内置", "全 12 内置"):
             assert stale not in text, f"{label} docstring 仍含过期「{stale}」"
 
 
@@ -71,14 +65,12 @@ def test_docstring_tool_count_matches_reality():
 # === build_toolset ===
 
 
-def test_build_toolset_default_all_12():
+def test_build_toolset_default_all_8():
     schemas, dispatch = build_toolset(BUILTIN_TOOLS, None)
     names = {s["function"]["name"] for s in schemas}
     assert names == {
         "learn", "search", "associate", "reason", "recall", "timeline",
-        "generalize", "split", "merge",
-        "get_cross_universe_edges", "link_cross_universe",
-        "read_source",
+        "generalize", "read_source",
     }
     assert set(dispatch) == names
     for _, params in dispatch.values():

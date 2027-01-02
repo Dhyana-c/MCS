@@ -106,7 +106,7 @@ def run_doctor(*, db_path: str | None = None, live: bool = False) -> dict:
         db_status, db_detail = "error", f"{db} ({type(exc).__name__}: {exc})"
     checks.append({"name": "database", "status": db_status, "detail": db_detail})
 
-    mode = os.getenv("MCS_EMBEDDING", "http")
+    mode = os.getenv("MCS_EMBEDDING", "off")
     emb_ok = False
     if mode == "http" or (mode == "auto" and os.getenv("MCS_EMBEDDING_URL")):
         emb_ok, detail = (

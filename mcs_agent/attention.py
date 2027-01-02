@@ -136,7 +136,6 @@ class Attention:
     docs_seen: dict[int, str] = field(default_factory=dict)
     docs_scanned: dict[int, str] = field(default_factory=dict)
     docs_discovered: dict[int, str] = field(default_factory=dict)
-    read_doc_seqs: dict[int, int] = field(default_factory=dict)
     source_docs_map: dict[str, int] = field(default_factory=dict)
     segments_seen: set[str] = field(default_factory=set)
     seen_segment_keys: set[str] = field(default_factory=set)
@@ -275,7 +274,6 @@ class Attention:
                     self.docs_seen[seq_i] = doc_name
                     self.docs_scanned[seq_i] = doc_name
                     self.docs_discovered[seq_i] = doc_name
-                    self.read_doc_seqs[seq_i] = self.read_doc_seqs.get(seq_i, 0) + 1
                 elif is_scanned:
                     if seq_i not in self.docs_scanned:
                         gained = True

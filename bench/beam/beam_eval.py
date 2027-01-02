@@ -36,6 +36,9 @@ from mcs_agent.graph_tools import DEFAULT_NATIVE_READ_TOOLS
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.tools import ToolsetConfig
 
+_BAD_TERMINATIONS = frozenset({"budget", "error", "truncated", "shutting_down"})
+
+
 DEFAULT_DATA_DIR = Path("bench/beam/data")
 TIER_FILES = {
     "100K": "100K-00000-of-00001.parquet",
@@ -592,7 +595,7 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
         out_file = folder / f"{q['id']}.json"
         if args.resume and out_file.exists():
             cached = read(out_file)
-            if cached.get("termination") not in ("budget", "error"):
+            if cached.get("termination") not in _BAD_TERMINATIONS:
                 return cached
         g = Graph(str(db_path), readonly=True, embedding=meter, budget=budget, citation_memory=False)
         traces = []
@@ -919,6 +922,10 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
         answer_hashes: dict[str, str] = {}
         for letter, lab in mapping.items():
             rec = read(runs[lab] / f"{q['id']}.json")
+            if rec.get("termination") in _BAD_TERMINATIONS:
+                raise ValueError(
+                    f"Refusing to judge {lab}/{q['id']} with termination={rec.get('termination')!r}"
+                )
             raw_reply = _strip_citations_for_judge(rec["reply"])
             if len(raw_reply) > 24000:
                 raw_reply = raw_reply[:24000] + "\n[TRUNCATED]"

@@ -1,9 +1,8 @@
 """MemoryAgent 的工具注册表与参数配置。
 
-``BUILTIN_TOOLS`` 保留 12 个内置工具的历史定义（含 ``read_source``），供 ``ToolsetConfig``
-按名称筛选与覆写参数；原生 ``Graph`` 运行时会经 ``configure_graph_tools()`` 移除
-``split`` / ``merge`` / 跨 universe 工具，并接入 ``events_for`` 与可选 ``revise``
-（由 ``auto_revise`` 控制）。工具 handler 只调用记忆门面的公共操作并返回文本；
+``BUILTIN_TOOLS`` 保留 8 个内置工具的历史定义（含 ``read_source``），供 ``ToolsetConfig``
+按名称筛选与覆写参数；原生 ``Graph`` 运行时会经 ``configure_graph_tools()`` 接入
+``events_for`` 与可选 ``revise``（由 ``auto_revise`` 控制）。工具 handler 只调用记忆门面的公共操作并返回文本；
 计时、异常隔离和 ``ToolCallTrace`` 由 ``MemoryAgent._dispatch`` 统一处理。
 """
 
@@ -68,22 +67,6 @@ def _generalize(memory: Any, args: dict) -> str:
     return memory.generalize(args.get("node_ids", []), args.get("focus"))
 
 
-def _split(memory: Any, args: dict) -> str:
-    return memory.split_concept(args.get("node_id", ""), args.get("focus"))
-
-
-def _merge(memory: Any, args: dict) -> str:
-    return memory.merge_concepts(args.get("node_ids", []), args.get("focus"))
-
-
-def _get_cross_universe_edges(memory: Any, args: dict) -> str:
-    return memory.get_cross_universe_edges(args.get("node_id", ""), args.get("limit", 50))
-
-
-def _link_cross_universe(memory: Any, args: dict) -> str:
-    return memory.link_cross_universe(args.get("source_id", ""), args.get("target_id", ""))
-
-
 def _read_source(memory: Any, args: dict) -> str:
     return memory.read_source(args.get("node_id", ""))
 
@@ -97,10 +80,7 @@ class ToolSpec:
             的 key——故 ToolsetConfig.params 按工具名索引，非原语名）。
         schema: openai function tool schema（``{"type": "function", "function": {...}}``）。
         handler: ``(memory, args) -> str`` 纯函数；trace / 异常隔离由 ``MemoryAgent._dispatch`` 负责。
-        readonly: 该工具是否只读（不改图）。``learn``=False（唯一写图工具）；其余 6 个默认
-            True。只读召回（``/recall``）经 ``READONLY_TOOL_NAMES`` 按 ``readonly`` 取白名单——
-            **新增写图工具 MUST 标 ``readonly=False``**，否则会被静默放进只读召回、破坏
-            "召回 MUST NOT 写图"（白名单而非 ``if name != "learn"`` 黑名单，避免漏维护）。
+        readonly: 该工具是否只读（不改图）。``learn``=False（唯一写图工具）；其余 7 个默认 True。
     """
 
     name: str
@@ -304,106 +284,6 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
         },
         handler=_generalize,
     ),
-    "split": ToolSpec(
-        name="split",
-        schema={
-            "type": "function",
-            "function": {
-                "name": "split",
-                "description": (
-                    "Split a coupled node (mixed category/specialization or merged distinct entities) into separate nodes (write). "
-                    "Do not split coherent or merely poorly worded nodes; re-search before reusing returned IDs."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "node_id": {"type": "string", "description": "Node ID to split"},
-                        "focus": {"type": "string", "description": "Optional split intent/context"},
-                    },
-                    "required": ["node_id"],
-                },
-            },
-        },
-        handler=_split,
-        readonly=False,
-    ),
-    "merge": ToolSpec(
-        name="merge",
-        schema={
-            "type": "function",
-            "function": {
-                "name": "merge",
-                "description": (
-                    "Merge duplicate/synonymous nodes representing the exact same entity (write, >=2 IDs). "
-                    "Never merge homonyms or mutually exclusive nodes; re-search before reusing returned IDs."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "node_ids": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Node IDs to merge (>=2)",
-                        },
-                        "focus": {"type": "string", "description": "Optional merge context"},
-                    },
-                    "required": ["node_ids"],
-                },
-            },
-        },
-        handler=_merge,
-        readonly=False,
-    ),
-    "get_cross_universe_edges": ToolSpec(
-        name="get_cross_universe_edges",
-        schema={
-            "type": "function",
-            "function": {
-                "name": "get_cross_universe_edges",
-                "description": (
-                    "List cross-universe bridges for a node (read-only). Single-universe queries do not cross universes by default."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "node_id": {
-                            "type": "string",
-                            "description": "Node ID to inspect",
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "Max edges to return (default 50)",
-                        },
-                    },
-                    "required": ["node_id"],
-                },
-            },
-        },
-        handler=_get_cross_universe_edges,
-    ),
-    "link_cross_universe": ToolSpec(
-        name="link_cross_universe",
-        schema={
-            "type": "function",
-            "function": {
-                "name": "link_cross_universe",
-                "description": (
-                    "Create a cross-universe bridge between two nodes from DIFFERENT universes representing the same entity (write). "
-                    "Never use for same-universe pairs."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "source_id": {"type": "string", "description": "First node ID"},
-                        "target_id": {"type": "string", "description": "Second node ID"},
-                    },
-                    "required": ["source_id", "target_id"],
-                },
-            },
-        },
-        handler=_link_cross_universe,
-        readonly=False,
-    ),
     "read_source": ToolSpec(
         name="read_source",
         schema={
@@ -428,14 +308,6 @@ BUILTIN_TOOLS: dict[str, ToolSpec] = {
         handler=_read_source,
     ),
 }
-
-
-# 只读工具白名单：由 ``ToolSpec.readonly`` 元数据驱动（非 ``if name != "learn"`` 黑名单）。
-# 新增写图工具标 ``readonly=False`` 即自动排除出只读召回——避免黑名单漏维护、静默破坏
-# "召回 MUST NOT 写图"（本仓由 ``ToolSpec.readonly`` 元数据落地；``memory-management-ui`` spec 已随 ``mcs_mem`` 迁出）。
-READONLY_TOOL_NAMES: tuple[str, ...] = tuple(
-    name for name, spec in BUILTIN_TOOLS.items() if spec.readonly
-)
 
 
 @dataclass

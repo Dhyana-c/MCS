@@ -550,6 +550,12 @@ class Graph:
         """Commit native content and a structured recording event atomically."""
         timestamp = timestamp or datetime.now().astimezone().isoformat()
         universe = work_id or REALITY
+        if work_id and work_id != REALITY:
+            logger.warning(
+                "commit_structured(work_id=%r) writes to a separate universe; default queries only search %r.",
+                work_id,
+                REALITY,
+            )
         result = self.ingest(
             content,
             universe=universe,
@@ -721,7 +727,10 @@ class Graph:
     def supplement(self, source):
         """Request an evidence-grounded second pass; never infer a department from similarity."""
         with self.lock, request_scope(self.budget):
-            doc = self.store.rows("SELECT * FROM documents WHERE id=?", source)[0]
+            found = self.store.rows("SELECT * FROM documents WHERE id=?", source)
+            if not found:
+                raise KeyError(source)
+            doc = found[0]
             known = self.store.rows(
                 """SELECT DISTINCT n.id, n.name,n.kind,n.content
                 FROM evidence e JOIN nodes n ON e.obj=n.id WHERE source=? LIMIT 120""",
@@ -1399,15 +1408,16 @@ class Graph:
                 provenance.observed(seg_meta["sources"])
             elif first_src:
                 provenance.observed([first_src])
-            if first_src and seg_meta.get("body"):
+            if first_src and seg_meta.get("body") and seg_meta.get("version") is not None:
                 provenance.record_span(
                     first_src,
-                    seg_meta["doc"],
-                    "",
+                    seg_meta["document"],
+                    seg_meta["chunk"],
                     "document",
                     seg_meta["start"],
                     seg_meta["body"],
                     seg_meta["offset"],
+                    version=seg_meta["version"],
                 )
             return text
         if scope != "lineage" and node_id.startswith(("E", "F")):

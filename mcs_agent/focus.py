@@ -169,7 +169,20 @@ def fit_final_payload(
             raw_rev = ctx.get("review_originals")
             rev_order = list(raw_rev) if isinstance(raw_rev, list) else []
             rev_set = {r for r in rev_order if isinstance(r, str)}
-            non_rev = [i for i, item in enumerate(obs_list) if item.get("ref") not in rev_set]
+            # Protect observation refs cited by provisional conclusions during non-rev eviction.
+            concluded_refs: set[str] = set()
+            conclusions = ctx.get("conclusions")
+            if isinstance(conclusions, dict):
+                for cval in conclusions.values():
+                    if isinstance(cval, dict) and isinstance(cval.get("evidence"), list):
+                        concluded_refs.update(
+                            r for r in cval["evidence"] if isinstance(r, str)
+                        )
+            non_rev = [
+                i
+                for i, item in enumerate(obs_list)
+                if item.get("ref") not in rev_set and item.get("ref") not in concluded_refs
+            ]
             cp = ctx.get("derived_checkpoints")
             ledger = ctx.get("stage_ledger")
             if non_rev:
@@ -230,7 +243,7 @@ def fit_final_payload(
                     for item in obs_list
                     if (tv := _obs_time_value(item)) and isinstance(item.get("ref"), str)
                 ]
-                protected_refs: set[str] = set()
+                protected_refs: set[str] = set(concluded_refs)
                 if dated:
                     min_tv = min(tv for tv, _ in dated)
                     max_tv = max(tv for tv, _ in dated)
@@ -2826,7 +2839,11 @@ def _run_focus(agent, question, budget):
             stop = "error"
     pref_count = len(prefs or ())
     answerer_applied = False
-    if answer_via_external and stop in ("finalized", "implicit"):
+    if answer_via_external and stop == "implicit" and draft:
+        _, declared_stop, _ = SessionContext.parse_finish(draft)
+        if declared_stop == "finish":
+            stop = "finish"
+    if answer_via_external and stop in ("finalized", "implicit", "finish"):
         reply, pref_count, answerer_applied = agent._call_answerer(
             question,
             final_context,

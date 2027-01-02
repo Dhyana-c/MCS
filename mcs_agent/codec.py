@@ -36,13 +36,9 @@ _ID_ARG_KEYS = frozenset(
         "target_id",
         "entity_id",
         "node_id",
-        "doc",
         "exclude",
         "refs",
-        "id",
-        "source",
         "target",
-        "center",
     }
 )
 

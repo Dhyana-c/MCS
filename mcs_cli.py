@@ -70,6 +70,7 @@ def _run_serve(argv: list[str]) -> None:
         allow_estimate=args.allow_estimate,
         demo_lang=args.lang,
         embedding=encoder,
+        embedding_mode=args.embedding,
     )
 
 

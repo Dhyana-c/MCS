@@ -148,6 +148,14 @@ class FrameStack:
         """Whether the active frame is the aside of the nested ``unit``."""
         return len(self.stack) > 1 and self.owners[-1] == unit
 
+    def pop_to_unit(self, unit: int) -> bool:
+        """Pop inner nested asides back to ``unit`` when it is still open on the stack."""
+        if unit not in self.owners[1:]:
+            return False
+        while len(self.stack) > 1 and self.owners[-1] != unit:
+            self.pop()
+        return self.inside_unit(unit)
+
     def carry(self, source: str, doc: str, seq: int) -> ContextFrame:
         """Re-label the active frame for a chunk that continues the same unit."""
         moved = replace(self.stack[-1], source=source, doc=doc, seq=seq)
@@ -318,7 +326,12 @@ def _chunk_frame(stack, units, source_id, doc, seq, cs, ce):
         (i for i in range(len(units) - 1, -1, -1) if units[i].start < cs < units[i].end),
         None,
     )
-    if enclosing is not None and stack.inside_unit(enclosing):
+    if (
+        enclosing is not None
+        and stack.stack
+        and stack.stack[0].doc == doc
+        and (stack.inside_unit(enclosing) or stack.pop_to_unit(enclosing))
+    ):
         return stack.carry(source_id, doc, seq)
     return stack.advance_chunk(source_id, doc, seq)
 

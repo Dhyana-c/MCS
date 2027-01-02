@@ -466,8 +466,28 @@ def read_segment_with_span(
         tags.append(f"{t_mode}({s_time})")
     tag_str = ("[" + " | ".join(tags) + "] ") if tags else ""
     header = f"[seg:{doc_seq}.{seg_seq}] [id:{first_src}] {doc} {tag_str}\n"
+    chunk_val = ""
+    ver_val = None
+    doc_name = doc
+    if first_src:
+        loc_rows = store.rows(
+            """SELECT d.chunk, o.version, o.name
+               FROM documents d
+               LEFT JOIN source_locations l ON l.source=d.id
+               LEFT JOIN originals o ON o.id=l.original
+               WHERE d.id=?""",
+            first_src,
+        )
+        if loc_rows:
+            chunk_val = loc_rows[0][0] or ""
+            ver_val = loc_rows[0][1]
+            if loc_rows[0][2]:
+                doc_name = loc_rows[0][2]
     meta = {
         "doc": doc,
+        "document": doc_name,
+        "chunk": chunk_val,
+        "version": ver_val,
         "start": actual_start,
         "end": actual_start + len(text),
         "body": text,

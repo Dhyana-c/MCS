@@ -137,10 +137,40 @@ class AgentConfig:
         if not isinstance(raw_data, dict):
             raise ValueError(f"config root must be a mapping, got {type(raw_data).__name__}")
         data = expand_env(raw_data)
+        known_keys = {
+            "llm",
+            "mcs_config",
+            "db_path",
+            "tools",
+            "storage",
+            "thinking",
+            "view_bytes",
+            "embedding",
+            "auto_split",
+            "auto_revise",
+            "trace_path",
+            "allow_learn",
+            "evidence_guidance",
+            "read_guidance",
+            "metacognition",
+            "metacognition_mode",
+            "citation_memory",
+            "request_budget",
+            "context_budget",
+            "max_turns",
+            "checkpoint_mode",
+            "summary_budget",
+            "system_prompt",
+        }
+        unknown_keys = sorted(set(data) - known_keys)
+        if unknown_keys:
+            raise ValueError(f"Unknown AgentConfig key(s): {', '.join(unknown_keys)}")
         config_dir = Path(path).resolve().parent
 
         llm_data = data.get("llm")
-        if llm_data:
+        if llm_data is not None:
+            if not isinstance(llm_data, dict):
+                raise ValueError(f"agent.yaml llm section must be a mapping, got {type(llm_data).__name__}")
             # provider 为 LLMConfig 必填；缺则给清晰早失败（而非裸 TypeError: missing 'provider'）
             if not llm_data.get("provider"):
                 raise ValueError(
@@ -166,12 +196,42 @@ class AgentConfig:
             embedding = Embedding(**embedding)
         elif isinstance(embedding, bool):
             embedding = Embedding() if embedding else None
+        elif isinstance(embedding, str):
+            if embedding.strip().lower() not in {"auto", "local", "http", "off"}:
+                raise ValueError(
+                    f"agent.yaml embedding mode must be auto/local/http/off, got {embedding!r}"
+                )
+        elif embedding is not None:
+            raise ValueError(
+                f"agent.yaml embedding must be a mapping, mode string, bool, or null, got {type(embedding).__name__}"
+            )
 
-        tools_data = data.get("tools") or {}
+        raw_tools = data.get("tools")
+        if raw_tools is None:
+            tools_data = {}
+        elif isinstance(raw_tools, dict):
+            tools_data = raw_tools
+        else:
+            raise ValueError(
+                f"agent.yaml tools section must be a mapping, got {type(raw_tools).__name__}"
+            )
+        tools_params = tools_data.get("params")
+        if tools_params is None:
+            tools_params = {}
+        elif not isinstance(tools_params, dict):
+            raise ValueError(
+                f"agent.yaml tools.params must be a mapping, got {type(tools_params).__name__}"
+            )
         tools = ToolsetConfig(
             enabled=tools_data.get("enabled"),
-            params=tools_data.get("params") or {},
+            params=tools_params,
         )
+
+        raw_budget = data.get("request_budget")
+        if raw_budget is not None and not isinstance(raw_budget, dict):
+            raise ValueError(
+                f"agent.yaml request_budget section must be a mapping, got {type(raw_budget).__name__}"
+            )
 
         return cls(
             llm=llm,
