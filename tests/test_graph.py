@@ -107,6 +107,26 @@ def test_atomic_plan_dependency_and_no_invented_paths(graph):
     assert len(graph.store.outgoing(src)) == 1
 
 
+def test_event_time_preserves_precision_on_all_read_paths(graph):
+    doc, data = company()
+    result = graph.ingest(doc, data=data)
+    for text in (
+        graph.search("2024", kind="event", mode="keyword"),
+        graph.timeline(),
+        graph.events_for(result["entities"]["0"]),
+    ):
+        assert "2024年1月 [2024-01]" in text
+        assert "2024-01-01" not in text
+
+
+def test_event_label_distinguishes_unknown_time_and_exclusive_end():
+    from mcs.core.graph import event_time_label
+
+    assert event_time_label(dict(raw="last week", start=None)) == "last week [date unresolved]"
+    span = dict(raw="Jan–Feb", precision="range", start="2025-01-01", end="2025-03-01")
+    assert event_time_label(span) == "Jan–Feb [interval 2025-01-01 to 2025-03-01 exclusive]"
+
+
 def test_event_source_and_universe(graph):
     doc, data = company()
     result = graph.ingest(doc, data=data)

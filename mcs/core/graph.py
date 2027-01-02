@@ -63,6 +63,19 @@ class InvalidReview(ValueError):
     """The review returned no usable decision. Never apply partial approvals."""
 
 
+def event_time_label(row):
+    """Keep the original phrase and avoid inventing precision from interval bounds."""
+    raw = row["raw"] or ""
+    start = row["start"]
+    if not start:
+        return f"{raw} [date unresolved]".strip()
+    precision = row["precision"]
+    if precision == "range":
+        return f"{raw} [interval {start} to {row['end']} exclusive]"
+    value = start[: {"year": 4, "month": 7, "day": 10}.get(precision)]
+    return raw if raw == value else f"{raw} [{value}]".strip()
+
+
 def page(lines, offset, limit):
     result = "\n".join(lines[:limit]) or "(none)"
     if len(lines) > limit:
@@ -783,8 +796,8 @@ class Graph:
                     f"[id:{key}] {row[1][:64]} {prefix}source preview (read with read_source) {preview}"
                 )
             elif key.startswith("T"):
-                row = self.store.rows("SELECT content,raw FROM events WHERE id=?", key)[0]
-                lines.append(f"[id:{key}] event {row[1]} {row[0]}")
+                row = self.store.rows("SELECT * FROM events WHERE id=?", key)[0]
+                lines.append(f"[id:{key}] event {event_time_label(row)} {row['content']}")
             else:
                 lines.append(display(self.store.node(key)))
             if not key.startswith("S"):
@@ -1075,7 +1088,7 @@ class Graph:
             return "(none)"
         provenance.observed(r["id"] for r in rows)
         return "[random sample; does not represent all or most recent events]\n" + "\n".join(
-            f"[id:{row['id']}] {row['content']}" for row in rows
+            f"[id:{row['id']}] {event_time_label(row)} {row['content']}" for row in rows
         )
 
     def timeline(
@@ -1094,7 +1107,7 @@ class Graph:
         rows = self.store.timeline(universe, refs, start, end, clock, limit + 1, offset, reverse)
         provenance.observed(r["id"] for r in rows[:limit])
         return page(
-            [f"[id:{r['id']}] {r['raw']} {r['content']}" + self._identity(r["id"]) for r in rows],
+            [f"[id:{r['id']}] {event_time_label(r)} {r['content']}" + self._identity(r["id"]) for r in rows],
             offset,
             limit,
         )
