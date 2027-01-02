@@ -1109,6 +1109,8 @@ class Writer:
                 else:
                     matched, facts = self.resolve(data, universe, auto_anchored)
             else:
+                if anchored or exclude_keys:
+                    raise ValueError("bindings cannot be combined with anchored or exclude_keys")
                 matched, facts = bindings, {}
             source = existing[0][0] if existing else uid("S")
             with self.store.write() as db:

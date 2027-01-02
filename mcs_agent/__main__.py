@@ -179,7 +179,15 @@ def _run_cli(argv: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else argv
-    if args and args[0] in ("query", "evaluate"):
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    if args and args[0] not in ("query", "evaluate"):
+        raise SystemExit(
+            f"error: unrecognized arguments {' '.join(args)!r}. python -m mcs_agent takes no server "
+            "options (use `mcs serve` for those) and only understands `query` / `evaluate`."
+        )
+    if args:
         _run_cli(args)
         return
     from mcs_agent.app import run

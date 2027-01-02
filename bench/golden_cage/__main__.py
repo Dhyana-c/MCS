@@ -32,7 +32,6 @@ def _setup_env() -> None:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     load_dotenv(_ROOT / ".env")
     os.environ.setdefault("DEEPSEEK_MODEL", "deepseek-chat")
-    os.environ.setdefault("MCS_NO_SUMMARY_REGEN", "1")
 
 
 def _load_config() -> dict:

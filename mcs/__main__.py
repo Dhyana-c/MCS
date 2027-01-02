@@ -134,6 +134,17 @@ def main():
         if args.embedding or os.getenv("MCS_EMBEDDING"):
             p.error("reindex requires an enabled embedding backend")
         encoder = configured_embedding(vectors=True)
+    if args.limit < 1 or args.split_rounds < 1:
+        p.error("Positive limit and split-rounds required")
+    directory = bool(args.action == "ingest" and args.value and Path(args.value).is_dir())
+    if args.repair_pending and args.action not in ("ingest", "supplement"):
+        p.error("--repair-pending requires ingest or supplement")
+    if args.html and args.action not in ("replay", "history"):
+        p.error("--html requires replay or history")
+    if args.split_rounds != 1 and args.action != "maintain":
+        p.error("--split-rounds requires maintain")
+    if args.checkpoint and not (args.action == "migrate" or directory or args.repair_pending):
+        p.error("--checkpoint requires migrate, directory ingest, or --repair-pending")
     if args.action == "migrate":
         if not args.source or not args.target:
             p.error("migrate requires --source and --target")
@@ -180,8 +191,6 @@ def main():
     if args.action == "demo":
         demo(encoder, lang=args.lang)
         return
-    if args.limit < 1 or args.split_rounds < 1:
-        p.error("Positive limit and split-rounds required")
     if (
         args.action in ("ingest", "supplement", "history", "undo", "review", "source")
         and not args.value
@@ -190,11 +199,8 @@ def main():
         p.error("Missing file or source ID")
     if args.action != "ingest" and not Path(args.db).is_file():
         p.error("Database not found")
-    directory = args.action == "ingest" and Path(args.value).is_dir()
     if directory and (not args.checkpoint or args.version):
         p.error("Directory ingest requires --checkpoint and does not support --version")
-    if args.repair_pending and args.action not in ("ingest", "supplement"):
-        p.error("--repair-pending requires ingest or supplement")
     if storage_layout(args.db) == "plugin" and args.repair_pending:
         p.error("Pending endpoint repair requires a graph database")
     if storage_layout(args.db) == "plugin" and args.action in (

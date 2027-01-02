@@ -108,6 +108,30 @@ def test_agent_config_from_file_rejects_unknown_keys_and_bad_sections(tmp_path):
     with pytest.raises(ValueError, match="embedding"):
         AgentConfig.from_file(str(bad_emb))
 
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    mcs_yaml = sub / "mcs.yaml"
+    mcs_yaml.write_text(
+        "preset: knowledge_graph\nplugin_configs:\n  sqlite_storage:\n    path: data/mem.db\n",
+        encoding="utf-8",
+    )
+    agent_yaml = tmp_path / "agent.yaml"
+    agent_yaml.write_text("mcs_config: sub/mcs.yaml\n", encoding="utf-8")
+    loaded = AgentConfig.from_file(str(agent_yaml))
+    expected_db = str((sub / "data" / "mem.db").resolve())
+    assert loaded.mcs_config is not None
+    assert loaded.mcs_config.plugin_configs["sqlite_storage"]["path"] == expected_db
+
+    mem_yaml = sub / "mcs_mem.yaml"
+    mem_yaml.write_text(
+        "preset: knowledge_graph\nplugin_configs:\n  sqlite_storage:\n    path: ':memory:'\n",
+        encoding="utf-8",
+    )
+    agent_mem = tmp_path / "agent_mem.yaml"
+    agent_mem.write_text("mcs_config: sub/mcs_mem.yaml\n", encoding="utf-8")
+    loaded_mem = AgentConfig.from_file(str(agent_mem))
+    assert loaded_mem.mcs_config.plugin_configs["sqlite_storage"]["path"] == ":memory:"
+
 
 def test_fit_final_payload_protects_conclusion_evidence():
     ctx = {

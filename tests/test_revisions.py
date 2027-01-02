@@ -83,6 +83,17 @@ def test_event_replaced_keeps_audit(g):
     assert new not in g.timeline()
 
 
+def test_event_correction_cannot_drop_a_dated_anchor(g):
+    text, data = company()
+    text = text.replace("2024年1月", "2023年1月（后更正为2024年1月）")
+    data["events"][0].update(
+        quote="员工0于2023年1月（后更正为2024年1月）加入公司甲", time="2023年1月", date="2023-01"
+    )
+    r = g.ingest(text, data=data)
+    with pytest.raises(ValueError, match="restate date"):
+        g.revisions.propose(r["events"][0], "correct", {"time": "2024年1月"}, [r["source"]], "漏了 date")
+
+
 def test_rejected_or_stale_proposals(g):
     r = g.ingest(company()[0], data=company()[1])
     key = r["facts"][0]

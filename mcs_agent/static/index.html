@@ -420,6 +420,17 @@ async function refreshTrace() {
       evHead.textContent = "Verified evidence refs: " + evKeys.join(", ");
       body.appendChild(evHead);
     }
+
+    const ctxEvents = (t.context_events || []).slice(-12);
+    if (ctxEvents.length) {
+      const ctxHead = document.createElement("div");
+      ctxHead.className = "mono";
+      ctxHead.style.margin = "8px 0 4px";
+      ctxHead.textContent =
+        "Context events: " +
+        ctxEvents.map((e) => e.kind + (e.detail ? `(${e.detail})` : "")).join(", ");
+      body.appendChild(ctxHead);
+    }
   } catch (e) {
     body.textContent = e.message;
   }

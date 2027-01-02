@@ -13,7 +13,7 @@ CLI **默认自动读取 `.env`**（可设 `MCS_NO_DOTENV=1` 禁用），也可�
 | `MCS_MODEL` | 模型名 | 写图、查询、维护、迁移等付费操作必填 |
 | `MCS_API_KEY` | API 密钥 | `--provider ollama` 时可留空 |
 | `MCS_BASE_URL` | OpenAI / Anthropic 兼容端点 | 可选，覆盖 provider 默认地址 |
-| `MCS_AUTH_TOKEN` | Claude Bearer 授权 | 仅 `migrate --provider claude` 读取 |
+| `MCS_AUTH_TOKEN` | Claude Bearer 授权 | provider 为 `claude` 时读取，对所有走统一配置的入口生效（ingest / maintain / supplement / migrate、`mcs query`、`mcs serve`、`mcs doctor --live`） |
 | `MCS_LLM_TIMEOUT` | 单次 LLM 请求超时（秒） | 可选，默认 600；对所有模型适配器生效 |
 | `MCS_LLM_RETRIES` | 瞬时网络/429/5xx 错误重试次数 | 可选，默认 2（非负整数）；失败先归还预算预留再退避重试，鉴权/额度错误不重试 |
 | `MCS_EMBEDDING` | 向量后端模式（`auto`/`local`/`http`/`off`） | `mcs serve` 也支持 `--embedding` / `--vectors` 覆盖 |
@@ -83,7 +83,7 @@ plugin_configs:
 |---|---|
 | `write_llm` / `read_llm` | `read_llm` 留空时默认与 `write_llm` 一致；非空时必须相同，且 `write_llm` 限定为 `deepseek_llm`、`claude_llm`、`ollama_llm` |
 | `plugin_configs.<llm>` | 仅支持 `model`、`api_key`、`base_url`、`auth_token`、`think`；未知键抛 `NotImplementedError` |
-| `plugin_configs.sqlite_storage.path` | 映射为 `Graph` SQLite 路径；指向旧插件库时拒绝打开 |
+| `plugin_configs.sqlite_storage.path` | 映射为 `Graph` SQLite 路径；在 `mcs-mcp --config`、`AgentConfig.from_file()` 与 `mcs serve`（`MCS_CONFIG`）下相对路径均按 `mcs.yaml` 所在目录解析（直接调 `MCSConfig.from_file()` 时保持纯叠加，不做路径改写）；指向旧插件库时拒绝打开 |
 | `token_budget` | 映射为 `Graph.view_bytes`（至少 256）；经 `AgentBuilder(mcs_config=...)` 构建时仅在显式传入 `view_bytes` 时才会覆盖 |
 | `shared_plugins` / `write_plugins` / `read_plugins` | 仅允许默认内置名集合；任何自定义或 import-path 插件抛 `NotImplementedError` |
 | `prompt_overrides` | 非空即抛 `NotImplementedError`（不静默忽略） |
@@ -95,16 +95,16 @@ plugin_configs:
 
 ## 4. `mcs-agent` 与 `mcs-mcp` 环境变量
 
-### `mcs-agent`（`python -m mcs_agent`）
+### `mcs-agent`（`mcs-agent` / `python -m mcs_agent`）
+
+与 `mcs` CLI 共用第 1 节的统一 `MCS_*` 变量（默认自动读取 `.env`）；旧的 `AGENT_LLM_*` 名称仅作回退，`MCS_CONFIG` 只在 `mcs serve` 的传统 YAML 路径下可选使用。
 
 | 变量 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
-| `MCS_CONFIG` | 是 | — | `mcs.yaml` 路径 |
-| `AGENT_LLM_API_KEY` | 是 | — | Agent 对话 LLM 密钥 |
-| `AGENT_LLM_MODEL` | 否 | `deepseek-chat` | Agent 模型名 |
-| `AGENT_LLM_PROVIDER` | 否 | `deepseek` | `deepseek` / `ollama` / `claude` / `openai`（配合 `mcs_config` 时注意 `MCSBuilder` 约束） |
-| `AGENT_LLM_BASE_URL` | 否 | provider 默认 | 自定义端点 |
-| `MCS_ALLOW_ESTIMATE` | 是（CLI） | 未开启 | 设为 `1`/`true`/`yes`/`on` 显式启用 UTF-8 字节预算估算；否则启动时拒绝 |
+| `MCS_MODEL` / `MCS_API_KEY` | 付费操作必填 | 模型默认按 provider（`deepseek` 为 `deepseek-v4-flash`） | 统一模型配置；`AGENT_LLM_MODEL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_BASE_URL` 为旧名回退 |
+| `MCS_PROVIDER` / `AGENT_LLM_PROVIDER` / `MCS_LLM_PROVIDER` | 否 | `deepseek` | `MCS_PROVIDER` 优先级最高；可选 `deepseek` / `ollama` / `claude` / `openai`（配合 `mcs_config` 时注意 `MCSBuilder` 约束） |
+| `MCS_CONFIG` | 否 | — | `mcs serve` 传统 YAML 路径及 `mcs-mcp` 默认配置文件路径 |
+| `MCS_ALLOW_ESTIMATE`（或 `--allow-estimate`） | 是（CLI） | 未开启 | 设为 `1`/`true`/`yes`/`on` 或传 `--allow-estimate` 显式启用 UTF-8 字节预算估算；否则启动时拒绝 |
 
 ### `mcs-mcp`（`python -m mcs_mcp`）
 

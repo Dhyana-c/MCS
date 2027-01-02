@@ -21,7 +21,7 @@
    - 查询由 `mcs_agent`（`MemoryAgent` + `focus.py` + `attention.py`）驱动。每轮围绕一个焦点，允许折叠/遗忘工作材料但必须可按 `R` 编号或来源恢复原文；不可截断当前展开的完整节点（超窗报 `node_overflow`）。
    - **请求预算守门**：`RequestBudget` 默认 `strict=True`（要求可信 `counter(payload) -> int`）；适配器在 SDK 边界调用 `guard()` / `settle()`，估算口径必须覆盖完整请求负载（系统指令、工具定义、消息封装、输出预留与余量）。
    - **修订留痕**：`Revisions`（`propose` / `review` / `decide` / `undo`）要求依据本轮原文证据并经独立复核或人工 `mcs revisions` 确认，默认查询不开启 `auto_revise`；`trace_path` 默认关闭。
-   - **物理只读与实验状态**：`Graph(..., readonly=True)` / `Store(..., readonly=True)` 使用 SQLite URI `mode=ro` + `PRAGMA query_only=ON`，跳过 DDL 与 `capacity.install`。宿主驱动无密钥 MCP、四阶段 `step_ingest`、`mcs revisions`、方向性压缩/`repartition` 和 `auto_revise` 当前均标为实验性质（详见 `docs/known-issues.md`）。
+   - **物理只读与实验状态**：`Graph(..., readonly=True)` / `Store(..., readonly=True)` 使用 SQLite URI `mode=ro` + `PRAGMA query_only=ON`，跳过 DDL 与 `capacity.install`。宿主驱动无密钥 MCP（预览）、四阶段 `step_ingest` 和 `auto_revise` 当前标为实验/预览性质；方向性压缩/`repartition` 与 `mcs revisions` 人工审批已大量投入评测（在线消融仍待补充，详见 `docs/known-issues.md`）。
 
 ## 目录速览
 
@@ -38,7 +38,7 @@
 
 - **严格单向依赖**：`mcs_mcp → mcs_agent → mcs`；`mcs/` 禁止导入 `mcs_agent`、`mcs_mcp` 或 `bench`，`mcs_agent/` 禁止导入 `mcs` 私有符号（由 `tests/test_public_facade.py::test_package_dependency_boundaries_are_clean` 守门）。
 - 无法映射到 `Graph` 的旧配置（自定义 import-path 插件、`prompt_overrides`、`auto_persist=False`、非默认 `max_rounds`/`max_accumulated_nodes`、独立读写模型）必须在 `MCSBuilder._validate()` 早失败，不得静默忽略。
-- `openspec/specs/` 已按 `mcs-core==0.2.1` 收敛为 8 份权威规范（见 [`openspec/specs/INDEX.md`](openspec/specs/INDEX.md)）；旧插件时期规范已移至 `openspec/archive/legacy-specs/`，仅作历史参考。
+- `openspec/specs/` 已按 `mcs-core==0.3.0` 收敛为 8 份权威规范（见 [`openspec/specs/INDEX.md`](openspec/specs/INDEX.md)）；旧插件时期规范已移至 `openspec/archive/legacy-specs/`，仅作历史参考。
 
 ## 工作与编码规范
 

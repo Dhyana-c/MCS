@@ -78,7 +78,7 @@ class AnthropicAgentLLM(AgentLLMInterface):
                     ) from exc
                 key = {"auth_token": self.auth_token} if self.auth_token else {"api_key": self.api_key}
                 self._client = anthropic.Anthropic(
-                    base_url=self.base_url, timeout=self.timeout, **key
+                    base_url=self.base_url, timeout=self.timeout, max_retries=0, **key
                 )
             return self._client
 

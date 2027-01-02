@@ -43,8 +43,8 @@ mock mode and only override for ad-hoc runs.
 
 ## basic_usage.py
 
-Three `ingest()` calls followed by native `Graph.search()` and `Graph.associate()`
-lookups on the unified `Graph` kernel (full multi-turn queries are agent-driven via
+Three `ingest()` calls followed by a native `Graph.search()` lookup
+on the unified `Graph` kernel (full multi-turn queries are agent-driven via
 `mcs_agent`; the retired `query_engine.locate_seeds()` and `mcs.query()` APIs are no
 longer available).
 
@@ -58,17 +58,16 @@ by `mcs_agent`'s bounded working set — the underlying read primitives stay sta
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `MCS_LLM_MODE` | `mock` | `mock` = scripted MockLLM, no network. `real` = DeepSeekLLMPlugin. |
+| `MCS_LLM_MODE` | `mock` | `mock` = scripted extraction stubs, no network. `real` = the configured model through the unified adapter. |
 | `DEEPSEEK_API_KEY` | _(unset)_ | Required when `MCS_LLM_MODE=real`. |
 | `DEEPSEEK_MODEL` | `deepseek-chat` | DeepSeek model id used in real mode. |
 
 ## What you should see
 
-In **mock mode** the demos verify that the framework wiring (plugin
-chains, pipeline orchestration, `WriteContext` flow, `QueryContext`
-flow) is intact. The "intelligence" is scripted, so don't read too much
+In **mock mode** the demos verify that the framework wiring (document
+ingestion, extraction validation, commit) is intact. The "intelligence" is scripted, so don't read too much
 into the specific names returned.
 
 In **real mode** the LLM does the actual concept extraction / relation
-judgment / direction selection. Output quality depends on the prompts
-in `mcs/prompts/` and the model behind `DeepSeekLLMPlugin`.
+judgment / direction selection. Output quality depends on the native Writer
+prompts in `mcs/core` and the configured model.

@@ -98,19 +98,19 @@ def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--max-output-bytes",
         type=int,
-        default=DEFAULT_MAX_OUTPUT_BYTES,
+        default=None,
         help=f"maximum serialized UTF-8 bytes per host-native tool response (default {DEFAULT_MAX_OUTPUT_BYTES})",
     )
     parser.add_argument(
         "--max-tasks",
         type=int,
-        default=64,
+        default=None,
         help="maximum concurrent task handles retained in memory (default 64)",
     )
     parser.add_argument(
         "--task-ttl",
         type=int,
-        default=1800,
+        default=None,
         help="idle task handle TTL in seconds (default 1800)",
     )
     args = parser.parse_args(argv)
@@ -501,9 +501,13 @@ def main(argv: list[str] | None = None) -> int:
                 args.db,
                 allow_learn=args.allow_learn,
                 allow_revise=args.allow_revise,
-                max_output_bytes=args.max_output_bytes,
-                max_tasks=args.max_tasks,
-                idle_ttl_seconds=args.task_ttl,
+                max_output_bytes=(
+                    DEFAULT_MAX_OUTPUT_BYTES
+                    if args.max_output_bytes is None
+                    else args.max_output_bytes
+                ),
+                max_tasks=64 if args.max_tasks is None else args.max_tasks,
+                idle_ttl_seconds=1800 if args.task_ttl is None else args.task_ttl,
             )
         except Exception as exc:
             sys.stderr.write(f"error: failed to open host-native graph {args.db!r}: {exc}\n")
@@ -527,6 +531,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not os.path.isfile(config_path):
         sys.stderr.write(f"error: config file not found: {config_path}\n")
+        return 2
+    if (
+        args.db
+        or args.allow_learn
+        or args.allow_revise
+        or args.max_output_bytes is not None
+        or args.max_tasks is not None
+        or args.task_ttl is not None
+    ):
+        sys.stderr.write(
+            "error: --db, --allow-learn, --allow-revise, --max-output-bytes, "
+            "--max-tasks and --task-ttl require --host-native.\n"
+        )
         return 2
 
     # mcp 缺失：报含安装指引的错误（早失败）。

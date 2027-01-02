@@ -663,7 +663,7 @@ class QueryState:
         if finalizing:
             if mode in ("off", "nav", "nav_verify"):
                 return None
-            if limit < 1024 and not self.finalizing:
+            if limit < 1024:
                 return None
         else:
             if mode in ("off", "final"):
@@ -1690,7 +1690,7 @@ class QueryState:
             self.attention.question,
             ordered,
             body,
-            top_k=12 if self.finalizing else (8 if self.guidance else 4),
+            top_k=12,
             fixed_prefix=sum(r in protected for r in refs),
         )
         # Topic/document coverage can still select a source outside the head.

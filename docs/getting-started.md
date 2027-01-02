@@ -36,7 +36,7 @@ $env:MCS_LLM_MODE='mock'
 
 ### 方式 A：CLI 写入与查询
 
-CLI 不自动读取 `.env`，请在当前进程中设置 `MCS_MODEL`、`MCS_API_KEY`（及可选 `MCS_BASE_URL`）。
+CLI 默认自动读取当前目录的 `.env`（可设 `MCS_NO_DOTENV=1` 禁用），也可直接在当前进程中设置 `MCS_MODEL`、`MCS_API_KEY`（及可选 `MCS_BASE_URL`）。
 
 ```powershell
 # 单文件写入（可选 --version 保存文档新版本）

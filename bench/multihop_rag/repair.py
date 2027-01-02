@@ -37,7 +37,7 @@ def grade(g, folder, questions, workers, report, model):
 
     def one(q):
         path = directory / (q.query_id + ".json")
-        if not path.exists():
+        if not path.exists() or read(path).get("error"):
             answer = read(folder / "answers" / path.name)
             payload = dict(
                 question=q.query,

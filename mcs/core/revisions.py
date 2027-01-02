@@ -126,6 +126,10 @@ class Revisions:
             ):
                 raise ValueError("Event time and date must be grounded in its original quotation")
             when = event_interval(change)
+            if item["start"] and not when[0]:
+                raise ValueError(
+                    "Event correction must restate date (optionally with through) for a dated event"
+                )
             if change["time"] == item["raw"] and when == (
                 item["start"],
                 item["end"],

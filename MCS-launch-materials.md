@@ -37,7 +37,7 @@ I open-sourced MCS, a Python/SQLite memory engine for LLM agents. It lets models
 | 目前是 MultiHop-RAG SOTA 吗？ | 公开的是完整题组官方检索评分。固定块 Hits@10 93.04%，与官方榜单公开的 Lumimax 92.95% 接近；MRR 等其他指标尚有差距。当前可以讨论具体指标，尚无充分证据支持综合 SOTA。 |
 | 支持多模态吗？ | 当前产品重点是文本。未来可在输入层增加多模态理解，图内仍统一使用实体、事实和事件，并增加页码、区域、时间区间等证据坐标。 |
 | 什么时候用它？ | 试验需要持续积累资料、跨文档关联和可追溯证据的 Agent 工作流。使用自己的资料或自由问答时需要配置模型。 |
-| 如何获取最新源码？ | git clone https://github.com/Dhyana-c/MCS.git，然后 python -m pip install ".[agent]"；默认演示可用 PyPI 0.2.1。 |
+| 如何获取最新源码？ | git clone https://github.com/Dhyana-c/MCS.git，然后 python -m pip install ".[agent]"；默认演示可用 PyPI 0.3.0。 |
 
 ## 公开数据与素材链接
 

@@ -162,18 +162,9 @@ class WorkEventDraft:
 class SourceData:
     """Source 规则入库的结构化输入（不经 LLM）。
 
-    宪法 D5：source 按类型切分分类、保真存入、不经 LLM。系统创建
-    ``CLASS_SOURCE`` 节点，并对 ``target_ids`` 中每个 id 创建
-    ``source → 目标`` 的 ``EDGE_ASSOC`` 关联边。
-
-    Extensions 约定（写入 ``node.extensions["source_meta"]``）：
-
-    - ``source_type``: str，资料类型标识（文件/网页/段落/对话记录等），
-      由扩展名/格式/来源等规则判定。必填。
-    - ``chunk``: dict，当前 chunk 的元信息（chunk_index / chunk_id 等）。
-      单 chunk source 的 chunk 为空 dict。
-    - ``targets``: list[str]，关联目标节点 id 列表（= target_ids 的冗余存储）。
-    - 其余字段由调用方自定义（如 doc_id / file_path / url 等），不限制。
+    原生 ``Graph`` 只消费 ``name`` 与 ``chunks``：每个 chunk 的 ``content`` 作为背书文档登记到
+    ``name`` 下（``chunk_id`` 作为块号）。``source_type`` / ``extensions`` / ``target_ids`` 仅为
+    兼容保留，不持久化（``target_ids`` 非空时报 ``NotImplementedError``）。
     """
 
     name: str
@@ -187,24 +178,18 @@ class SourceData:
 class IngestInput:
     """统一 ``ingest`` 的结构化输入（``str`` 入参经归一化也转成它）。
 
-    宪法 §5.1：一次 ``ingest`` 走完"规则建事件 + source → LLM 抽 content 的概念 / 事实 →
-    事件 / source 背书连边"。本结构把"走 LLM 的正文"与"规则消费的元信息"分清——只有
-    ``content`` 进 LLM；``timestamp`` / ``source`` / ``event_name`` 仅由规则消费、不经 LLM。
+    原生 ``Graph`` 下只有 ``content`` 进入 LLM 抽取；其余字段由 ``MCS.ingest`` 直接映射到
+    ``Graph.commit_structured``：
 
-    字段分工：
-
-    - ``content``：唯一进入 LLM 概念 / 事实抽取的字段（也是事件节点记录的正文）。
-    - ``timestamp``：记录时间（ISO 8601）；``None`` → 入库时取 now。落事件节点
-      ``extensions.event_meta.timestamp``，供 ``get_related_events`` 时间倒排截断。
-    - ``source``：可选原始资料，按 ``SourceData`` 规则切分为 source 节点（不经 LLM）。
-      统一 ingest 内其背书目标 = 本次抽出的概念 / 事实（``SourceData.target_ids`` 通常留空）。
-    - ``event_name``：事件节点 name；``None`` → 由 content 截断规则派生。
-    - ``metadata``：自由元数据，并入 ``WriteContext.metadata``（与既有 ``**metadata``
-      kwargs 同域，如 doc_id / chunk_id）。
-    - ``work_id``：作品标注（仅用于 universe 归属判定，**不经 LLM**）。非空 → 本次
-      产出的概念 / 事实 / source 归该作品 universe（经注册表规范化为 canonical id）；
-      为空 → ``"__reality__"``。``metadata`` 内同名键 MUST NOT 参与（权威源仅此字段）。
-      摄入行为事件 universe 固定 ``"__reality__"``（不随被读作品变）。
+    - ``content``：进入抽取的正文。
+    - ``timestamp``：本次提交的记录时间（ISO 8601）；``None`` → 入库时取 now。
+    - ``source``：可选原始资料，各 chunk 的 ``content`` 作为背书文档登记到 ``source.name``
+      （不经 LLM）；``target_ids`` 没有原生对应，非空时报 ``NotImplementedError``。
+    - ``event_name``：透传给 ``commit_structured``。
+    - ``metadata``：自由元数据，并入 ``WriteContext.metadata``；其中 ``doc_id``/``doc``、
+      ``chunk_id``/``chunk``、``version`` 决定文档坐标。
+    - ``work_id``：非空时写入该名称的 universe（原样使用，不做规范化；多 universe 尚未实现，
+      默认查询只检索 ``"__reality__"``）。
 
     ``str`` 入参等价于 ``IngestInput(content=text)``（now 时间戳、无 source）。
     """

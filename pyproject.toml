@@ -56,7 +56,7 @@ agent = [
 [project.scripts]
 mcs = "mcs_cli:main"
 mcs-mcp = "mcs_mcp.server:main"
-mcs-agent = "mcs_agent.app:run [agent]"
+mcs-agent = "mcs_agent.__main__:main [agent]"
 
 [tool.setuptools]
 py-modules = ["mcs_cli"]

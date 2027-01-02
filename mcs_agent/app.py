@@ -501,6 +501,13 @@ def build_agent_from_env(
                 "or set MCS_ALLOW_ESTIMATE=1 to opt in to UTF-8 byte estimation."
             )
         mcs_config = MCSConfig.from_file(config_path)
+        sqlite_cfg = mcs_config.plugin_configs.get("sqlite_storage")
+        if isinstance(sqlite_cfg, dict) and sqlite_cfg.get("path"):
+            raw_db = str(sqlite_cfg["path"])
+            if raw_db != ":memory:" and not Path(raw_db).is_absolute():
+                mcs_config = AgentBuilder._with_db_path(
+                    mcs_config, str((Path(config_path).resolve().parent / raw_db).resolve())
+                )
         model = os.environ.get("AGENT_LLM_MODEL") or settings.model
         base_url = os.environ.get("AGENT_LLM_BASE_URL") or settings.base_url
         provider = os.environ.get("AGENT_LLM_PROVIDER") or settings.provider

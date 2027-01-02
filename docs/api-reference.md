@@ -22,6 +22,7 @@ Graph(
     auto_revise=False,
     trace_path=None,
     readonly=False,
+    citation_memory=True,
 )
 ```
 
@@ -54,7 +55,7 @@ Graph(
 | `find_path` | `find_path(source_id, target_id, max_hops=6)` | 同 `universe` 内按可见出边搜索有向路径（`max_hops` 限制在 0–12） |
 | `events_for` | `events_for(entity_id, limit=5)` | 按实体随机抽样事件（单次不重复，多次可重合） |
 | `timeline` | `timeline(universe=REALITY, limit=20, offset=0, refs=(), start=None, end=None, clock="calendar", reverse=False)` | 按时间区间和可选实体筛选事件 |
-| `recall` | `recall(limit=5, universe=REALITY, *, offset=0, order=None, doc=None, speaker=None, query=None, view="chunks")` | `view="chunks"`：按 `order` 返回最近文档预览；`view="catalog"`：文档/会话目录；`view="segments"`：有序段落/话轮，可按 `speaker` / `query` 过滤 |
+| `recall` | `recall(limit=5, universe=REALITY, *, offset=0, order=None, doc=None, speaker=None, query=None, view="chunks", include_checkpoints=True)` | `view="chunks"`：按 `order` 返回最近文档预览；`view="catalog"`：文档/会话目录；`view="segments"`：有序段落/话轮，可按 `speaker` / `query` 过滤 |
 | `evidence` | `evidence(node_id, offset=0, limit=5)` | 返回结构化原文坐标、哈希与 `evidence_kind`（`quote` / `endorsement` / `document`） |
 | `read_source` | `read_source(node_id, offset=0, limit=5, *, scope=None, before=100, after=100, start=0)` | `scope`：`None`（默认 chunk 上下文）、`quote`、`context`、`paragraph`、`chunk`、`document`、`lineage`；单页最多 4,000 字符 |
 | `verify_source` | `verify_source(span)` | 核验结构化来源区间哈希与偏移 |
@@ -84,10 +85,13 @@ Graph(
 |---|---|---|
 | `propose` | `propose(target, operation, replacement, sources, reason, run_id=None)` | 提交 `correct` / `merge` / `split` 修正建议（需绑定原文来源） |
 | `review` | `review(key)` | 独立复核建议；通过后事务性应用修改并校验关联/压缩路径 |
+| `decide` | `decide(key, *, approved, reason, reviewer="human")` | 不调用模型，人工批准或拒绝待处理建议 |
+| `list_revisions` | `list_revisions(status=None, limit=50, offset=0)` | 按 `pending` / `applied` / `rejected` / `undone` 列出建议 |
+| `show` | `show(key)` | 查看单条建议的当前状态与详情 |
 | `history` | `history(key, limit=20, offset=0)` | 查看对象的修订与历史记录 |
 | `undo` | `undo(key)` | 撤销修订（若后续变更依赖该修订则拒绝） |
 
-> 撤销导航裁边请调用 `graph.store.undo(src)`，与撤销事实修正 `graph.revisions.undo(key)` 互不替代。事件更正的新时间与日期必须能在原始引文中逐字定位。
+> 撤销导航裁边请调用 `graph.store.undo(src)`，与撤销事实修正 `graph.revisions.undo(key)` 互不替代。事件更正的新时间与日期必须能在原始引文中逐字定位；原事件带日期时，更正必须重新给出 `date` 或 `through`。
 
 ## 4. 预算与向量索引
 
@@ -182,6 +186,9 @@ create_agent(
     view_bytes=None,
     allow_learn=None,         # 原生参数下默认 False；旧 llm_* 参数下默认 True
     evidence_guidance=False,
+    read_guidance=False,
+    metacognition=False,
+    metacognition_mode=None,
     citation_memory=True,
     budget=None,
     storage=None,             # 仅允许 None 或 "graph"
@@ -196,6 +203,7 @@ create_agent(
     on_trace=None,
     answerer=None,
     preference_provider=None,
+    checkpoint_mode="final",
 ) -> MemoryAgent
 ```
 
@@ -207,6 +215,6 @@ create_agent(
 
 ## 8. MCP 封装（`mcs_mcp/server.py`）
 
-- `MCPServer(config_path: str)` / `MCPServer.from_agent(agent: MemoryAgent, config_path: str = "", *, allow_learn: bool = True)`
+- `MCPServer(config_path: str, *, allow_estimate=False, allow_learn=True, budget=None)` / `MCPServer.from_agent(agent: MemoryAgent, config_path: str = "", *, allow_learn: bool = True)`
 - 方法：`run_query(query: str) -> str`、`run_ingest(text: str) -> str`、`shutdown() -> None`
 - 注册工具：`query(query: str)`、`ingest(text: str)`

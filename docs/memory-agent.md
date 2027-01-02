@@ -41,7 +41,7 @@
 | `learn` | 取决于 `allow_learn` | 原生 `create_agent` 默认 `False`；旧 `llm_*` 参数及 `AgentConfig` 默认 `True` |
 | `revise` | 取决于 `auto_revise` | 默认 `False`（自动触发仍属**实验性质**）；仅在 `auto_revise=True` 时暴露并允许基于本轮 `read_source` 证据提出修正建议 |
 
-> 旧工具 `split`、`merge`、`get_cross_universe_edges`、`link_cross_universe` 已被 `configure_graph_tools()` 移除；`generalize` 当前未加入 `AgentBuilder` 默认启用列表（如需使用可直接在 Python 调用 `graph.generalize(node_ids, focus=...)`）。
+> 旧工具 `split`、`merge`、`get_cross_universe_edges`、`link_cross_universe` 已从注册表移除；`generalize` 当前未加入 `AgentBuilder` 默认启用列表（如需使用可直接在 Python 调用 `graph.generalize(node_ids, focus=...)`）。
 
 ## 3. 查询与上下文管理
 
@@ -88,6 +88,8 @@ export MCS_ALLOW_ESTIMATE=1              # CLI 无自定义 counter 时显式启
 # export AGENT_LLM_BASE_URL=...
 mcs-agent                                # 或 python -m mcs_agent，默认 http://127.0.0.1:8000
 ```
+
+`mcs-agent` 与 `python -m mcs_agent` 行为一致：不带参数启动服务，`query` / `evaluate` 走命令行，其他参数直接报错退出；需要 `--port` / `--db` / `--demo` 等选项时用 `mcs serve`。
 
 基础路由：
 

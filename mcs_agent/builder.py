@@ -186,6 +186,13 @@ class AgentConfig:
             if not resolved_mcs.is_absolute():
                 resolved_mcs = (config_dir / resolved_mcs).resolve()
             mcs_config = MCSConfig.from_file(str(resolved_mcs))
+            sqlite_cfg = mcs_config.plugin_configs.get("sqlite_storage")
+            if isinstance(sqlite_cfg, dict) and sqlite_cfg.get("path"):
+                raw_db = str(sqlite_cfg["path"])
+                if raw_db != ":memory:" and not Path(raw_db).is_absolute():
+                    mcs_config = AgentBuilder._with_db_path(
+                        mcs_config, str((resolved_mcs.parent / raw_db).resolve())
+                    )
         else:
             mcs_config = None
         db_path = data.get("db_path")

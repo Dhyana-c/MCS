@@ -38,6 +38,10 @@
 - 原生图支持传新 `version` 共存写入，但**不会自动下线旧版本产生的事实/事件**，且 `Graph` 没有公开的文档级 `delete` / `retract` 接口。
 - `migrate.py` 的 `--total` 仍按 `Graph.ingest` 单块独立作用域计算，暂未作全迁移累计总额度硬上限；跳过项仍记入 `completed`，如需重试需使用新的 checkpoint 目录。
 
+### 5. 无版本文档的分段读取没有溯源区间
+
+- 直接按块写入（未登记 `originals`）的文档仍可用 `build_catalog` 建目录，但 `read_source("seg:…")` 对这类文档不记录可校验的溯源区间，因为文档坐标没有不可变的原文可供核对。这类读取不能映射回原文坐标作为引用依据（`restore` 仍可查看）；需要可引用的回读时用块或文档范围。
+
 ## 评测与能力边界
 
 - **三套冻结评测已完成（`v0.3.0`）**：MultiHop-RAG `2,556` 题（[报告](../bench/multihop_rag/reports/full_v030_state_20261228.md)）、LoCoMo `1,986` 题（[报告](../bench/locomo/reports/full-official-v030-state-1540-20261228.md)）、BEAM `100K/500K` `1,100` 题（[报告](../bench/beam/reports/beam-100k-500k-20261229.md)）。模块归因与工具统计见[工具影响分析](../bench/reports/tool-impact-v030.md)和[模块贡献归因](../bench/reports/component-attribution-20261229.md)。

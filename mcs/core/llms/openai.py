@@ -71,7 +71,10 @@ class OpenAIAgentLLM(AgentLLMInterface):
                 from openai import OpenAI  # 惰性 import
 
                 self._client = OpenAI(
-                    api_key=self.api_key, base_url=self.base_url, timeout=self.timeout
+                    api_key=self.api_key,
+                    base_url=self.base_url,
+                    timeout=self.timeout,
+                    max_retries=0,
                 )
             return self._client
 

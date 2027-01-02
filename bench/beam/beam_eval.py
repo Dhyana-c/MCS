@@ -937,6 +937,7 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
             if (
                 set(cached.get("verdicts", {}).keys()) == set(labels)
                 and cached.get("judge_model") == args.model
+                and cached.get("judge_base_url") == args.base_url
                 and cached.get("judge_prompt_sha") == judge_prompt_sha
                 and cached.get("code") == judge_code
                 and cached.get("seed") == args.seed
@@ -989,6 +990,7 @@ def run_judge(conv: dict[str, Any], runs: dict[str, Path], folder: Path, args) -
                     "question_sha": _question_fingerprint(q),
                     "order": mapping,
                     "judge_model": args.model,
+                    "judge_base_url": args.base_url,
                     "judge_prompt_sha": judge_prompt_sha,
                     "code": judge_code,
                     "seed": args.seed,

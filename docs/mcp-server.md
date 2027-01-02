@@ -59,7 +59,7 @@ mcs-mcp --host-native --db /absolute/path/to/memory.db --allow-learn --allow-rev
 | 工具 | 权限 | 说明 |
 |---|---|---|
 | `search` | 只读 | `keyword` / `vector` / `hybrid`；未配置向量时回退关键词 |
-| `associate` | 只读 | 默认完整一跳展开（仅 `seed_id`/`complete`，不接受 `limit`/`offset`）；超限自动分组 |
+| `associate` | 只读 | 默认完整一跳展开（仅 `seed_id`/`query`/`complete`，不接受 `limit`/`offset`）；超限自动分组 |
 | `reason` | 只读 | 沿可见出边查有向路径（`find_path`） |
 | `timeline` / `events_for` / `recall` | 只读 | 事件时间线、随机抽样事件、最近写入文档 |
 | `read_source` | 只读 | 按 `quote`/`context`/`paragraph`/`chunk`/`document`/`lineage` 回读原文与分页 |
@@ -99,6 +99,8 @@ export MCS_ALLOW_ESTIMATE=1
 mcs-mcp
 # 等价：mcs-mcp --config /path/to/mcs.yaml --allow-estimate
 ```
+
+传统模式只使用 `--config` / `--allow-estimate` / `--no-learn`（后者关闭 `ingest` 工具）；传入 `--db`、`--max-output-bytes`、`--max-tasks`、`--task-ttl` 等 host-native 专用参数会直接报错退出。
 
 Claude Desktop 示例（`claude_desktop_config.json`）：
 

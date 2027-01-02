@@ -86,6 +86,8 @@ $run = "$root/focus609-reproduction"
 在 MCS 的 **Phase-1 能力区间**内对"跨文档多跳检索"做评测。
 **一次建图、多 query**：把整个语料摄入**同一张共享持久图**，再对所有 query 做检索。
 
+> 本节起至「子图大小约束」记录的是 0.1.x 插件时代的检索入口：`python -m bench.multihop_rag`、`mcs/plugins/postprocess/rerank.py`、`SQLiteStoragePlugin` 等已随 0.2.0 的插件管线退役，其中的命令无法运行。当前入口见上文 `full_eval.py` / `official_probe.py`，互补重排实现位于 `bench/plugins/doc_rerank.py`。
+
 ## 数据下载
 
 数据集放在 `bench/multihop_rag/data/` 目录下（已包含在项目中）：
@@ -115,7 +117,7 @@ python -m bench.multihop_rag
 
 ## agent 方式建图（与固定流程对照）
 
-`scripts/agent_build.py`：ReAct agent（learn/search/merge/split）逐篇新闻决策写入，
+`scripts/agent_build.py`：ReAct agent（learn/search）逐篇新闻决策写入，
 通用循环在 `bench/agent_build.py`（与 `bench/golden_cage` 共享）。语料保真（learn 钉死
 `title: body` 全文，同框架 `whole_doc` 口径）+ doc 级溯源（`doc_id=title`）+ 按
 `document_chunks` 断点续跑；agent 未调 learn 强制补写（`forced` 计数）。

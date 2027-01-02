@@ -25,13 +25,15 @@ Provide one consistent configuration model, diagnostic command, host-native inst
 - `mcs demo`, `mcs serve --demo`, and `examples/quickstart.py` SHALL share this single source of truth.
 
 ### Requirement: Packaging Extras & Wheel Hygiene
-- `pyproject.toml` (`mcs-core==0.2.1`, `requires-python = ">=3.10"`) SHALL declare:
+- `pyproject.toml` (`mcs-core==0.3.0`, `requires-python = ">=3.10"`) SHALL declare:
   - Core deps: `openai>=1.0,<2.0`, `jieba>=0.42`, `ujson>=5.0`, `tiktoken>=0.7`.
   - `agent`: `fastapi>=0.110`, `uvicorn>=0.27`, `pydantic>=2`, `pyyaml>=6`.
   - `mcp`: `mcp>=1.0,<2.0`, `pyyaml>=6` (pinned `<2.0` for `mcp.server.fastmcp` compatibility).
   - `claude`: `anthropic>=0.40,<1.0`.
   - `vector`: `numpy>=1.24`.
+  - `local`: `numpy>=1.24`, `onnxruntime>=1.18`, `tokenizers>=0.23.3,<1`, `filelock>=0.13`.
+  - `bench`: `numpy>=1.24`, `pyarrow>=18`, `nltk>=3.9`.
   - `yaml`: `pyyaml>=6`.
-  - `dev`: `pytest>=7.0`, `pytest-asyncio>=0.21`, `ruff>=0.1`, `httpx>=0.27`.
+  - `dev`: `pytest>=7.0`, `pytest-asyncio>=0.21`, `ruff>=0.1`, `httpx>=0.27`, `filelock>=0.13`.
 - `[tool.pytest.ini_options]` SHALL include `pythonpath = ["."]` so bare `pytest` resolves repo-root packages (`tests`, `bench`).
 - Built wheels SHALL ship `mcs`, `mcs_agent` (including `static/**`), `mcs_mcp` (including `skills/**`), and `mcs_cli.py`, excluding `tests/`, `examples/`, and `bench/`.

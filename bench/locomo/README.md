@@ -132,7 +132,7 @@ python -m bench.locomo all --max-conversations 1
 ```
 
 环境变量（`.env`）：`DEEPSEEK_API_KEY`（必需）、`DEEPSEEK_MODEL`（默认 `deepseek-chat`）、
-`DEEPSEEK_BASE_URL`。`MCS_NO_SUMMARY_REGEN=1` 默认开启（省 ~2.6× LLM 调用）。
+`DEEPSEEK_BASE_URL`。
 
 断点续跑：建图按 db 文件存在跳过；评测按 qid 跳过（`results.jsonl` append 模式）。
 
@@ -168,7 +168,7 @@ bench/locomo/
 
 ## 当前原生 Graph 官方原始数据评测（2026-12）
 
-新增入口 `native_eval.py` 直接使用产品的 `Graph.ingest_documents` 与默认 `MemoryAgent`，直接复用产品检索策略。默认评测在 Agent 完成回答后使用独立短答案格式插件，避免解释与引用影响官方 F1。输入为官方 `locomo10.json`，1986 题、10 个独立对话库。使用原文的说话者、会话时间和已有 BLIP 图片描述；不会读取标准答案、证据编号、摘要或事件标注用于建图与检索。每次运行选择一个对话，按类别固定随机抽题（省略 `--count` 即该对话全量）。
+新增入口 `native_eval.py` 直接使用产品的 `Graph.ingest_documents` 与默认 `MemoryAgent`，直接复用产品检索策略。默认评测直接评估 Agent 的原始回答；设置 `--answer-format postprocess` 后才在 Agent 完成回答后使用独立短答案格式插件，避免解释与引用影响官方 F1。输入为官方 `locomo10.json`，1986 题、10 个独立对话库。使用原文的说话者、会话时间和已有 BLIP 图片描述；不会读取标准答案、证据编号、摘要或事件标注用于建图与检索。每次运行选择一个对话，按类别固定随机抽题（省略 `--count` 即该对话全量）。
 
 先确保本机向量服务可用，安装评测额外依赖：
 
@@ -186,10 +186,10 @@ python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot --
 
 ### 最终答案格式插件
 
-默认使用 `--answer-format postprocess`。在默认 Agent 完成检索和自然语言回答后，[LoCoMoAnswerFormatter](answer_format.py) 独立调用同一模型整理答案格式。插件只接收问题与原回答，不能调用图工具。原回答、格式整理后的回答、原证据追踪和格式整理 token 分别保存。产品的 Graph、Agent 和检索提示词均无需修改。使用 `--answer-format default` 可以跳过格式插件，直接评估原回答。
+可选开关 `--answer-format postprocess`（默认 `default`，直接评估原回答）。启用后在 Agent 完成检索和自然语言回答后，[LoCoMoAnswerFormatter](answer_format.py) 独立调用同一模型整理答案格式。插件只接收问题与原回答，不能调用图工具。原回答、格式整理后的回答、原证据追踪和格式整理 token 分别保存。产品的 Graph、Agent 和检索提示词均无需修改。
 
 ```powershell
-python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-plugin --sample conv-26 --count 20 --workers 8 --cap 1000000 --format-source bench/locomo/outputs/native-official-pilot
+python -m bench.locomo.native_eval bench/locomo/outputs/native-official-pilot-plugin --sample conv-26 --count 20 --workers 8 --cap 1000000 --answer-format postprocess --format-source bench/locomo/outputs/native-official-pilot
 ```
 
 此命令从已完成的原回答开展格式整理对照，不重复查询。报告的单题累计 token 包含原查询加格式整理，当前运行使用量只统计格式整理调用。`--source-run` 则验证原有建库的语料、对话、模型、分块及产品代码指纹，复制图库后重跑查询。输出目录通过操作系统锁防止两个进程同时续跑。

@@ -29,7 +29,7 @@ NAMES = {1: "multihop", 2: "temporal", 3: "open", 4: "singlehop", 5: "adv"}
 
 def rejudge(in_path: Path, out_path: Path, llm, n: int = 3, workers: int = 6) -> tuple[float, list]:
     """对 in_path 每题 judge n 次取多数，写 out_path，返回 (overall, 摇摆题)。"""
-    recs = [json.loads(l) for l in open(in_path, encoding="utf-8") if l.strip()]
+    recs = [json.loads(line) for line in open(in_path, encoding="utf-8") if line.strip()]
 
     def judge_one(r):
         votes = []
@@ -43,7 +43,7 @@ def rejudge(in_path: Path, out_path: Path, llm, n: int = 3, workers: int = 6) ->
                 )
                 votes.append(bool(c))
             except Exception:
-                votes.append(False)
+                votes.append(None)
         return r, votes
 
     results = []
@@ -55,7 +55,14 @@ def rejudge(in_path: Path, out_path: Path, llm, n: int = 3, workers: int = 6) ->
             r2 = dict(r)
             r2["judge_votes"] = votes
             r2["judge_correct_single"] = r.get("judge_correct")
-            r2["judge_correct"] = sum(votes) >= (n // 2 + 1)  # 多数票
+            # 多数票仅在有效票中计算；全失败或平票记 None（不计入错题或分母）。
+            valid = [v for v in votes if v is not None]
+            yes = sum(1 for v in valid if v)
+            no = len(valid) - yes
+            if not valid or yes == no:
+                r2["judge_correct"] = None
+            else:
+                r2["judge_correct"] = yes > no
             results.append(r2)
             done += 1
             if done % 30 == 0:
@@ -69,23 +76,30 @@ def rejudge(in_path: Path, out_path: Path, llm, n: int = 3, workers: int = 6) ->
 
     by = defaultdict(lambda: [0, 0])
     swings = []
+    unjudged = 0
     for r in results:
+        if r["judge_correct"] is None:
+            unjudged += 1
+            swings.append((r["qid"][:8], r["category"], r["judge_votes"], None))
+            continue
         by[r["category"]][1] += 1
         if r["judge_correct"]:
             by[r["category"]][0] += 1
-        if len(set(r["judge_votes"])) > 1:  # 票数非全一致 = 摇摆题
+        if len({v for v in r["judge_votes"] if v is not None}) > 1:  # 有效票非全一致 = 摇摆题
             swings.append((r["qid"][:8], r["category"], r["judge_votes"], r["judge_correct"]))
 
     tot = sum(v[0] for v in by.values())
+    denom = sum(v[1] for v in by.values())
     single_tot = sum(1 for r in results if r.get("judge_correct_single"))
+    pct = (tot / denom * 100) if denom else 0.0
     print(f"\n=== {in_path.parent.name} rejudged (n={n}) ===")
-    print(f"overall 多数票 {tot}/{len(results)} = {tot/len(results)*100:.1f}%"
+    print(f"overall 多数票 {tot}/{denom} = {pct:.1f}% (未决/全失败 {unjudged})"
           f"  | 原单次 {single_tot}/{len(results)} = {single_tot/len(results)*100:.1f}%")
     for c in sorted(by):
         cor, t = by[c]
         print(f"  cat{c} {NAMES[c]:10s}: {cor}/{t} = {cor/t*100:.1f}%")
-    print(f"摇摆题（{n}票非一致）: {len(swings)}/{len(results)}")
-    return tot / len(results), swings
+    print(f"摇摆题（{n}票非一致或未决）: {len(swings)}/{len(results)}")
+    return (tot / denom if denom else 0.0), swings
 
 
 def main() -> None:

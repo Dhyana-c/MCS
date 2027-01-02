@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 from mcs.core.builder import MCSBuilder
 from mcs.core.mcs import MCS
@@ -108,8 +108,9 @@ def create_mcs(
         config.plugin_configs.setdefault(name, {}).update(values)
     # Preserve the old factory's rejection of unknown keyword configuration rather
     # than silently dropping it during the Graph translation.
+    field_names = {f.name for f in fields(MCSConfig)}
     for name, value in kwargs.items():
-        if not hasattr(config, name):
+        if name not in field_names:
             raise TypeError(f"Unknown MCS configuration: {name}")
         setattr(config, name, value)
     return Phase1Builder(config, budget=budget).build()

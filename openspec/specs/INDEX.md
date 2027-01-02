@@ -1,6 +1,6 @@
 # OpenSpec Authoritative Specifications Index
 
-> All specifications under `openspec/specs/` match the current unified single-`Graph` `main` branch (`mcs-core` package version `0.2.1`, including post-`0.2.1` capacity/partitioning, full MultiHop-RAG `V3` evaluation, and experimental keyless host-native MCP). Retired plugin-era specifications live in [`openspec/archive/legacy-specs/`](../archive/legacy-specs/) for historical reference only.
+> All specifications under `openspec/specs/` match the current unified single-`Graph` `main` branch (`mcs-core` package version `0.3.0`, including capacity/partitioning, full MultiHop-RAG `V3` evaluation, and experimental keyless host-native MCP). Retired plugin-era specifications live in [`openspec/archive/legacy-specs/`](../archive/legacy-specs/) for historical reference only.
 
 ## Source-of-Truth Hierarchy
 

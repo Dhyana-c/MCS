@@ -33,7 +33,7 @@ bench/
 ├── multihop_rag/           # MultiHop-RAG 检索评测
 │   ├── config/             # 配置文件
 │   ├── data/               # 数据文件（不提交）
-│   ├── scripts/            # 启动脚本（无命令行参数，配置硬编码或从配置文件读取）
+│   ├── scripts/            # 启动脚本（多数无命令行参数；agent_build.py / agent_eval.py 等带冒烟/放量参数）
 │   ├── reports/            # 测试报告
 │   └── README.md           # 评测详细说明
 ├── golden_cage/            # 《黄金笼》纯 agent 评测（结构同 multihop_rag）
@@ -57,8 +57,8 @@ bench/
 
 关键特性：
 - **相关性重排默认开**（recall@10 从 ~0.16 → ~0.73）
-- **关键词召回是检索主力**（AliasEntry），分层种子图导航目前边际贡献有限
-- 支持 `--whole-doc`（整篇摄入）和 `--no-rerank`（关闭重排做对照）
+- **关键词召回是检索主力**（原生 `Graph.search` 的 BM25 关键词排序），分层种子图导航目前边际贡献有限
+- 当前入口为 `python -m bench.multihop_rag.full_eval`，开关见 [multihop_rag/README.md](multihop_rag/README.md)
 
 ### [LoCoMo 对话记忆](locomo/README.md)
 
@@ -80,6 +80,6 @@ bench/
 ## 启动脚本规范
 
 每个脚本：
-- 无需命令行参数，配置硬编码或从配置文件读取
+- 尽量无需命令行参数（`agent_build.py --limit`、`agent_eval.py` 等冒烟/放量脚本除外），配置硬编码或从配置文件读取
 - 文件名清晰表达用途
 - 输出目录、db 路径等固定在脚本中

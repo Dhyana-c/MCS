@@ -243,6 +243,7 @@ def test_openai_client_built_once(monkeypatch):
         "api_key": "k",
         "base_url": "http://x",
         "timeout": DEFAULT_TIMEOUT_SECONDS,
+        "max_retries": 0,
     }
 
 
@@ -271,4 +272,5 @@ def test_anthropic_client_built_once_auth_token_preferred(monkeypatch):
         "auth_token": "bt",
         "base_url": None,
         "timeout": DEFAULT_TIMEOUT_SECONDS,
+        "max_retries": 0,
     }  # auth_token 优先于 api_key
