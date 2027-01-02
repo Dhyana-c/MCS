@@ -12,7 +12,7 @@
   - **BEAM 100K / 500K（55 组对话 / 1,100 题）**：`79.62%`（`72,349` tok/题）→ `77.89%`（`70,530` tok/题，5× 长度下用量降 `2.5%`）。
 
 ```bash
-python -m pip install "mcs-core[agent]==0.3.0"
+python -m pip install "mcs-core[agent]==0.3.3"
 mcs serve --demo --lang zh
 # 打开 http://127.0.0.1:8000（零密钥离线体验图谱、原文来源与执行轨迹）
 ```
@@ -40,7 +40,7 @@ mcs install-host --host claude   # 或 --host codex
 | **BEAM 500K** | 35 会话 / `700` 题 | 主分 `77.89%`（`ordering` 辅助 `8.54%`，矛盾消解 `82.86%`，总结 `70.80%`） | `70,530`（较 100K `-2.5%`） | [报告](bench/beam/reports/beam-100k-500k-20261229.md) |
 
 - **口径说明与边界**：语义裁判与回答模型同属 `DeepSeek-V4.1-Flash-1017`（存在同源偏置风险）；动态回读片段（单次上限 `4,000` 字符，可跨块边界）与固定切块粒度不完全等价；`BEAM 1M / 10M` 尚未完成全量评测。
-- 历史归档与分析：[V3 全量报告](bench/multihop_rag/reports/full_v3_20261220.md) · [图重建报告](bench/multihop_rag/reports/rebuild609_20261220.md) · [压缩与容量压测](bench/stress/report_20261220.md) · [工具影响分析](bench/reports/tool-impact-v030.md) · [模块贡献归因](bench/reports/component-attribution-20261229.md) · [技术长文稿](docs/launch-article-zh.md)。
+- 历史归档与分析：[V3 全量报告](bench/multihop_rag/reports/full_v3_20261220.md) · [图重建报告](bench/multihop_rag/reports/rebuild609_20261220.md) · [压缩与容量压测](bench/stress/report_20261220.md) · [工具影响分析](bench/reports/tool-impact-v030.md) · [模块贡献归因](bench/reports/component-attribution-20261229.md) · [v0.3.0 技术长文存档](docs/launch-article-zh.md)。
 
 ## 核心架构
 
@@ -78,7 +78,7 @@ flowchart LR
 
 ```bash
 # PyPI（已验证离线演示与核心功能）
-python -m pip install "mcs-core[agent]==0.3.0"
+python -m pip install "mcs-core[agent]==0.3.3"
 
 # 或源码安装
 git clone https://github.com/Dhyana-c/MCS.git
@@ -198,6 +198,13 @@ mcs install-host --host claude --tools full   # 暴露全部原生只读工具
 | 多 `universe` / 跨 `universe` | 未实现 | 项目隔离靠独立 `--db` 文件，共享工具已隐藏并拒绝相关参数 |
 
 详见 [已知问题](docs/known-issues.md)。
+
+## 如何参与
+
+欢迎提交 Issue、文档改进、宿主真机验收反馈（Claude Code / Codex）或小而聚焦的 PR：
+
+- 从 [`good first issue`](https://github.com/Dhyana-c/MCS/labels/good%20first%20issue) 或 [路线图](ROADMAP.md) 挑选方向；
+- 开发环境与最小验证命令见 [CONTRIBUTING.md](CONTRIBUTING.md)（含中文速查）。
 
 ## 相关产品与文档
 

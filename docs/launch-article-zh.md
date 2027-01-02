@@ -1,5 +1,7 @@
 # 不靠百万上下文：如何让 Agent 在 50K 窗口里持续探索长期记忆
 
+> **存档说明**：本文写于 `v0.3.0` 发布阶段（`mcs-core==0.3.0`），不包含 `0.3.3` 新增的 `mcs-hook` 会话 hooks、`core/full` 工具分档和 `Memory.open` 零 LLM 读写。最新用法请看仓库首页 [README.zh-CN.md](../README.zh-CN.md) 与 [MCP 文档](mcp-server.md)。
+
 > **MCS（Maximum-Context Subgraph）** 是一个开源的 Python 长期记忆引擎，MIT 协议发布（PyPI `mcs-core==0.3.0`）。本文按最直白的顺序讲清楚五件事：**当前痛点、核心原理、具体怎么做、做到了什么地步，以及怎么体验。**
 
 ---

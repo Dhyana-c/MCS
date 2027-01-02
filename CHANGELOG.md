@@ -2,7 +2,7 @@
 
 > 所有归档 change 的按时间倒序索引。每个条目链接到对应的 `openspec/changes/archive/` 目录。
 
-## Unreleased
+## 0.3.3 — 2027-01-02
 
 ### Added
 - **Session hooks for Claude Code / Codex**: `mcs install-host` now also writes zero-LLM hooks (`mcs-hook`, a new console script). `SessionStart` injects a short briefing of the project memory, `Stop` saves the assistant's final text of each turn as a dated raw note (at least 40 characters, common credential shapes redacted), and `--recall` adds a `UserPromptSubmit` hook that injects the notes related to the prompt. Captured notes are filed under their host session (document `session:<id>`, one chunk per turn), so a resumed or compacted session sees its own earlier notes first in the briefing and `Memory.recall(session=...)` can filter by session. Claude Code hooks go to `.claude/settings.local.json`, Codex hooks to `.codex/hooks.json`; `--no-capture` keeps only the briefing and `--no-hooks` installs none. Hooks fail open (any error exits 0 silently), read-only events never create a database, reinstalling is idempotent and uninstalling removes only MCS handlers. No model, key or vector service is involved.

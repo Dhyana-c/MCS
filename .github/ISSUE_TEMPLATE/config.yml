@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Roadmap & Priorities
+    url: https://github.com/Dhyana-c/MCS/blob/main/ROADMAP.md
+    about: See shipped capabilities and open priorities before proposing large changes.
+  - name: Security Policy
+    url: https://github.com/Dhyana-c/MCS/blob/main/SECURITY.md
+    about: How to report security issues responsibly.

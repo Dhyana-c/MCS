@@ -9,7 +9,7 @@ Alice was on loan to Marketing while her official position stayed in R&D. Can yo
 **Try the demo without an API key.** Run these commands in a Python 3.10+ virtual environment and open [the local demo](http://127.0.0.1:8000).
 
 ~~~bash
-python -m pip install "mcs-core[agent]==0.3.0"
+python -m pip install "mcs-core[agent]==0.3.3"
 mcs serve --demo
 ~~~
 
@@ -200,6 +200,10 @@ All frozen runs use `mcs-core==0.3.0` (`DeepSeek-V4.1-Flash-1017`, local `BGE-M3
 | **BEAM 500K** | 35 convs / `700Q` | `77.89%` rubric avg (`ordering` aux `8.54%`, `contradiction 82.86%`, `summarization 70.80%`) | `70,530` (`-2.5%` vs 100K) | [report](bench/beam/reports/beam-100k-500k-20261229.en.md) |
 
 Caveats: semantic judges use `DeepSeek-V4.1-Flash-1017` (same model family as the answerer), dynamic readback excerpts (up to 4,000 chars) are not strictly identical in granularity to fixed chunks, and `BEAM 1M/10M` are not yet completed. Earlier `V3` (`full_v3_20261220.md`, `Hits@10 94.81% / 87,115 tok`) and stress reports ([report_20261220.md](bench/stress/report_20261220.md)) remain archived for comparison.
+
+## How to Contribute
+
+Start with [CONTRIBUTING.md](CONTRIBUTING.md) and [ROADMAP.md](ROADMAP.md). New contributors can browse [`good first issue`](https://github.com/Dhyana-c/MCS/labels/good%20first%20issue) or open an issue for bugs, host-integration feedback (Claude Code / Codex), or documentation fixes.
 
 ## Related Product & Documentation
 
