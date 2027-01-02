@@ -2,6 +2,27 @@
 
 > 所有归档 change 的按时间倒序索引。每个条目链接到对应的 `openspec/changes/archive/` 目录。
 
+## Unreleased
+
+### Added
+- **Session hooks for Claude Code / Codex**: `mcs install-host` now also writes zero-LLM hooks (`mcs-hook`, a new console script). `SessionStart` injects a short briefing of the project memory, `Stop` saves the assistant's final text of each turn as a dated raw note (at least 40 characters, common credential shapes redacted), and `--recall` adds a `UserPromptSubmit` hook that injects the notes related to the prompt. Captured notes are filed under their host session (document `session:<id>`, one chunk per turn), so a resumed or compacted session sees its own earlier notes first in the briefing and `Memory.recall(session=...)` can filter by session. Claude Code hooks go to `.claude/settings.local.json`, Codex hooks to `.codex/hooks.json`; `--no-capture` keeps only the briefing and `--no-hooks` installs none. Hooks fail open (any error exits 0 silently), read-only events never create a database, reinstalling is idempotent and uninstalling removes only MCS handlers. No model, key or vector service is involved.
+- **Model-free `Memory` helpers**: `Memory.open(db)` opens a local memory whose `capture`, `retrieve` and `recall` never call an LLM (the primitives the hooks use); every `Memory` gains these three methods, and `query_result()` returns an `AgentAnswer` carrying the reply, termination, cited IDs and token cost (`mcs_agent.ask` does the same for any `MemoryAgent`). `mcs install-host` now warns when the `mcp` / `yaml` packages are missing or Codex hooks are disabled.
+
+### Changed
+- **Vectors documented as optional**: the quick-start build commands no longer carry `--vectors`. A regression test pins that the kernel, hooks and MCP server import and build without `numpy` or an embedding service, and that an unreachable vector service never blocks a write.
+- **Host-native MCP tool tiers**: `mcs-mcp --host-native` defaults to the new `core` tier (`search`, `read_source`, `restore`); `--tools full` restores every native read tool (`associate`, `reason`, `timeline`, `events_for`, `recall`), and `learn` / `revise` keep following their flags. Existing host configs without `--tools` therefore switch to `core` on upgrade; add `--tools full` to keep the previous set. `mcs install-host --tools full` writes the flag into the generated config (the default tier stays implicit so earlier configs still match on reinstall/uninstall). Rationale: in the frozen evaluations `search` and `read_source` carry more than 90% of tool calls and nearly all adopted evidence, while every exposed schema costs host tokens each turn.
+- **Structured `search` state in host-native mode**: `search` responses carry `state` = `found` / `none` / `empty_graph`, so a host can tell "nothing ingested yet" from "no match" without re-querying; a hidden tool now reports that it is not exposed by the server's tool set instead of "unknown tool".
+
+### Documentation
+- Root `llms.txt` and a zero-cost onboarding path at the top of both READMEs (`pip install "mcs-core[mcp]"` → `mcs install-host`, no model key, vector service or config file). `docs/mcp-server.md` documents the session hooks, their flags and limits; `docs/python-sdk.md` and `docs/api-reference.md` cover the model-free `Memory` helpers and `AgentAnswer`; the bundled `mcs-memory` Skill explains the `[mcs-memory]` context block and `session:<id>` document tags.
+- `docs/getting-started.md` builds and queries without `--vectors`; vectors are presented as an opt-in with their prerequisites.
+
+### Known limitations
+- **No per-note delete or retract.** The kernel has no deletion API and was not changed: a note captured by the hooks can only be removed by deleting the whole project database (path shown by `mcs install-host`), or by installing with `--no-capture`. Automatic capture is on by default; `mcs install-host --no-capture` keeps only the session briefing.
+- **Captured notes stay raw.** Nothing extracts entities or facts from them later; they are searchable by keyword and readable verbatim.
+- **Host-native MCP, the `core` tier and the session hooks are still Preview.** They pass unit tests, real stdio subprocess round-trips and real-process hook runs; live interactive Claude Code / Codex acceptance has not been done yet. Codex project hooks must be trusted with `/hooks` before they run.
+- Memory is isolated per project by database file (`~/.mcs/projects/<hash>/memory.db`); sessions are tagged, but there is no multi-user or namespace scope.
+
 ## 0.3.2 — 2027-01-02
 
 Reliability, bug-fix, and default-safety release on `main` after tag `V0.3.0`. Frozen full benchmark tables continue to refer to `v0.3.0`; `0.3.2` was verified with targeted `BEAM` (`100K` 400Q + 120Q single-factor ablation, `500K/1M` 80Q), `LoCoMo` 100Q, and `MultiHop-RAG` 200Q checks.

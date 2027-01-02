@@ -1330,6 +1330,7 @@ class Graph:
         offset=0,
         order=None,
         doc=None,
+        exact_doc=False,
         speaker=None,
         query=None,
         view="chunks",
@@ -1368,8 +1369,12 @@ class Graph:
         params = [universe]
         if doc is not None and str(doc).strip():
             dval = str(doc).strip()
-            clauses.append("(doc=? OR doc LIKE ?)")
-            params.extend([dval, f"%{dval}%"])
+            if exact_doc:
+                clauses.append("doc=?")
+                params.append(dval)
+            else:
+                clauses.append("(doc=? OR doc LIKE ?)")
+                params.extend([dval, f"%{dval}%"])
         sql_dir = "ASC" if direction == "asc" else "DESC"
         rows = self.store.rows(
             f"SELECT id,recorded,body,doc FROM documents WHERE {' AND '.join(clauses)} "
@@ -1385,7 +1390,8 @@ class Graph:
         for source_id, recorded, body, _doc in shown:
             tag = format_frame_tag(frames.get(source_id))
             prefix = f"{tag} " if tag else ""
-            lines.append(f"[id:{source_id}] {recorded} {prefix}{body[:300]}")
+            preview = re.sub(r"[\r\n]+", " ", body[:300])
+            lines.append(f"[id:{source_id}] {recorded} {prefix}{preview}")
             provenance.record_preview(source_id, body[:300])
         return page(lines + ([""] if len(rows) > limit else []), offset, limit)
 

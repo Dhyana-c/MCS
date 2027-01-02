@@ -1,0 +1,58 @@
+# MCS
+
+> MCS (Maximum-Context Subgraph) is an LLM-native memory engine: entities, facts, immutable events and verbatim source coordinates stored in one SQLite graph, explored by a bounded ReAct loop that reads original text before citing it. Python 3.10+, MIT, package `mcs-core`.
+
+## Start without an API key, a model or a vector service
+
+```bash
+# Offline demo with a scripted story (Web UI at http://127.0.0.1:8000)
+python -m pip install "mcs-core[agent]"
+mcs serve --demo            # add --lang zh for the Chinese sample
+
+# Give Claude Code or Codex a project memory: read-only search/read_source tools + session hooks
+python -m pip install "mcs-core[mcp]"
+mcs install-host --host claude   # or --host codex; --dry-run previews; --uninstall removes only MCS entries
+```
+
+`mcs install-host` writes no keys and needs no config file. Its hooks are zero-LLM: `SessionStart` injects a short briefing of the project memory, `Stop` saves each final answer as a dated local note (secrets masked, filed under its host session, so a resumed or compacted session sees its own notes first). Flags: `--no-capture`, `--no-hooks`, `--recall` (inject notes related to each prompt), `--tools full` (expose `associate` / `reason` / `timeline` / `events_for` / `recall` in addition to the default `search` / `read_source` / `restore`).
+
+## Python
+
+```python
+from mcs_agent import Memory
+
+# With a model (MCS_PROVIDER / MCS_MODEL / key, or llm=...): import documents and ask
+with Memory.from_env("memory.db") as memory:
+    memory.ingest("./documents", workers=8, resolve_workers=4)
+    answer = memory.query_result("Which retry policy did we decide, and where is it written?")
+    print(answer.text, answer.used_refs, answer.total_tokens)
+
+# Without a model: capture, retrieve and recall never call an LLM
+with Memory.open("memory.db") as memory:
+    memory.capture("Decision: three retries with exponential backoff, effective 2027-01-02.")
+    print(memory.retrieve("retry policy"), memory.recall(3))
+```
+
+`Memory.query_result` / `mcs_agent.ask(agent, question)` return an `AgentAnswer` (`text`, `termination`, `used_refs`, `llm_calls`, `total_tokens`, `latency_ms`, `trace`). Kernel access is `memory.graph` (`search`, `read_source`, `recall`, `timeline`, `revisions`).
+
+## Vectors are optional
+
+The core package depends only on `openai`, `jieba`, `ujson` and `tiktoken`. Every default command and builder searches by keyword (BM25); vectors need an explicit opt-in (`--vectors`, `--embedding local|http`, `MCS_EMBEDDING`) plus the `vector` or `local` extra. An enabled but unreachable embedding service never blocks a build.
+
+## Documentation
+
+- [README](README.md): overview, five-minute quickstart, frozen evaluation numbers ([简体中文](README.zh-CN.md))
+- [Getting started](docs/getting-started.md): install, offline demo, CLI build and query
+- [Python SDK](docs/python-sdk.md): `Memory` facade, model-free capture and retrieval
+- [API reference](docs/api-reference.md): public signatures of `Graph`, `create_agent`, `Memory`, MCP
+- [MCP Server](docs/mcp-server.md): host-native keyless mode, tool tiers, session hooks, `mcs install-host`
+- [Configuration](docs/configuration.md): YAML and environment variables
+- [Graph model and ingestion](docs/graph.md) · [Retrieval and context](docs/retrieval.md) · [Provenance and revisions](docs/provenance.md)
+- [Docs index](docs/INDEX.md) · [Changelog](CHANGELOG.md) · [Known issues](docs/known-issues.md)
+
+## Optional
+
+- [Benchmarks](bench/README.md): MultiHop-RAG, LoCoMo and BEAM harnesses used for the published numbers
+- [Migration](docs/migration.md): rebuilding legacy plugin databases read-only
+- [System design](docs/system-design.md), [architecture](docs/architecture.md), [memory layers](docs/memory-layers.md)
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md)

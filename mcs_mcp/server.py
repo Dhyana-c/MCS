@@ -13,6 +13,9 @@
 - **shutdown**：进程退出调 ``agent.memory.shutdown()``，幂等关闭原生 Store。
 - **mcp 惰性 import**：``mcp`` 包仅在 ``build_fastmcp`` / ``main`` 内按需 import，缺失时报
   ``pip install mcs-core[mcp]``。``import mcs_mcp.server`` 在 mcp 未装时仍可导入（核心库不受影响）。
+- **宿主工具分档**：``--tools core``（默认）只暴露 ``search`` / ``read_source`` / ``restore``——冻结评测
+  里九成以上调用和几乎全部被采用的证据都来自前两者，``restore`` 是超限分组后的续读伴生；
+  ``--tools full`` 暴露全部原生只读工具。``learn`` / ``revise`` 不受档位影响，仍由各自 flag 决定。
 
 工具处理函数（``MCPServer.run_query`` / ``run_ingest``）不依赖 mcp SDK，可独立单测
 （注入脚本化 agent）；结果来自 ``agent.chat`` / ``agent.memory.learn``。
@@ -39,10 +42,19 @@ from mcs_agent.builder import create_agent
 from mcs_agent.host_session import DEFAULT_MAX_OUTPUT_BYTES, HostSessionManager
 from mcs_agent.llms import AGENT_LLM_REGISTRY
 from mcs_agent.loop import MemoryAgent
+from mcs_agent.tools import ToolsetConfig
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["MCPServer", "HostNativeMCPServer", "main"]
+__all__ = ["HOST_TOOL_TIERS", "MCPServer", "HostNativeMCPServer", "main"]
+
+# Host-native tool tiers: names to expose, or ``None`` for every native tool.
+# ``learn`` / ``revise`` are appended by their flags and are not listed here.
+HOST_TOOL_TIERS: dict[str, tuple[str, ...] | None] = {
+    "core": ("search", "read_source", "restore"),
+    "full": None,
+}
+DEFAULT_HOST_TOOLS = "core"
 
 
 class _McpConfigError(Exception):
@@ -89,6 +101,15 @@ def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
         "--allow-revise",
         action="store_true",
         help="enable pending revise proposal tool (host-native mode only; no self-approval)",
+    )
+    parser.add_argument(
+        "--tools",
+        choices=tuple(HOST_TOOL_TIERS),
+        default=DEFAULT_HOST_TOOLS,
+        help=(
+            "host-native tool tier: 'core' exposes search/read_source/restore (default), "
+            "'full' exposes every native read tool (host-native mode only)"
+        ),
     )
     parser.add_argument(
         "--no-learn",
@@ -328,7 +349,10 @@ def build_fastmcp(server: MCPServer) -> Any:
 
 
 class HostNativeMCPServer:
-    """Keyless stdio host-native server exposing the shared native Graph tool contract."""
+    """Keyless stdio host-native server exposing the shared native Graph tool contract.
+
+    ``tools`` selects a :data:`HOST_TOOL_TIERS` entry; ``learn`` / ``revise`` follow their own flags.
+    """
 
     def __init__(
         self,
@@ -336,14 +360,22 @@ class HostNativeMCPServer:
         *,
         allow_learn: bool = False,
         allow_revise: bool = False,
+        tools: str = DEFAULT_HOST_TOOLS,
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         max_tasks: int = 64,
         idle_ttl_seconds: int = 1800,
     ) -> None:
+        if tools not in HOST_TOOL_TIERS:
+            raise ValueError(f"unknown host tool tier {tools!r}; choose from {sorted(HOST_TOOL_TIERS)}")
         self.db_path = db_path
         self.allow_learn = bool(allow_learn)
         self.allow_revise = bool(allow_revise)
+        self.tools = tools
         self.readonly = not (self.allow_learn or self.allow_revise)
+        names = HOST_TOOL_TIERS[tools]
+        if names is not None and (self.allow_learn or self.allow_revise):
+            names = (*names, *(["learn"] if self.allow_learn else []), *(["revise"] if self.allow_revise else []))
+        toolset = ToolsetConfig(enabled=list(names)) if names is not None else None
         self.graph = Graph(
             db_path,
             embedding=configured_embedding(),
@@ -360,6 +392,7 @@ class HostNativeMCPServer:
             self.graph,
             allow_learn=self.allow_learn,
             allow_revise=self.allow_revise,
+            tools=toolset,
             max_output_bytes=max_output_bytes,
             max_tasks=max_tasks,
             idle_ttl_seconds=idle_ttl_seconds,
@@ -501,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.db,
                 allow_learn=args.allow_learn,
                 allow_revise=args.allow_revise,
+                tools=args.tools,
                 max_output_bytes=(
                     DEFAULT_MAX_OUTPUT_BYTES
                     if args.max_output_bytes is None
@@ -536,12 +570,13 @@ def main(argv: list[str] | None = None) -> int:
         args.db
         or args.allow_learn
         or args.allow_revise
+        or args.tools != DEFAULT_HOST_TOOLS
         or args.max_output_bytes is not None
         or args.max_tasks is not None
         or args.task_ttl is not None
     ):
         sys.stderr.write(
-            "error: --db, --allow-learn, --allow-revise, --max-output-bytes, "
+            "error: --db, --allow-learn, --allow-revise, --tools, --max-output-bytes, "
             "--max-tasks and --task-ttl require --host-native.\n"
         )
         return 2

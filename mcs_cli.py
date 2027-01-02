@@ -187,6 +187,29 @@ def _run_install_host(argv: list[str]) -> int:
     parser.add_argument(
         "--allow-revise", action="store_true", help="Enable pending revise proposal tool."
     )
+    from mcs_mcp.server import HOST_TOOL_TIERS  # Local import keeps `mcs` CLI startup light.
+
+    parser.add_argument(
+        "--tools",
+        choices=tuple(HOST_TOOL_TIERS),
+        default="core",
+        help="Host-native tool tier written into the MCP config (default core: search/read_source/restore).",
+    )
+    parser.add_argument(
+        "--no-hooks",
+        action="store_true",
+        help="Skip the session hooks (session briefing and automatic note capture).",
+    )
+    parser.add_argument(
+        "--no-capture",
+        action="store_true",
+        help="Install the hooks without storing the assistant's final text at each stop.",
+    )
+    parser.add_argument(
+        "--recall",
+        action="store_true",
+        help="Also inject notes related to each prompt before the model answers.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Preview changes without writing.")
     parser.add_argument("--uninstall", action="store_true", help="Remove matching MCS config/Skill.")
     args = parser.parse_args(argv)
@@ -197,6 +220,10 @@ def _run_install_host(argv: list[str]) -> int:
             db_path=args.db,
             allow_learn=args.allow_learn,
             allow_revise=args.allow_revise,
+            tools=args.tools,
+            hooks=not args.no_hooks,
+            capture=not args.no_capture,
+            recall=args.recall,
             dry_run=args.dry_run,
             uninstall=args.uninstall,
         )
@@ -205,6 +232,7 @@ def _run_install_host(argv: list[str]) -> int:
         return 1
     prefix = "[dry-run] " if report["dry_run"] else ""
     print(f"{prefix}host={report['host']} db={report['db']}")
+    print(f"{prefix}hooks={','.join(report['hooks']) or 'off'}")
     for act in report["actions"]:
         print(f"  - {act}")
     for warn in report["warnings"]:
@@ -223,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
             "  mcs doctor [--live]           Verify environment, config, and database\n"
             "  mcs models list|pull bge-m3   Manage local embedding weights\n"
             "  mcs revisions <action>        Inspect, approve, reject, or undo proposals\n"
-            "  mcs install-host              Configure Claude Code / Codex MCP and Skill\n"
+            "  mcs install-host              Configure Claude Code / Codex MCP, hooks and Skill\n"
             "  mcs ingest <path>             Ingest a file or directory into a Graph DB\n"
             '  mcs query "<question>"        Ask a question using the ReAct memory agent\n'
             "  mcs evaluate <jsonl>          Run small smoke evaluation JSONL\n"

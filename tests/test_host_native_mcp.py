@@ -15,6 +15,7 @@ import pytest
 from mcs.core.graph import Graph
 from mcs.core.request_budget import RequestBudget
 from mcs_agent.host_session import HostSessionManager
+from mcs_agent.tools import ToolsetConfig
 from mcs_mcp.server import HostNativeMCPServer, build_host_native_fastmcp, main
 from tests.graph_helpers import company
 
@@ -168,12 +169,98 @@ def test_main_host_native_cli_validation(tmp_path: Path):
     assert main(["--host-native", "--db", str(tmp_path / "a.db"), "--config", "x.yaml"]) == 2
     assert main(["--host-native", "--db", str(tmp_path / "missing.db")]) == 1
     assert not (tmp_path / "missing.db").exists()
+    with pytest.raises(SystemExit) as exc:
+        main(["--host-native", "--db", str(tmp_path / "a.db"), "--tools", "huge"])
+    assert exc.value.code == 2
+
+
+def test_host_tool_tiers_default_to_core(tmp_path: Path):
+    db = tmp_path / "tier.db"
+    _build_sample_db(db, count=2)
+
+    core = HostNativeMCPServer(str(db))
+    try:
+        assert set(core.tool_specs) == {"search", "read_source", "restore"}
+        hidden = core.call_tool("associate", {"seed_id": "E1"})
+        assert hidden["status"] == "error" and "not exposed" in hidden["error"]
+        unknown = core.call_tool("nosuch", {})
+        assert unknown["status"] == "error" and unknown["error"].endswith("unknown tool: nosuch")
+    finally:
+        core.shutdown()
+
+    # Write tools follow their own flags and are not hidden by the core tier.
+    writer = HostNativeMCPServer(str(db), tools="core", allow_learn=True, allow_revise=True)
+    try:
+        assert set(writer.tool_specs) == {"search", "read_source", "restore", "learn", "revise"}
+    finally:
+        writer.shutdown()
+
+    full = HostNativeMCPServer(str(db), tools="full")
+    try:
+        assert set(full.tool_specs) == {
+            "search",
+            "associate",
+            "reason",
+            "timeline",
+            "recall",
+            "read_source",
+            "events_for",
+            "restore",
+        }
+    finally:
+        full.shutdown()
+
+    with pytest.raises(ValueError, match="tool tier"):
+        HostNativeMCPServer(str(db), tools="huge")
+
+
+def test_host_session_toolset_filter_fails_fast_on_unknown_names(tmp_path: Path):
+    db = tmp_path / "names.db"
+    _build_sample_db(db, count=1)
+    g = Graph(db, llm=None, readonly=True, budget=RequestBudget(strict=False))
+    try:
+        with pytest.raises(ValueError, match="unknown host tool"):
+            HostSessionManager(g, tools=ToolsetConfig(enabled=["search", "serach"]))
+
+        # No filter keeps every tool for existing callers; restore always accompanies reads.
+        assert "associate" in HostSessionManager(g).tool_specs
+        assert set(HostSessionManager(g, tools=ToolsetConfig(enabled=["search"])).tool_specs) == {
+            "search",
+            "restore",
+        }
+    finally:
+        g.shutdown()
+
+
+def test_search_reports_found_none_and_empty_graph(tmp_path: Path):
+    empty = tmp_path / "empty.db"
+    Graph(empty, llm=None, budget=RequestBudget(strict=False)).shutdown()
+    g = Graph(empty, llm=None, readonly=True, budget=RequestBudget(strict=False))
+    try:
+        miss = HostSessionManager(g).call_tool("search", {"query": "anything"})
+        assert miss["status"] == "ok"
+        assert miss["state"] == "empty_graph" and "no documents" in miss["note"]
+    finally:
+        g.shutdown()
+
+    db = tmp_path / "seeded.db"
+    _build_sample_db(db, count=3)
+    g = Graph(db, llm=None, readonly=True, budget=RequestBudget(strict=False))
+    try:
+        mgr = HostSessionManager(g)
+        hit = mgr.call_tool("search", {"query": "公司"})
+        assert hit["status"] == "ok" and hit["state"] == "found" and "note" not in hit
+        miss = mgr.call_tool("search", {"query": "zzqxv-nothing-matches"})
+        assert miss["status"] == "ok"
+        assert miss["state"] == "none" and "No records matched" in miss["note"]
+    finally:
+        g.shutdown()
 
 
 async def test_fastmcp_preserves_exact_shared_schema(tmp_path: Path):
     db = tmp_path / "schema.db"
     center, _ = _build_sample_db(db, count=2)
-    server = HostNativeMCPServer(str(db))
+    server = HostNativeMCPServer(str(db), tools="full")
     try:
         mcp_server = build_host_native_fastmcp(server)
         tools = {t.name: t for t in await mcp_server.list_tools()}
@@ -203,7 +290,7 @@ async def test_real_stdio_roundtrip_without_keys(tmp_path: Path):
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
     db = tmp_path / "stdio.db"
-    center, source_id = _build_sample_db(db, count=3)
+    _, source_id = _build_sample_db(db, count=3)
     env = {
         k: v
         for k, v in os.environ.items()
@@ -225,11 +312,12 @@ async def test_real_stdio_roundtrip_without_keys(tmp_path: Path):
             await session.initialize()
             listed = await session.list_tools()
             names = {t.name for t in listed.tools}
-            assert "search" in names and "learn" not in names and "revise" not in names
+            # Default tier: core read tools only, no write tools without flags.
+            assert names == {"search", "read_source", "restore"}
 
             res1 = await session.call_tool("search", {"query": "公司"})
             p1 = json.loads(res1.content[0].text)
-            assert p1["status"] == "ok" and p1["task_id"]
+            assert p1["status"] == "ok" and p1["task_id"] and p1["state"] == "found"
 
             res2 = await session.call_tool(
                 "read_source",
@@ -244,10 +332,10 @@ async def test_real_stdio_roundtrip_without_keys(tmp_path: Path):
             p3 = json.loads(res3.content[0].text)
             assert p3["status"] == "ok" and "公司甲" in p3["content"]
 
-            res4 = await session.call_tool("associate", {"seed_id": center})
+            # A search without task_id opens a fresh task; p2's ref stays foreign to it.
+            res4 = await session.call_tool("search", {"query": "员工"})
             p4 = json.loads(res4.content[0].text)
             assert p4["status"] == "ok" and p4["task_id"] != p1["task_id"]
-            # Cannot cross-reference p2's ref from p4's task.
             res5 = await session.call_tool(
                 "restore", {"task_id": p4["task_id"], "ref": p2["ref"], "offset": 0}
             )

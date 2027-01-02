@@ -15,16 +15,20 @@ from typing import Any
 from mcs_agent.attention import Attention, terms
 from mcs_agent.focus import QueryState
 from mcs_agent.graph_tools import (
+    DEFAULT_NATIVE_READ_TOOLS,
     HOST_FOCUS_DESCRIPTIONS,
     HOST_PARAM_DESCRIPTIONS,
     build_native_tools,
     enforce_tool_permission,
     validate_tool_args,
 )
+from mcs_agent.tools import ToolsetConfig
 from mcs_agent.trace import ToolCallTrace
 
 DEFAULT_MAX_OUTPUT_BYTES = 16000
 MIN_OUTPUT_BYTES = 1024
+# Every name ``build_native_tools`` can ever expose; used to tell a hidden tool from an unknown one.
+KNOWN_HOST_TOOLS: frozenset[str] = frozenset({*DEFAULT_NATIVE_READ_TOOLS, "restore", "learn", "revise"})
 
 
 def _json_bytes(payload: dict[str, Any]) -> int:
@@ -90,6 +94,7 @@ class HostSessionManager:
         *,
         allow_learn: bool = False,
         allow_revise: bool = False,
+        tools: ToolsetConfig | None = None,
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         max_tasks: int = 64,
         idle_ttl_seconds: int = 1800,
@@ -102,6 +107,11 @@ class HostSessionManager:
             raise ValueError("max_tasks must be >= 1")
         if idle_ttl_seconds < 1:
             raise ValueError("idle_ttl_seconds must be >= 1")
+        if tools is not None and tools.enabled is not None:
+            # Fail fast on a typo instead of silently exposing a smaller tool set.
+            unknown = [n for n in tools.enabled if n not in KNOWN_HOST_TOOLS]
+            if unknown:
+                raise ValueError(f"unknown host tool(s): {', '.join(unknown)}")
 
         self.graph = graph
         self.allow_learn = bool(allow_learn)
@@ -117,6 +127,7 @@ class HostSessionManager:
         specs, schemas, dispatch = build_native_tools(
             allow_learn=self.allow_learn,
             allow_revise=self.allow_revise,
+            tools=tools,
             include_restore=True,
             include_focus_controls=True,
             allow_restore_group=True,
@@ -237,14 +248,40 @@ class HostSessionManager:
             "next_restore": {"ref": nav["ref"], "group": remaining} if remaining else None,
         }
 
+    def _search_state(self, rec: Any) -> tuple[str, str | None]:
+        """Tell hosts apart: hits, no match, or a database that holds no documents yet."""
+        if rec.ids():
+            return "found", None
+        stats = getattr(self.graph, "graph_stats", None)
+        if callable(stats):
+            try:
+                if not stats():
+                    return (
+                        "empty_graph",
+                        "The memory database has no documents yet, so there is nothing to search. "
+                        "Ingest sources first.",
+                    )
+            except Exception:
+                pass  # Diagnostic only; the search result itself is still returned.
+        return (
+            "none",
+            "No records matched. Try different keywords or fewer filters; "
+            "repeating the same query returns the same result.",
+        )
+
     def call_tool(self, name: str, raw_args: Any = None) -> dict[str, Any]:
         """Execute one tool call in an isolated task and return a bounded JSON envelope."""
         if name not in self._base_specs:
-            # Check whether it is a disabled write tool or truly unknown.
+            # Check whether it is a disabled write tool, a hidden tool, or truly unknown.
             if name == "learn" and not self.allow_learn:
                 return {"status": "error", "error": "[error] learn is disabled in read-only mode"}
             if name == "revise" and not self.allow_revise:
                 return {"status": "error", "error": "[error] revise is disabled in this mode"}
+            if name in KNOWN_HOST_TOOLS:
+                return {
+                    "status": "error",
+                    "error": f"[error] {name} is not exposed by this server's tool set",
+                }
             return {"status": "error", "error": f"[error] unknown tool: {name}"}
 
         spec = self._base_specs[name]
@@ -386,6 +423,10 @@ class HostSessionManager:
             }
             if note:
                 envelope["note"] = note
+            if name == "search":
+                envelope["state"], search_note = self._search_state(rec)
+                if search_note:
+                    envelope["note"] = search_note
             nav = self._navigation_payload(state, rec.navigation)
             if nav:
                 envelope["navigation"] = nav

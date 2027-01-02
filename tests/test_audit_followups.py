@@ -54,6 +54,7 @@ def test_mcp_legacy_mode_rejects_host_native_only_flags(tmp_path):
     config = tmp_path / "mcs.yaml"
     config.write_text("preset: knowledge_graph\n", encoding="utf-8")
     assert mcp_main(["--config", str(config), "--db", str(tmp_path / "x.db")]) == 2
+    assert mcp_main(["--config", str(config), "--tools", "full"]) == 2
 
 
 def test_bindings_cannot_be_combined_with_anchored_or_exclude_keys():

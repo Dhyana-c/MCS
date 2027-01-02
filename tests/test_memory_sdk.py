@@ -84,3 +84,17 @@ def test_memory_from_env_reads_dotenv_and_keeps_budget_opt_in(tmp_path, monkeypa
     with Memory.from_env() as memory:
         assert memory.graph.budget.strict is False
     assert (tmp_path / "memory.db").is_file()
+
+
+def test_memory_query_result_returns_answer_with_trace(tmp_path):
+    db = tmp_path / "memory.db"
+    options = {"llm": provider(lambda payload: {"content": "Alice works at Atlas."}),
+               "budget": RequestBudget(counter=counter)}
+    with Memory(db, **options) as memory:
+        memory.graph.ingest(
+            "Alice works at Atlas.", doc="alice", data={"entities": [], "facts": [], "events": []}
+        )
+        answer = memory.query_result("Where does Alice work?")
+        assert answer.text == memory.query("Where does Alice work?") == "Alice works at Atlas."
+        assert answer.termination and answer.llm_calls >= 1 and answer.trace is not None
+        assert answer.used_refs == tuple(answer.trace.used_refs)

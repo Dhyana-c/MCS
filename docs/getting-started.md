@@ -15,6 +15,8 @@ pip install -e ".[dev]"
 
 可选依赖按需安装：`.[vector]`（`numpy`，本地向量索引）、`.[claude]`（Anthropic SDK）、`.[yaml]`（PyYAML）、`.[mcp]`（MCP SDK + PyYAML）、`.[agent]`（FastAPI + Uvicorn + Pydantic）。
 
+向量检索是**可选项**：核心包与所有默认命令都不依赖 `numpy` 或任何向量服务，未开启时检索走关键词（BM25）。只有显式加 `--vectors` / `--embedding` 或设置 `MCS_EMBEDDING` 才会启用向量。
+
 ## 2. 离线演示（无需 API key）
 
 ```powershell
@@ -42,14 +44,18 @@ CLI 默认自动读取当前目录的 `.env`（可设 `MCS_NO_DOTENV=1` 禁用�
 # 单文件写入（可选 --version 保存文档新版本）
 .venv\Scripts\python.exe -m mcs ingest example.txt --db memory.db --version v1 --allow-estimate
 
-# 批量目录导入（支持断点续跑与并发抽取/消歧）
-.venv\Scripts\python.exe -m mcs ingest ./articles --db memory.db --checkpoint ./jobs/import --workers 6 --resolve-workers 3 --vectors --allow-estimate
+# 批量目录导入（支持断点续跑与并发抽取/消歧）；默认只用关键词检索，不需要向量服务
+.venv\Scripts\python.exe -m mcs ingest ./articles --db memory.db --checkpoint ./jobs/import --workers 6 --resolve-workers 3 --allow-estimate
 
 # 补修缺失端点的 pending 事实
-.venv\Scripts\python.exe -m mcs supplement --repair-pending --db memory.db --checkpoint ./jobs/repair --workers 6 --vectors --allow-estimate
+.venv\Scripts\python.exe -m mcs supplement --repair-pending --db memory.db --checkpoint ./jobs/repair --workers 6 --allow-estimate
 
 # 发起多跳查询（可选 --trace-db 记录执行回放）
 .venv\Scripts\python.exe -m mcs_agent query "李四的正式编制在哪里？" --db memory.db --trace-db trace.db --allow-estimate
+
+# 可选：开启向量。--vectors 走本机 BGE-M3 服务（先装 .[vector]），--embedding local 走进程内模型（先装 .[local]）
+# 服务不可用时写入照常提交，检索自动回退关键词，只打一行告警
+.venv\Scripts\python.exe -m mcs ingest ./articles --db memory.db --checkpoint ./jobs/import --workers 6 --resolve-workers 3 --vectors --allow-estimate
 ```
 
 ### 方式 B：Python（`create_agent` + `Graph`）
@@ -132,6 +138,7 @@ mcs.shutdown()
 
 ## 6. 服务化部署
 
+- **接入 Claude Code / Codex（无需 API key、无需向量服务）**：`pip install "mcs-core[mcp]"`，然后在项目目录运行 `mcs install-host --host claude`（或 `codex`），一条命令写好只读 MCP 工具、会话 hooks 与 Skill，见 [MCP Server](mcp-server.md)。
 - **记忆 Agent HTTP 服务 + 前端 UI**：见[记忆 Agent](memory-agent.md)（`mcs-agent` / `python -m mcs_agent`）。
 - **MCP stdio Server**：见[MCP Server](mcp-server.md)（`mcs-mcp` / `python -m mcs_mcp`）。
 - 两者当前默认的严格 `RequestBudget` 行为见[已知问题](known-issues.md)。

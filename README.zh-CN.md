@@ -17,6 +17,15 @@ mcs serve --demo --lang zh
 # 打开 http://127.0.0.1:8000（零密钥离线体验图谱、原文来源与执行轨迹）
 ```
 
+**给 Claude Code / Codex 加一份项目记忆——同样不需要 API Key。**
+
+```bash
+python -m pip install "mcs-core[mcp]"
+mcs install-host --host claude   # 或 --host codex
+```
+
+一条命令注册只读的 `search` / `read_source` 工具和会话 hooks（开场简报旧笔记、每轮把最终回答存到本地）。不需要模型密钥、向量服务或配置文件。详见[MCP 接入](#mcp-接入claude-code--codex--claude-desktop)。
+
 > **从 `0.1.x` 升级？** `0.2.x` 已统一到单一原生 `Graph` 内核（旧插件管线与 `SQLiteStore` 已移除）。旧插件库请使用只读重建命令 `mcs migrate --allow-estimate --source OLD.db --target NEW.db`，详见[迁移与兼容边界](docs/migration.md)。
 
 ## `v0.3.0` 冻结评测汇总
@@ -77,7 +86,7 @@ cd MCS
 python -m pip install ".[agent]"
 ```
 
-可选依赖包括 `[local]`（内嵌 BGE-M3）、`[vector]`（HTTP 向量服务）、`[claude]`、`[yaml]`、`[mcp]` 和 `[dev]`。
+可选依赖包括 `[local]`（内嵌 BGE-M3）、`[vector]`（HTTP 向量服务）、`[claude]`、`[yaml]`、`[mcp]` 和 `[dev]`。向量在各处都是可选项：核心包不依赖 `numpy` 或任何向量服务，所有默认命令走关键词（BM25）检索；已启用但连不上的向量服务也不会阻塞建图。
 
 在源码目录执行 `python -m pip install ".[local]"`，再运行 `mcs demo --lang zh --embedding local` 即可用 CPU 体验向量检索。首次使用自动下载约 558 MiB 的模型和分词器。国内可先运行 `mcs models pull bge-m3 --source modelscope`。已有 HTTP 服务可继续用 `--vectors`。详见[本地模型配置和索引切换](docs/integration.md#向量与安装成本)。
 
@@ -145,12 +154,15 @@ finally:
 
 安装 `pip install "mcs-core[mcp]"`，支持两种显式 stdio 模式：
 
-- **宿主驱动无密钥模式（Preview · 待真机交互验收）**：无需额外 MCS API Key，默认物理只读，默认库位于项目外 `~/.mcs/projects/<hash>/memory.db`（`--allow-learn` 开启四阶段增量建图，`--allow-revise` 仅落 `pending` 提案并由 `mcs revisions` 人工审批）。单测与真实子进程 stdio 离线测试已通过，**尚未**在 Claude Code / Codex 真机交互会话完成端到端验收。
+- **宿主驱动无密钥模式（Preview · 待真机交互验收）**：无需额外 MCS API Key，默认物理只读，默认库位于项目外 `~/.mcs/projects/<hash>/memory.db`（`--allow-learn` 开启四阶段增量建图，`--allow-revise` 仅落 `pending` 提案并由 `mcs revisions` 人工审批）。默认 `core` 工具档只暴露 `search`、`read_source`、`restore`——冻结评测里九成以上调用和几乎全部被采用证据都来自前两个；需要 `associate` / `reason` / `timeline` / `events_for` / `recall` 时加 `--tools full`。单测与真实子进程 stdio 离线测试已通过，**尚未**在 Claude Code / Codex 真机交互会话完成端到端验收。
 
 ```bash
 mcs install-host --host claude --dry-run
 mcs install-host --host claude
+mcs install-host --host claude --tools full   # 暴露全部原生只读工具
 ```
+
+`mcs install-host` 不需要 API Key、模型或向量服务，同时写入两个零 LLM 的会话 hooks：`SessionStart` 注入项目记忆简报，`Stop` 把每轮最终回答存为带日期的笔记（常见密钥先脱敏，按会话归档——恢复或压缩的会话会先看到本会话的笔记）。`--no-capture` 只保留简报，`--no-hooks` 完全不装，`--recall` 额外注入与当前提示相关的笔记。hook 失败即放行（静默退出，不阻塞宿主），卸载只移除 MCS 写入的条目。
 
 - **传统 YAML 模式（`query` / `ingest`）**：复制 [mcs.example.yaml](mcs.example.yaml) 为 `mcs.yaml`：
 

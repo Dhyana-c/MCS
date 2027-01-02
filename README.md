@@ -15,6 +15,15 @@ mcs serve --demo
 
 The offline demo uses scripted answers. Explore the graph, sources and trace. To ask your own questions or import documents, [connect a model](#3-run-with-a-real-model). Model calls may incur charges. Keep the unauthenticated server on localhost.
 
+**Give Claude Code or Codex a project memory — also without an API key.**
+
+~~~bash
+python -m pip install "mcs-core[mcp]"
+mcs install-host --host claude   # or --host codex
+~~~
+
+This registers read-only `search` / `read_source` tools plus session hooks that brief the model on earlier notes and save each final answer locally. No model key, no vector service, no config file. Details: [MCP Server](#mcp-server-claude-code--codex--clients).
+
 > **Upgrading from `0.1.x`?** `0.2.0` unifies the engine onto the single native `Graph` core (legacy plugin pipelines and `SQLiteStore` were removed). Legacy plugin databases can be rebuilt read-only via `mcs migrate --allow-estimate --source OLD.db --target NEW.db`. See [Migration Guide](docs/migration.md).
 
 ## Architecture
@@ -52,7 +61,7 @@ python -m pip install ".[agent]"
 ```
 
 
-Optional extras include `[local]` for in-process BGE-M3, `[vector]` for HTTP embeddings, `[claude]`, `[yaml]`, `[mcp]` and `[dev]`.
+Optional extras include `[local]` for in-process BGE-M3, `[vector]` for HTTP embeddings, `[claude]`, `[yaml]`, `[mcp]` and `[dev]`. Vectors are optional everywhere: the core package needs no `numpy` or embedding service, every default command searches by keyword (BM25), and an enabled but unreachable vector service never blocks a build.
 
 For CPU vector search, run `python -m pip install ".[local]"` and `mcs demo --embedding local`. First use downloads about 558 MiB of verified weights and tokenizer files. To prefetch, run `mcs models pull bge-m3`. Set `MCS_EMBEDDING=local` for the CLI, Web, MCP or `Memory.from_env()`. Set `MCS_OFFLINE=1` to disable model downloads. Existing HTTP users can keep `--vectors`. If you switch weights, run `mcs reindex --db memory.db --embedding local` to rebuild vectors without re-ingesting documents.
 
@@ -134,12 +143,15 @@ finally:
 
 Install `pip install "mcs-core[mcp]"`. Two explicit stdio modes are available:
 
-- **Host-native keyless mode (Preview — Claude Code / Codex)** — no extra MCS API key required; the host model drives shared native tools directly (`--allow-learn` enables four-stage incremental ingest, `--allow-revise` writes `pending` proposals reviewed via `mcs revisions approve/reject`). Automated unit and stdio subprocess tests pass; live interactive Claude Code / Codex acceptance testing is still pending.
+- **Host-native keyless mode (Preview — Claude Code / Codex)** — no extra MCS API key required; the host model drives shared native tools directly (`--allow-learn` enables four-stage incremental ingest, `--allow-revise` writes `pending` proposals reviewed via `mcs revisions approve/reject`). The default `core` tool tier exposes `search`, `read_source` and `restore` — the tools behind more than 90% of calls and nearly all adopted evidence in the frozen evaluations; pass `--tools full` to also expose `associate`, `reason`, `timeline`, `events_for` and `recall`. Automated unit and stdio subprocess tests pass; live interactive Claude Code / Codex acceptance testing is still pending.
 
 ```bash
 mcs install-host --host claude --dry-run
 mcs install-host --host claude   # default read-only, DB outside Git under ~/.mcs/projects/<hash>/memory.db
+mcs install-host --host claude --tools full   # expose every native read tool
 ```
+
+`mcs install-host` needs no API key, model or vector service. It also writes two zero-LLM session hooks: a `SessionStart` briefing of the project memory and a `Stop` hook that saves each final answer as a dated note (secrets masked, filed under its session — a resumed or compacted session sees its own notes first). Use `--no-capture` to keep only the briefing, `--no-hooks` for none, or `--recall` to also inject the notes related to each prompt. Hooks fail open — any error exits silently — and uninstall removes only the entries MCS wrote.
 
 - **Legacy YAML mode (`query` / `ingest`)** — copy [mcs.example.yaml](mcs.example.yaml) to `mcs.yaml` and add:
 

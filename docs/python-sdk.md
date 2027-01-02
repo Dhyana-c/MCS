@@ -26,8 +26,29 @@ with Memory.from_env("memory.db") as memory:
 | `memory.ingest(path, *, checkpoint=None, chunk_chars=2400, workers=1, resolve_workers=1, progress=None)` | 导入单个 UTF-8 TXT、Markdown 文件，或递归导入目录中的这两类文件（跳过符号链接）。 |
 | `memory.ingest_documents(documents, **options)` | 批量导入 `(稳定文档 ID, 原文文本)`，用于自有解析器、数据库或其他来源。支持与 `ingest` 相同的任务选项。 |
 | `memory.query(question)` | 使用现有 MemoryAgent 查询，返回答案文本。 |
+| `memory.query_result(question)` | 同一次查询，返回 `AgentAnswer`：`text`、`termination`、`used_refs`、`llm_calls`、`total_tokens`、`latency_ms`、`trace`。 |
+| `memory.capture(note, session=None)` | 不调用模型：把一段文本原样写入（常见密钥形态先脱敏）并生成带日期的记录事件；`session` 把同一会话的笔记归到同一文档下。 |
+| `memory.retrieve(query, k=5)` / `memory.recall(limit=5, session=None)` | 不调用模型：返回 `Hit(node_id, text, kind)` 列表，分别是检索命中与最近记录（未启用向量时为关键词检索；给 `session` 时只看该会话）。 |
+| `Memory.open(db_path)` | 不配置模型地打开图库，只提供上面三个零 LLM 方法；`query` / `ingest` 抛 `RuntimeError`。 |
 | `memory.graph` | 原生 `Graph`，可直接使用 `search`、`read_source`、时间线、修订及低层写入接口。 |
 | `memory.close()` | 关闭图库。使用 `with` 会自动关闭。 |
+
+## 不调用模型的读写
+
+只需要“记一笔、找回来”，而不想让 MCS 发起任何模型请求时，用 `Memory.open`：
+
+```python
+from mcs_agent import Memory
+
+with Memory.open("memory.db") as memory:
+    memory.capture("决定：重试策略为三次指数退避，2027-01-02 起生效。", session="meet-0102")
+    for hit in memory.retrieve("重试策略"):
+        print(hit.kind, hit.node_id, hit.text)
+    for hit in memory.recall(3, session="meet-0102"):
+        print(hit.text)
+```
+
+这三件事全程不访问网络、不需要密钥。`mcs install-host` 装进 Claude Code / Codex 的会话 hooks 用的是同一套动作（见 [MCP Server](mcp-server.md)）。同一个库文件可以同时被 `Memory.open` 和带模型的 `Memory` 打开。
 
 ## 文档和导入任务
 

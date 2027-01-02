@@ -7,10 +7,13 @@ from pathlib import Path
 
 from mcs import Embedding, Graph, RequestBudget
 from mcs.core.config_env import resolve_settings
+from mcs.core.contracts import CommitResult
 from mcs.core.index import configured_embedding
 from mcs.core.llms import AgentLLMInterface
 from mcs_agent.answerer import Answerer, PreferenceProvider
+from mcs_agent.answers import AgentAnswer, ask
 from mcs_agent.builder import create_agent
+from mcs_agent.retrieval import Hit, capture_note, recent, retrieve
 from mcs_agent.trace import ChatTrace
 
 _TEXT_SUFFIXES = {".txt", ".md"}
@@ -92,7 +95,32 @@ class Memory:
 
     @property
     def graph(self) -> Graph:
-        return self._agent.memory
+        return self._agent.memory if self._agent is not None else self._graph
+
+    @classmethod
+    def open(cls, db_path: str | Path) -> Memory:
+        """Open a model-free memory: ``capture``, ``retrieve`` and ``recall`` never call an LLM."""
+        memory = cls.__new__(cls)
+        database = str(db_path)
+        memory._agent = None
+        memory._checkpoint = None if database == ":memory:" else Path(f"{database}.ingest").absolute()
+        memory._graph = Graph(database, llm=None, budget=RequestBudget(strict=False))
+        return memory
+
+    def capture(self, note: str, *, session: str | None = None) -> CommitResult | None:
+        """Store one note verbatim (secrets masked) with a dated recording event; no model call.
+
+        ``session`` groups the note with the other notes of that session.
+        """
+        return capture_note(self.graph, note, session=session)
+
+    def retrieve(self, query: str, *, k: int = 5) -> list[Hit]:
+        """Search entities, facts, events and sources without a model call; keyword-only without vectors."""
+        return retrieve(self.graph, query, k=k)
+
+    def recall(self, limit: int = 5, *, session: str | None = None) -> list[Hit]:
+        """Return the most recently recorded notes, newest first (one session only if given)."""
+        return recent(self.graph, limit=limit, session=session)
 
     def ingest(
         self,
@@ -150,6 +178,7 @@ class Memory:
         folder = checkpoint if checkpoint is not None else self._checkpoint
         if folder is None:
             raise ValueError("In-memory databases require an explicit checkpoint")
+        self._require_model()
         return self.graph.ingest_documents(
             documents,
             checkpoint=folder,
@@ -160,7 +189,18 @@ class Memory:
         )
 
     def query(self, question: str) -> str:
-        return self._agent.chat(question)
+        return self.query_result(question).text
+
+    def query_result(self, question: str) -> AgentAnswer:
+        """Like ``query``, but the answer also carries its termination, cited IDs and token cost."""
+        self._require_model()
+        return ask(self._agent, question)
+
+    def _require_model(self) -> None:
+        if self._agent is None:
+            raise RuntimeError(
+                "Memory.open() has no model; use Memory(...) or Memory.from_env() to ask questions"
+            )
 
     def close(self) -> None:
         self.graph.shutdown()

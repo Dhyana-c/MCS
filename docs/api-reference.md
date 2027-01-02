@@ -213,8 +213,17 @@ create_agent(
 - `AgentConfig.from_file(path) -> AgentConfig`（字段映射见[配置说明](configuration.md)）
 - `AgentBuilder(config).build() -> MemoryAgent`
 
+### `Memory` 门面与零 LLM 助手（`mcs_agent.memory` / `mcs_agent.retrieval` / `mcs_agent.answers`）
+
+- `Memory(db_path, *, budget, provider=None, model=None, api_key="", base_url=None, auth_token=None, llm=None, citation_memory=True, embedding=None, on_trace=None, answerer=None, preference_provider=None)`；`Memory.from_env(db_path=None, *, ...)` 读取与独立 Agent 相同的模型环境变量。
+- `Memory.open(db_path)`：不建 Agent 的本地记忆，`capture(note, session=None)` / `retrieve(query, k=5)` / `recall(limit=5, session=None)` 全程不调用模型，`query` / `query_result` / `ingest*` 抛 `RuntimeError`。前三个方法在带模型的 `Memory` 上同样可用。`session` 把同一会话的笔记归到文档 `session:<id>` 下（每轮一个分块），`recall(session=...)` 只看该会话。
+- `Memory.query_result(question) -> AgentAnswer`（`text`、`termination`、`used_refs`、`llm_calls`、`total_tokens`、`latency_ms`、`trace`）；`mcs_agent.ask(agent, question)` 对任意 `MemoryAgent` 返回同样的结构，并保持其已有的 `on_trace` 回调。
+- `mcs_agent.retrieval`：`redact(text)`、`clean_capture(text, min_chars=)`、`session_tag(session)`、`retrieve(graph, query, k=8, mode="hybrid") -> list[Hit]`、`recent(graph, limit=5, session=None)`、`snippet_context` / `prompt_context` / `briefing(graph, max_chars=1500, capture=False, session=None)`（在字符上限内拼接预览，带 `session` 时先列该会话）、`capture(graph, note, timestamp=None, session=None) -> CommitResult`（原样写入并生成带日期的记录事件，不调用模型）。
+
 ## 8. MCP 封装（`mcs_mcp/server.py`）
 
 - `MCPServer(config_path: str, *, allow_estimate=False, allow_learn=True, budget=None)` / `MCPServer.from_agent(agent: MemoryAgent, config_path: str = "", *, allow_learn: bool = True)`
 - 方法：`run_query(query: str) -> str`、`run_ingest(text: str) -> str`、`shutdown() -> None`
 - 注册工具：`query(query: str)`、`ingest(text: str)`
+- 宿主驱动：`HostNativeMCPServer(db_path, *, allow_learn=False, allow_revise=False, tools="core", max_output_bytes=16000, max_tasks=64, idle_ttl_seconds=1800)`。`tools` 取 `HOST_TOOL_TIERS` 的键（`core` → `search` / `read_source` / `restore`，`full` → 全部只读工具；`learn` / `revise` 随各自 flag）。`tool_specs` 是暴露的 schema，`call_tool(name, arguments) -> dict` 返回 `status` / `task_id` / `ref` / `content`，`search` 另带 `state`（`found` / `none` / `empty_graph`）。
+- 会话 hooks（`mcs_mcp.hooks`）：`mcs-hook session-start|stop|prompt --db <path> [--no-capture] [--recall] [--max-chars N]`。stdin 读取宿主 JSON；`session-start` / `prompt` 输出 `hookSpecificOutput.additionalContext`（ASCII，≤ 4000 字符），`stop` 落库不输出；任何异常都以退出码 0 结束。`mcs install_host(..., hooks=True, capture=True, recall=False)` 负责把它写进 Claude Code / Codex 配置。
