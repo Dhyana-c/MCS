@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -135,6 +136,177 @@ _SEARCH_EXTRA_STOPWORDS = frozenset(
         "your",
     }
 )
+
+
+_BM25_TOKEN = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+")
+
+
+def _bm25_tokens(text: str) -> list[str]:
+    out: list[str] = []
+    for tok in _BM25_TOKEN.findall(text.lower()):
+        if tok.isascii():
+            if len(tok) >= 2 and tok not in STOPWORDS and tok not in _SEARCH_EXTRA_STOPWORDS:
+                out.append(tok)
+        else:
+            if len(tok) == 1:
+                out.append(tok)
+            else:
+                out.extend(tok[i : i + 2] for i in range(len(tok) - 1))
+                if len(tok) <= 8:
+                    out.append(tok)
+    return out
+
+
+def _bm25_search_category(
+    store, universe: str, category: str, query: str, terms: list[str], k: int
+) -> list[str]:
+    pool_cap = min(2000, max(k * 12, 400))
+    exact_ids: set[str] = set()
+    alias_ids: set[str] = set()
+    pool_rows: dict[str, str] = {}
+    sql_terms: list[str] = []
+    for t in terms:
+        if t.isascii() or len(t) <= 2:
+            if t not in sql_terms:
+                sql_terms.append(t)
+        else:
+            for i in range(len(t) - 1):
+                bg = t[i : i + 2]
+                if bg not in sql_terms:
+                    sql_terms.append(bg)
+    sql_terms = sql_terms[:12]
+
+    if category in {"entity", "fact"}:
+        q_norm = norm(query)
+        for rid, rname, rcontent, is_alias in store.rows(
+            """SELECT id, name, content, id IN (SELECT entity FROM aliases WHERE universe=? AND name=?)
+               FROM nodes WHERE universe=? AND kind=? AND
+               (instr(lower(name),lower(?)) OR instr(lower(content),lower(?))
+                OR id IN (SELECT entity FROM aliases WHERE universe=? AND name=?))
+               LIMIT ?""",
+            universe,
+            q_norm,
+            universe,
+            category,
+            query,
+            query,
+            universe,
+            q_norm,
+            pool_cap,
+        ):
+            pool_rows[rid] = f"{rname} {rname} {rcontent}"
+            exact_ids.add(rid)
+            if is_alias:
+                alias_ids.add(rid)
+        if sql_terms:
+            score_sql = " + ".join(
+                "(instr(lower(name || ' ' || content),lower(?))>0)" for _ in sql_terms
+            )
+            for rid, rname, rcontent in store.rows(
+                f"SELECT id, name, content FROM (SELECT id, name, content, {score_sql} AS hits "
+                "FROM nodes WHERE universe=? AND kind=?) WHERE hits>0 ORDER BY hits DESC, id LIMIT ?",
+                *sql_terms,
+                universe,
+                category,
+                pool_cap,
+            ):
+                pool_rows.setdefault(rid, f"{rname} {rname} {rcontent}")
+    elif category == "event":
+        for rid, rcontent in store.rows(
+            "SELECT id, content FROM active_events WHERE universe=? AND instr(lower(content),lower(?)) LIMIT ?",
+            universe,
+            query,
+            pool_cap,
+        ):
+            pool_rows[rid] = rcontent
+            exact_ids.add(rid)
+        if sql_terms:
+            score_sql = " + ".join("(instr(lower(content),lower(?))>0)" for _ in sql_terms)
+            for rid, rcontent in store.rows(
+                f"SELECT id, content FROM (SELECT id, content, {score_sql} AS hits "
+                "FROM active_events WHERE universe=?) WHERE hits>0 ORDER BY hits DESC, id LIMIT ?",
+                *sql_terms,
+                universe,
+                pool_cap,
+            ):
+                pool_rows.setdefault(rid, rcontent)
+    else:
+        for rid, rdoc, rbody in store.rows(
+            "SELECT id, doc, body FROM documents WHERE universe=? AND instr(lower(body),lower(?)) LIMIT ?",
+            universe,
+            query,
+            pool_cap,
+        ):
+            pool_rows[rid] = f"{rdoc} {rbody}"
+            exact_ids.add(rid)
+        raw_terms = list(dict.fromkeys(query.split()))[:8]
+        if raw_terms:
+            titles = ",".join("?" for _ in raw_terms)
+            for rid, rdoc, rbody in store.rows(
+                f"SELECT id, doc, body FROM documents WHERE universe=? AND doc IN ({titles}) ORDER BY doc, chunk LIMIT ?",
+                universe,
+                *raw_terms,
+                k,
+            ):
+                pool_rows.setdefault(rid, f"{rdoc} {rbody}")
+                exact_ids.add(rid)
+        if sql_terms:
+            score_sql = " + ".join("(instr(lower(body),lower(?))>0)" for _ in sql_terms)
+            for rid, rdoc, rbody in store.rows(
+                f"SELECT id, doc, body FROM (SELECT id, doc, body, {score_sql} AS hits "
+                "FROM documents WHERE universe=?) WHERE hits>0 ORDER BY hits DESC, id LIMIT ?",
+                *sql_terms,
+                universe,
+                pool_cap,
+            ):
+                pool_rows.setdefault(rid, f"{rdoc} {rbody}")
+
+    if not pool_rows:
+        return []
+    q_toks = list(dict.fromkeys(_bm25_tokens(query)))
+    if not q_toks:
+        return sorted(
+            pool_rows, key=lambda rid: (rid not in alias_ids, rid not in exact_ids, rid)
+        )[:k]
+    docs_tf: dict[str, Counter[str]] = {}
+    docs_len: dict[str, int] = {}
+    df: Counter[str] = Counter()
+    for rid, text in pool_rows.items():
+        toks = _bm25_tokens(text)
+        tf = Counter(toks)
+        docs_tf[rid] = tf
+        docs_len[rid] = len(toks)
+        for qt in q_toks:
+            if tf.get(qt):
+                df[qt] += 1
+    n_docs = len(pool_rows)
+    avgdl = max(1.0, sum(docs_len.values()) / n_docs)
+    k1, b = 1.5, 0.75
+    terms_l = [t.lower() for t in terms if t]
+    scored: list[tuple[float, str]] = []
+    for rid, tf in docs_tf.items():
+        dl = docs_len[rid]
+        score = 0.0
+        for qt in q_toks:
+            f = tf.get(qt, 0)
+            if not f:
+                continue
+            idf = math.log(1.0 + (n_docs - df[qt] + 0.5) / (df[qt] + 0.5))
+            score += idf * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / avgdl))
+        if terms_l:
+            text_l = pool_rows[rid].lower()
+            hits = sum(1 for t in terms_l if t in text_l)
+            if hits:
+                score += 2.0 * (hits / len(terms_l))
+                if hits == len(terms_l) and len(terms_l) > 1:
+                    score += 1.0
+        if rid in exact_ids:
+            score += 2.0
+        if rid in alias_ids:
+            score += 3.0
+        scored.append((score, rid))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]))
+    return [rid for _, rid in scored[:k]]
 
 
 def _search_terms(query: str) -> list[str]:
@@ -692,10 +864,12 @@ class Graph:
             raise ValueError("Unknown search mode")
         matches = defaultdict(float)
         degraded = False
+        has_encoder = getattr(self.index, "encoder", None) is not None
+        terms = _search_terms(query)
         for category in kinds:
             if category not in {"entity", "fact", "event", "chunk"}:
                 raise ValueError("Invalid kind")
-            if mode != "keyword":
+            if mode != "keyword" and has_encoder:
                 with self.lock:
                     dense = self.index.candidates(
                         [query], universe, category, k, contextual=True, goal=query_context.get()[0]
@@ -705,72 +879,12 @@ class Graph:
                     degraded = True
                 elif mode == "vector":
                     continue
-            if category in {"entity", "fact"}:
-                sql = """SELECT id FROM nodes WHERE universe=? AND kind=? AND
-                    (instr(lower(name),lower(?)) OR instr(lower(content),lower(?))
-                     OR id IN (SELECT entity FROM aliases WHERE universe=? AND name=?))
-                    ORDER BY id IN (SELECT entity FROM aliases WHERE universe=? AND name=?) DESC,id LIMIT ?"""
-                rows = self.store.rows(
-                    sql,
-                    universe,
-                    category,
-                    query,
-                    query,
-                    universe,
-                    norm(query),
-                    universe,
-                    norm(query),
-                    k,
-                )
-            else:
-                table, col = (
-                    ("active_events", "content") if category == "event" else ("documents", "body")
-                )
-                rows = self.store.rows(
-                    f"SELECT id FROM {table} WHERE universe=? AND instr(lower({col}),lower(?)) ORDER BY id LIMIT ?",
-                    universe,
-                    query,
-                    k,
-                )
-            raw_terms = list(dict.fromkeys(query.split()))[:8]
-            terms = _search_terms(query)
-            if category == "chunk" and not rows and raw_terms:
-                # Exact document names are stronger than ubiquitous words in the body.
-                titles = ",".join("?" for _ in raw_terms)
-                rows = self.store.rows(
-                    f"SELECT id FROM documents WHERE universe=? AND doc IN ({titles}) ORDER BY doc,chunk LIMIT ?",
-                    universe,
-                    *raw_terms,
-                    k,
-                )
-            if not rows and len(terms) > 1:
-                if category in {"entity", "fact"}:
-                    table, col = "nodes", "name || ' ' || content"
-                    where, params = "universe=? AND kind=?", [universe, category]
-                else:
-                    where, params = "universe=?", [universe]
-                score = " + ".join(f"(instr(lower({col}),lower(?))>0)" for _ in terms)
-                rows = self.store.rows(
-                    f"SELECT id FROM (SELECT id, {score} AS hits FROM {table} WHERE {where}) "
-                    "WHERE hits>0 ORDER BY hits DESC,id LIMIT ?",
-                    *terms,
-                    *params,
-                    k,
-                )
-            elif not rows and len(terms) == 1 and terms[0].casefold() != query.strip().casefold():
-                if category in {"entity", "fact"}:
-                    table, col = "nodes", "name || ' ' || content"
-                    where, params = "universe=? AND kind=?", [universe, category]
-                else:
-                    where, params = "universe=?", [universe]
-                rows = self.store.rows(
-                    f"SELECT id FROM {table} WHERE {where} AND instr(lower({col}),lower(?))>0 "
-                    "ORDER BY id LIMIT ?",
-                    *params,
-                    terms[0],
-                    k,
-                )
-            add_ranking(matches, (r[0] for r in rows))
+            elif mode == "vector" and not has_encoder:
+                degraded = True
+            bm25_ids = _bm25_search_category(
+                self.store, universe, category, query, terms, k
+            )
+            add_ranking(matches, bm25_ids)
         keys = [
             key
             for key in sorted(matches, key=lambda key: (-matches[key], key))
@@ -796,7 +910,10 @@ class Graph:
                     f"[id:{key}] {row[1][:64]} {prefix}source preview (read with read_source) {preview}"
                 )
             elif key.startswith("T"):
-                row = self.store.rows("SELECT * FROM events WHERE id=?", key)[0]
+                ev_rows = self.store.rows("SELECT * FROM events WHERE id=?", key)
+                if not ev_rows:
+                    continue
+                row = ev_rows[0]
                 lines.append(f"[id:{key}] event {event_time_label(row)} {row['content']}")
             else:
                 lines.append(display(self.store.node(key)))

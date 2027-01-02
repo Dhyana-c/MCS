@@ -10,6 +10,7 @@ import time
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from dataclasses import replace as _replace_answer
 from itertools import groupby
 
 from mcs.core import audit, provenance
@@ -21,6 +22,7 @@ from mcs.core.request_budget import (
     BudgetError,
     RequestBudget,
     TooLarge,
+    formatted_payload,
     request_scope,
     working_scope,
 )
@@ -62,6 +64,82 @@ _GUIDANCE = """- Multi-hop: list gaps in pending; verify each entity/hop/time cl
 _READ_GUIDANCE = """- Check already_read before read_source. Reuse R refs for read ranges; fetch only new ranges or other sources.
 """
 METACOGNITION_MODES: tuple[str, ...] = ("off", "state", "hint", "policy")
+
+
+def fit_final_payload(
+    payload: AnswerInput,
+    ans_budget: RequestBudget,
+    *,
+    extra_margin: int = 512,
+) -> tuple[AnswerInput, list[dict], bool]:
+    """Fit a finalized AnswerInput into ``ans_budget`` without blindly dropping latest dates.
+
+    Drops non-reviewed observations longest-first before touching ``derived_checkpoints``
+    or reviewed passages, preserving chronological coverage and endpoints.
+    """
+    check_budget = RequestBudget(
+        window=ans_budget.window,
+        output=ans_budget.output,
+        margin=ans_budget.margin + max(0, int(extra_margin)),
+        total=ans_budget.total,
+        strict=ans_budget.strict,
+        counter=ans_budget.counter,
+        working=ans_budget.working,
+    )
+    msgs = build_answer_messages(payload)
+    trimmed = False
+    while True:
+        try:
+            check_budget.cost(formatted_payload({"messages": msgs, "tools": []}, check_budget))
+            return payload, msgs, trimmed
+        except TooLarge:
+            if not payload.context:
+                raise
+            ctx = json.loads(payload.context)
+            obs_list = ctx.get("observations") or []
+            rev_order = list(ctx.get("review_originals") or [])
+            rev_set = set(rev_order)
+            non_rev = [i for i, item in enumerate(obs_list) if item.get("ref") not in rev_set]
+            if non_rev:
+                drop_i = max(non_rev, key=lambda i: len(str(obs_list[i].get("text", ""))))
+                obs_list.pop(drop_i)
+                ctx["observations"] = obs_list
+            elif ctx.get("derived_checkpoints"):
+                cp_val = str(ctx["derived_checkpoints"])
+                if len(cp_val) <= 2000:
+                    ctx.pop("derived_checkpoints", None)
+                else:
+                    ctx["derived_checkpoints"] = cp_val[:-2000]
+            elif len(obs_list) > 4:
+                # Drop lowest-priority reviewed item (tail of review_originals), never latest date.
+                drop_ref = rev_order[-1] if rev_order else None
+                drop_i = next(
+                    (i for i, item in enumerate(obs_list) if item.get("ref") == drop_ref),
+                    None,
+                )
+                if drop_i is None:
+                    drop_i = max(
+                        range(len(obs_list)),
+                        key=lambda i: len(str(obs_list[i].get("text", ""))),
+                    )
+                removed = obs_list.pop(drop_i)
+                ctx["observations"] = obs_list
+                if removed.get("ref") in rev_set:
+                    ctx["review_originals"] = [r for r in rev_order if r != removed.get("ref")]
+            elif obs_list:
+                longest = max(obs_list, key=lambda x: len(str(x.get("text", ""))))
+                txt = str(longest.get("text", ""))
+                if len(txt) <= 200:
+                    raise
+                longest["text"] = txt[: max(200, len(txt) // 2)]
+            else:
+                raise
+            payload = _replace_answer(
+                payload,
+                context=json.dumps(ctx, ensure_ascii=False, separators=(",", ":")),
+            )
+            msgs = build_answer_messages(payload)
+            trimmed = True
 
 
 def resolve_metacognition_mode(
@@ -1365,7 +1443,7 @@ class QueryState:
             ranked_refs = self._final_order(candidates, protected)
         else:
             ranked_refs = self._search_order(candidates, refs[0], protected)
-        if not self.guidance:
+        if not self.guidance and not final:
             self.reviewing = ranked_refs[:4]
             return
         # One per focus first, then distinct source documents, then other passages.
@@ -1383,7 +1461,7 @@ class QueryState:
             if seq is not None and self.records[ref].spans():
                 stages.setdefault(seq, ref)
         cover = list(dict.fromkeys([*pinned, *topics.values(), *docs.values(), *stages.values()]))
-        limit = min(8, max(4, len(cover)))
+        limit = min(16, max(8, len(cover))) if final else min(8, max(4, len(cover)))
         self.reviewing = list(dict.fromkeys([*cover, *ranked_refs]))[:limit]
         if final:
             # Coverage chooses the set. Spend the earliest slots on the most
@@ -1435,7 +1513,7 @@ class QueryState:
             self.attention.question,
             ordered,
             body,
-            top_k=8 if self.guidance else 4,
+            top_k=12 if self.finalizing else (8 if self.guidance else 4),
             fixed_prefix=sum(r in protected for r in refs),
         )
         # Topic/document coverage can still select a source outside the head.
@@ -1714,7 +1792,12 @@ class QueryState:
                 continue
             if remaining < 128:
                 break
-            n = min(remaining, 8000 if rec.label.startswith("read_source ") else 3000)
+            n = min(
+                remaining,
+                (12000 if self.finalizing else 8000)
+                if rec.label.startswith("read_source ")
+                else (4000 if self.finalizing else 3000),
+            )
             if ref in self.reviewing:
                 n = min(n, max(128, remaining // max(1, len(self.reviewing) - len(items))))
                 if self.finalizing:
@@ -1792,8 +1875,41 @@ class QueryState:
             if "excerpt_context" in extra:
                 extract_cost += len(self.codec.compact_json(extra["excerpt_context"]))
             remaining -= max(128, len(compact_txt) + len(compact_lbl) + extract_cost + 80)
-            if len(items) >= 10:
+            if len(items) >= (24 if self.finalizing else 10):
                 break
+        ordering_note = None
+        if self.finalizing and len(items) > 1:
+            has_dated_or_seq = any(
+                bool((self.attention.source_frames.get(item["ref"]) or {}).get("time_value"))
+                or self.attention.source_docs_map.get(item["ref"]) is not None
+                for item in items
+            )
+            if has_dated_or_seq:
+
+                def _chrono_key(pair: tuple[int, dict]):
+                    idx, item = pair
+                    iref = item["ref"]
+                    fr = self.attention.source_frames.get(iref) or {}
+                    t_val = str(fr.get("time_value") or "")
+                    doc_seq = self.attention.source_docs_map.get(iref)
+                    if not t_val and doc_seq is None:
+                        return (1, "", 10**9, 10**9, idx)
+                    spans = self.records[iref].spans()
+                    pos = min((int(sp.get("start", 0)) for sp in spans), default=10**9)
+                    ref_num = int(iref[1:]) if iref[1:].isdigit() else 10**9
+                    return (
+                        0,
+                        t_val or "9999-99-99",
+                        doc_seq if doc_seq is not None else 10**9,
+                        pos,
+                        ref_num,
+                    )
+
+                items = [item for _, item in sorted(enumerate(items), key=_chrono_key)]
+                ordering_note = (
+                    "Dated/sequenced observations are ordered earliest-to-latest by session frame time "
+                    "and source sequence; check each item's frame/source for exact date and mention vs event time."
+                )
         active_frame = self.attention.frame_summary() if limit >= 512 else None
         coverage = self.attention.coverage_summary() if limit >= 1024 else None
         lanes: dict[str, list[str]] = {}
@@ -1935,6 +2051,7 @@ class QueryState:
                     dict.fromkeys(e.detail for e in self.events if e.kind == "restore")
                 )[-8:],
                 "latest_refs": batch,
+                **({"ordering_note": ordering_note} if ordering_note else {}),
                 "observations": items,
             }
         )
@@ -1943,6 +2060,8 @@ class QueryState:
 def projections(state, tools, budget, context_budget=None):
     # History is optional. A newly expanded neighborhood is never part of this cap.
     caps = (18000, 8000, 4000, 3000, 2048, 1536, 1280, 1024, 896, 768, 640, 512, 384, 256, 0)
+    if state.finalizing:
+        caps = (48000, 32000, *caps)
     if state.candidates and not state.reviewing and tools:
         caps = (9200, *caps[1:])
     # Local byte accounting: history reduction cannot fit a node larger than

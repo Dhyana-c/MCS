@@ -130,6 +130,7 @@ RESTORE_TOOL_SCHEMA: dict[str, Any] = {
             "properties": {
                 "ref": {"type": "string"},
                 "offset": {"type": "integer", "minimum": 0},
+                "group": {"type": "integer", "minimum": 1},
             },
         },
     },

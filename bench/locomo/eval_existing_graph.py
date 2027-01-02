@@ -33,7 +33,7 @@ from mcs import Embedding, RequestBudget
 from mcs.core.checkpoint import read, write
 from mcs.core.request_budget import request_scope
 from mcs_agent import create_agent
-from mcs_agent.answerer import AnswerResult, build_answer_messages
+from mcs_agent.answerer import AnswerResult
 from mcs_agent.llms import bounded_chat
 
 
@@ -179,7 +179,9 @@ def evaluate(args):
         ans_model.path.parent.mkdir(parents=True, exist_ok=True)
 
         def answerer_fn(payload):
-            msgs = build_answer_messages(payload)
+            from mcs_agent.focus import fit_final_payload
+
+            _, msgs, _ = fit_final_payload(payload, ans_budget)
             with request_scope(ans_budget):
                 res = bounded_chat(ans_model, msgs, [], ans_budget)
             return AnswerResult(text=(res.content or "").strip(), trace=res.trace)

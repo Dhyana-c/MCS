@@ -70,12 +70,13 @@ def test_evidence_gain_convergence_stops_after_seven_empty_search_turns(tmp_path
     )
     try:
         s0 = g.ingest_document("Core fact: Alice chose blue.", "doc_1", chunk_chars=500)[0]["source"]
-        for i in range(6):
+        labels = ["amber", "birch", "cedar", "delta", "ember", "frost", "grove"]
+        for i, label in enumerate(labels):
             g.ingest(
-                f"Distractor item {i} exists.",
+                f"{label} exists.",
                 doc=f"extra_{i}",
                 data={
-                    "entities": [{"id": "a", "name": f"Distractor item {i}", "quote": f"Distractor item {i}"}],
+                    "entities": [{"id": "a", "name": label, "quote": label}],
                     "facts": [],
                     "events": [],
                 },
@@ -101,7 +102,7 @@ def test_evidence_gain_convergence_stops_after_seven_empty_search_turns(tmp_path
                         {
                             "id": f"s{n}",
                             "type": "function",
-                            "function": {"name": "search", "arguments": json.dumps({"query": f"Distractor item {n - 2}"})},
+                            "function": {"name": "search", "arguments": json.dumps({"query": labels[n - 2]})},
                         }
                     ]
                 }

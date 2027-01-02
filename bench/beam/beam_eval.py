@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 
+from bench.beam.adapter import BeamDialogueAdapter
 from bench.beam.speaker_bind import SPEAKER_BIND, bind_speakers
 from bench.multihop_rag.full_eval import CachedMeter, CappedModel
 from bench.multihop_rag.official_probe import code_fingerprint, run_lock
@@ -29,7 +30,7 @@ from mcs.core.ingest import EXTRACT, RESOLVE, ranges
 from mcs.core.llms import bounded_chat
 from mcs.core.request_budget import BudgetError, TooLarge, request_scope
 from mcs.core.supplement import REPAIR
-from mcs_agent.answerer import AnswerResult, build_answer_messages
+from mcs_agent.answerer import AnswerResult
 from mcs_agent.graph_tools import DEFAULT_NATIVE_READ_TOOLS
 from mcs_agent.loop import MemoryAgent
 from mcs_agent.tools import ToolsetConfig
@@ -443,6 +444,7 @@ def run_build(conv: dict[str, Any], folder: Path, args) -> dict[str, Any]:
             progress=on_progress,
             speakers=speakers,
             classify=bind_speakers,
+            adapter=BeamDialogueAdapter(),
         )
         # Optional bounded pass after bulk commit to clean remaining hot centers.
         maint_info: dict[str, Any] = {}
@@ -578,7 +580,9 @@ def run_mcs_qa(conv: dict[str, Any], db_path: Path, folder: Path, args) -> dict[
         )
 
         def answerer_fn(payload):
-            msgs = build_answer_messages(payload)
+            from mcs_agent.focus import fit_final_payload
+
+            _, msgs, _ = fit_final_payload(payload, ans_budget)
             with request_scope(ans_budget):
                 res = bounded_chat(ans_model, msgs, [], ans_budget)
             return AnswerResult(text=(res.content or "").strip(), trace=res.trace)
