@@ -6,6 +6,7 @@ import argparse
 import ast
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -212,6 +213,17 @@ def load_conversation(parquet_path: Path, index: int) -> dict[str, Any]:
     }
 
 
+logger = logging.getLogger(__name__)
+_INVALID_JSON_ESCAPE_RE = re.compile(r'\\(?:(["\\/bfnrt])|(u[0-9a-fA-F]{4})|(.))', re.DOTALL)
+
+
+def _escape_invalid_backslashes(text: str) -> str:
+    return _INVALID_JSON_ESCAPE_RE.sub(
+        lambda m: m.group(0) if (m.group(1) or m.group(2)) else r"\\" + m.group(3),
+        text,
+    )
+
+
 def _strip_json(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
     if text.startswith("```"):
@@ -222,7 +234,15 @@ def _strip_json(raw: str) -> dict[str, Any]:
         start = text.find("{")
         if start < 0:
             raise
-        obj, _ = json.JSONDecoder().raw_decode(text[start:])
+        candidate = text[start:]
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(candidate)
+        except json.JSONDecodeError as exc:
+            if not exc.msg.startswith(("Invalid \\escape", "Invalid \\u")):
+                raise
+            fixed = _escape_invalid_backslashes(candidate)
+            obj, _ = json.JSONDecoder().raw_decode(fixed)
+            logger.warning("Repaired invalid JSON escape in judge output (%s)", exc.msg)
     if not isinstance(obj, dict):
         raise ValueError("Expected JSON object")
     return obj

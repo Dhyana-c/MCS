@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -556,11 +557,14 @@ def run_rubric_judge(
             if type(matched) is not bool:
                 raise ValueError(f"Invalid event alignment in {path}")
             return matched
-        answer = (model.chat(messages, []).content or "").strip().upper().rstrip(".")
-        if answer not in {"YES", "NO"}:
-            raise ValueError("Invalid event equivalence verdict")
-        write(path, {"matched": answer == "YES"})
-        return answer == "YES"
+        for attempt in range(3):
+            raw = (model.chat(messages, []).content or "").strip()
+            answer = re.sub(r'^[\s*`"]+|[\s*`".,!]+$', "", raw).upper()
+            if answer in {"YES", "NO"}:
+                write(path, {"matched": answer == "YES"})
+                return answer == "YES"
+            if attempt == 2:
+                raise ValueError(f"Invalid event equivalence verdict: {raw[:80]!r}")
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         scores = dict(zip(inputs, pool.map(grade, inputs), strict=True))

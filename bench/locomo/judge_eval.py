@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -42,13 +43,40 @@ def _unique(pairs):
     return obj
 
 
-def parse_verdict(raw: str, *, external=False) -> dict:
-    text = raw.strip()
-    if text.startswith("```") and text.endswith("```"):
-        text = text.split("\n", 1)[-1][:-3].strip()
-    obj = json.loads(text, object_pairs_hook=_unique)
+logger = logging.getLogger(__name__)
+_INVALID_JSON_ESCAPE_RE = re.compile(r'\\(?:(["\\/bfnrt])|(u[0-9a-fA-F]{4})|(.))', re.DOTALL)
+
+
+def _decode_json_object(raw: str, *, object_pairs_hook=None) -> dict:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].removesuffix("```").strip()
+    try:
+        obj = json.loads(text, object_pairs_hook=object_pairs_hook)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        if start < 0:
+            raise
+        candidate = text[start:]
+        decoder = json.JSONDecoder(object_pairs_hook=object_pairs_hook)
+        try:
+            obj, _ = decoder.raw_decode(candidate)
+        except json.JSONDecodeError as exc:
+            if not exc.msg.startswith(("Invalid \\escape", "Invalid \\u")):
+                raise
+            fixed = _INVALID_JSON_ESCAPE_RE.sub(
+                lambda m: m.group(0) if (m.group(1) or m.group(2)) else r"\\" + m.group(3),
+                candidate,
+            )
+            obj, _ = decoder.raw_decode(fixed)
+            logger.warning("Repaired invalid JSON escape in judge output (%s)", exc.msg)
     if not isinstance(obj, dict):
         raise ValueError("Expected an object")
+    return obj
+
+
+def parse_verdict(raw: str, *, external=False) -> dict:
+    obj = _decode_json_object(raw, object_pairs_hook=_unique)
     verdict = str(obj.get("label" if external else "verdict", "")).upper().strip()
     allowed = {"CORRECT", "WRONG"} if external else {"CORRECT", "PARTIAL", "WRONG"}
     if verdict not in allowed:

@@ -88,3 +88,16 @@ def test_rejudge_judge_failure_is_an_abstention_not_a_wrong_vote(tmp_path, monke
     overall4, swings4 = module.rejudge(src, out4, None, n=3, workers=1)
     assert overall4 == 0.0 and len(swings4) == 1
     assert json.loads(out4.read_text(encoding="utf-8"))["judge_correct"] is None
+
+
+def test_locomo_judge_and_abstention_escape_repair_and_eq_retry():
+    from bench.abstention_eval import _decode_json_object
+    from bench.locomo.judge_eval import parse_verdict
+
+    v = parse_verdict(
+        'Note:\n```json\n{"verdict": "CORRECT", "correct": 1, "reason": "Matches a \\cdot b"}\n```\nDone'
+    )
+    assert v["verdict"] == "CORRECT" and r"\cdot" in v["reason"]
+    with pytest.raises(ValueError):
+        parse_verdict('{"verdict": "CORRECT", "correct": 1, "correct": 1, "reason": "dup"}')
+    assert _decode_json_object('```json\n{"label": "ABSTAIN", "reason": "x \\left(1)"}\n```')["label"] == "ABSTAIN"

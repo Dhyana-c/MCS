@@ -37,6 +37,8 @@ from mcs_agent.answerer import AnswerResult
 from mcs_agent.focus import fit_final_payload
 from mcs_agent.llms import bounded_chat
 
+_BAD_TERMINATIONS = frozenset({"error", "budget", "truncated", "shutting_down"})
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -242,6 +244,8 @@ def evaluate(args):
                 r = read(f)
                 if r["question"] != q["question"]:
                     raise ValueError("Cached question mismatch")
+                if r.get("termination") in _BAD_TERMINATIONS or not str(r.get("raw_reply") or "").strip():
+                    continue
                 rows[i] = r
 
         def query_one(i, q):
@@ -258,8 +262,8 @@ def evaluate(args):
             ):
                 raise RuntimeError("Missing complete model usage or budget exhausted")
             trace = traces[-1]
-            if trace.termination == "error":
-                raise RuntimeError("Query error")
+            if trace.termination in _BAD_TERMINATIONS or not str(reply or "").strip():
+                raise RuntimeError(f"Bad query termination ({trace.termination}) or empty reply")
             actual, full = read_turn_ids(graph, trace, turns)
             formatted, fmt_tokens = formatter(q["question"], reply) if formatter else (reply, 0)
             row = dict(

@@ -56,11 +56,26 @@ def test_format_turn_and_all_ten_references():
     assert "4 weeks" in ref_tr and "double it" in ref_tr
 
 
-def test_strip_json_citations_and_helpers():
+def test_strip_json_citations_and_helpers(caplog):
     assert _strip_json('```json\n{"grades": {}}\n```') == {"grades": {}}
     assert _strip_json('Here is the result:\n{"grades": {"A": {"verdict": "PASS"}}}\nDone.') == {
         "grades": {"A": {"verdict": "PASS"}}
     }
+    repaired = _strip_json(
+        r'{"score": 1.0, "reason": "Matches a \cdot b, \left(x\right), \\cdot, \u00e9, and \uXYZ."}'
+    )
+    assert repaired["score"] == 1.0
+    assert r"a \cdot b" in repaired["reason"]
+    assert r"\left(x" in repaired["reason"]
+    assert "é" in repaired["reason"]
+    assert r"\uXYZ" in repaired["reason"]
+    assert "Repaired invalid JSON escape" in caplog.text
+    escaped = _strip_json(r'{"score": 0.5, "reason": "already \\cdot escaped"}')
+    assert escaped == {"score": 0.5, "reason": r"already \cdot escaped"}
+    with pytest.raises(json.JSONDecodeError):
+        _strip_json('{"score": 1.0, "reason": "unterminated')
+    with pytest.raises(ValueError):
+        _strip_json("[1, 2, 3]")
     assert _strip_citations_for_judge("Answer is 42 [R1] [R2].") == "Answer is 42."
     assert _usage_tokens(SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=0)) == 15
     assert _usage_tokens(SimpleNamespace(prompt_tokens=None, completion_tokens=None, total_tokens=9)) == 9
